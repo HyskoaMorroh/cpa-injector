@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 57;
+const FILTER_VERSION = 58;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -1735,13 +1735,20 @@ await onStop({ifIdle, keepConfig});
           pressureSignal: pressure});
         return 'folded';
       };
-      const trySessionRotation = (value, responseHeaders = {}, unsafe = false) => {
+      const trySessionRotation = (value, responseHeaders = {}, unsafe = false,
+          replayableGenerated = false) => {
         if (!contextGuardDecision?.enabled || preserveOnly || boundRequest() || sessionRotated
             || !sessionRotationKey) return false;
         if (!isResponses || isCompactionEndpoint || contextGuardDecision.compactionRequest
             || everForwarded || stopped || res.destroyed) return false;
-        if (unsafe || hasGeneratedContent(value) || vetoRetry(upstreamResponse)
-            || retries >= MAX_RETRIES || Date.now() >= deadlineAt) return false;
+        // Buffer mode may already hold provider output that was never delivered.
+        // The SSE caller passes the same v56 safety proof used for generic
+        // buffered recovery; without that proof, generated content or any
+        // unsafe frame still blocks rotation.
+        const generatedReplayAllowed = replayableGenerated && requestBufferMode === 'buffer'
+          && !everForwarded;
+        if ((unsafe || hasGeneratedContent(value)) && !generatedReplayAllowed) return false;
+        if (vetoRetry(upstreamResponse) || retries >= MAX_RETRIES || Date.now() >= deadlineAt) return false;
         // A new upstream session cannot validate old encrypted reasoning. Strip
         // only hidden/unportable history; visible messages and tool pairs stay.
         let stripped;
@@ -1787,7 +1794,8 @@ await onStop({ifIdle, keepConfig});
           removedEncrypted: stripped.removedEncrypted || 0});
         return true;
       };
-      const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false) => {
+      const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false,
+          replayableGenerated = false) => {
         const observed = learnObservedLimit(value, responseHeaders);
         if (!isResponses || !diagnostic) return null;
         if (diagnostic.code === 'context_length_exceeded') {
@@ -1799,7 +1807,7 @@ await onStop({ifIdle, keepConfig});
         }
         if (diagnostic.code === 'session_turn_limit_exceeded') {
           stats.contextGuardLimitRejections = (stats.contextGuardLimitRejections || 0) + 1;
-          const rotated = trySessionRotation(value, responseHeaders, unsafe);
+          const rotated = trySessionRotation(value, responseHeaders, unsafe, replayableGenerated);
           if (rotated) {
             requestLog('context-guard-limit-rejected', {model: String(input?.model || ''),
               hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null,
@@ -2792,7 +2800,8 @@ await onStop({ifIdle, keepConfig});
                   // content has been delivered yet here, so apply the same
                   // learn or perform the bounded item trim, then retry only the
                   // safe recovery path already accepted by the HTTP branch.
-                  const recovered = prepareContextLimitRecovery(diagnostic, value, response.headers, imageReplayUnsafe);
+                  const recovered = prepareContextLimitRecovery(diagnostic, value, response.headers,
+                    imageReplayUnsafe, bufferedContentReplayable);
                   if (recovered) {
                     settled = true;
                     detach();

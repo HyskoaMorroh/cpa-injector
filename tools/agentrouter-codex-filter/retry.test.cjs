@@ -4108,3 +4108,93 @@ test('buffered partial output from a retryable failed response is discarded befo
   assert.equal(rows.find(row => row.event === 'request-finished').outcome, 'success');
   assert.equal((await health()).stats.activeRequests, 0);
 });
+
+test('buffered undelivered output is discarded for a hard turn-limit rotation', {timeout: 10000}, async t => {
+  let attempts = 0;
+  const sessions = [], rows = [], bodies = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    attempts++;
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    sessions.push(req.headers['session-id'] || '');
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (attempts === 1) {
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(sse('response.output_item.added', {output_index: 0,
+        item: {id: 'msg_partial', type: 'message', role: 'assistant', content: []}}));
+      res.write(sse('response.output_text.delta', {item_id: 'msg_partial', output_index: 0,
+        content_index: 0, delta: 'discarded partial'}));
+      res.end(sse('response.failed', {response: {status: 'failed',
+        output: [{id: 'msg_partial', type: 'message', role: 'assistant',
+          content: [{type: 'output_text', text: 'discarded partial'}]}],
+        usage: {input_tokens: 1, output_tokens: 2, total_tokens: 3},
+        error: {code: 'session_turn_limit_exceeded', type: 'invalid_request_error',
+          message: 'session reached 105 model turns'}}}));
+      return;
+    }
+    res.end(sse('response.completed', {response: {status: 'completed',
+      output: [{id: 'msg_final', type: 'message', role: 'assistant',
+        content: [{type: 'output_text', text: 'final answer'}]}],
+      usage: {input_tokens: 1, output_tokens: 2, total_tokens: 3}}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    bufferMode: 'buffer', retryDelay: () => 0, getContextGuardConfig: () => guard
+  });
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'buffer-turn-session'},
+    body: JSON.stringify({model: 'local-buffer-turn', store: false, stream: true,
+      input: [{type: 'message', role: 'user', content: 'continue'}]})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(attempts, 2);
+  assert.equal(sessions[0], 'buffer-turn-session');
+  assert.match(sessions[1], /^cpa-rotated-/);
+  assert.deepEqual(bodies[1].input, bodies[0].input, 'visible history must survive the buffered rotation');
+  assert.doesNotMatch(text, /discarded partial|session_turn_limit_exceeded/);
+  assert.match(text, /final answer/);
+  assert.match(text, /response\.completed/);
+  assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+    && row.reason === 'session_turn_limit_exceeded'));
+  assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected'
+    && row.retryable === true && row.sessionRotated === true));
+  assert.equal(rows.find(row => row.event === 'request-finished').outcome, 'success');
+  assert.equal((await health()).stats.contextGuardSessionRotations, 1);
+});
+
+test('buffered hosted actions still block a hard turn-limit rotation', {timeout: 10000}, async t => {
+  let attempts = 0;
+  const rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume();
+    attempts++;
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (attempts === 1) {
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(sse('response.output_item.added', {output_index: 0,
+        item: {id: 'ws_partial', type: 'web_search_call', status: 'in_progress'}}));
+      res.write(sse('response.output_text.delta', {delta: 'discarded partial'}));
+      res.end(sse('response.failed', {response: {status: 'failed',
+        output: [{id: 'ws_partial', type: 'web_search_call', status: 'in_progress'}],
+        error: {code: 'session_turn_limit_exceeded', type: 'invalid_request_error',
+          message: 'session reached 105 model turns'}}}));
+      return;
+    }
+    res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    bufferMode: 'buffer', retryDelay: () => 0, getContextGuardConfig: () => guard
+  });
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'buffer-hosted-session'},
+    body: JSON.stringify({model: 'local-buffer-hosted', store: false, stream: true,
+      input: [{type: 'message', role: 'user', content: 'continue'}]})});
+  const text = await response.text();
+  assert.equal(attempts, 1, 'a hosted action must never be replayed under a new upstream session');
+  assert.equal(rows.some(row => row.event === 'context-guard-session-rotated'), false);
+  assert.equal(rows.some(row => row.event === 'context-guard-limit-rejected'
+    && row.retryable === true), false);
+  assert.match(text, /session_turn_limit_exceeded/);
+});
