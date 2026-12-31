@@ -476,7 +476,31 @@ function remoteDashboardHtml() {
   if (logoutButton) logoutButton.addEventListener('click', function () {
     logoutButton.disabled = true;
     fetch(ADMIN + '/ui/logout', {method:'POST', mode:'same-origin', credentials:'same-origin', cache:'no-store'})
-      .catch(function () {}).then(function () { location.href = location.pathname || ADMIN + '/ui'; });
+      .then(function (response) {
+        if (!response.ok) throw new Error('logout failed');
+        return response.text();
+      }).then(function () {
+        var active = remoteSource;
+        remoteSource = null;
+        if (active) { try { active.close(); } catch (e) {} }
+        sessionPayload = null;
+        authRecoveryAttempts = 0;
+        currentScope = 'own';
+        var viewerChip = byId('viewerChip'), switcher = byId('scopeSwitch'), notice = byId('scopeNotice');
+        if (viewerChip) viewerChip.style.display = 'none';
+        if (switcher) switcher.style.display = 'none';
+        if (notice) notice.style.display = 'none';
+        if (document.body) document.body.className = '';
+        var identifierField = byId('identifier'), passwordField = byId('password');
+        if (identifierField) identifierField.value = '';
+        if (passwordField) passwordField.value = '';
+        if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+          try { history.replaceState(null, '', location.pathname || ADMIN + '/ui'); } catch (e) {}
+        }
+        showLogin('已退出登录。', false);
+      }).catch(function () {
+        location.href = location.pathname || ADMIN + '/ui';
+      });
   });
   [['scopeOwn','own'], ['scopeAll','all']].forEach(function (pair) {
     var button = byId(pair[0]);

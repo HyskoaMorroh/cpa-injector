@@ -1086,6 +1086,7 @@ test('remote dashboard browser auth uses Sub2API sessions, exposes scope switchi
     });
     const timeouts = [];
     const assignments = [];
+    const historyCalls = [];
     const location = {pathname, search, protocol: 'https:', origin: 'https://remote.example',
       href: 'https://remote.example' + pathname + search,
       assign(target) { assignments.push(String(target)); }};
@@ -1093,6 +1094,7 @@ test('remote dashboard browser auth uses Sub2API sessions, exposes scope switchi
     const sandbox = {
       document: {getElementById: element, body, createElement() { return {style: {}, appendChild() {}}; }},
       location,
+      history: {replaceState(...args) { historyCalls.push(args); }},
       localStorage,
       fetch: fetchImpl,
       EventSource: FakeEventSource,
@@ -1104,7 +1106,8 @@ test('remote dashboard browser auth uses Sub2API sessions, exposes scope switchi
       parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URLSearchParams
     };
     vm.runInNewContext(script, sandbox, {filename: 'remote-dashboard-inline.js'});
-    return {elements, eventSources, timeouts, assignments, body, location, get storageAccess() { return storageAccess; }};
+    return {elements, element, eventSources, timeouts, assignments, historyCalls, body, location,
+      get storageAccess() { return storageAccess; }};
   }
 
   function makeSessionFetch(responses) {
@@ -1118,7 +1121,7 @@ test('remote dashboard browser auth uses Sub2API sessions, exposes scope switchi
         return {ok: next.status >= 200 && next.status < 300, status: next.status,
           json: async () => next.body};
       }
-      if (target.endsWith('/ui/logout')) return {ok: true, status: 200, json: async () => ({ok: true})};
+      if (target.endsWith('/ui/logout')) return {ok: true, status: 200, json: async () => ({ok: true}), text: async () => '{"ok":true}'};
       throw new Error('unexpected dashboard fetch: ' + target);
     };
     return {fetchImpl, calls};
@@ -1186,11 +1189,22 @@ test('remote dashboard browser auth uses Sub2API sessions, exposes scope switchi
 
   // Logout calls the server, clears via the response cookie and returns to the
   // current page without retaining any client-side credential.
+  run.element('identifier').value = 'alice';
+  run.element('password').value = 'secret-password';
   run.elements.get('remoteLogout').listeners.click[0]();
   await delay(20);
   assert.equal(run.storageAccess, 0);
   assert.equal(fetchSpec.calls.at(-1).url, '/__remote_filter__/ui/logout');
-  assert.equal(run.location.href, '/__remote_filter__/ui');
+  assert.equal(run.elements.get('login').style.display, 'block');
+  assert.equal(run.elements.get('app').style.display, 'none');
+  assert.equal(run.elements.get('viewerChip').style.display, 'none');
+  assert.equal(run.elements.get('scopeSwitch').style.display, 'none');
+  assert.equal(run.body.className, '');
+  assert.equal(run.element('identifier').value, '');
+  assert.equal(run.element('password').value, '');
+  assert.match(run.elements.get('loginMessage').textContent, /已退出登录/);
+  assert.equal(run.eventSources[0].closed, true, 'logout closes the live EventSource');
+  assert.equal(run.historyCalls.at(-1)[2], '/__remote_filter__/ui', 'logout removes scope from the address bar');
 
   // Admin can view own; the scope switch navigates with ?scope=all. The all
   // scope hides the personal notice and opens a new scoped stream.
