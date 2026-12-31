@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 48;
+const FILTER_VERSION = 49;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -2164,6 +2164,29 @@ await onStop({ifIdle, keepConfig});
             // Keep evidence local to one dispatch, including across the switch to streaming.
             const opening = {};
             const evidence = {frames:0, reasoning:false, text:false, toolOutput:false, item:false};
+            // Protocol-only diagnostics for a rejected stream. Never include
+            // payload values: event names are enough to tell a real action or
+            // output frame from relay heartbeat metadata.
+            const frameEvents = new Set();
+            let malformedFrames = 0;
+            const pingEventName = name => /^(?:response[._:-])?(?:ping|heartbeat|keepalive)$/i
+              .test(String(name || '').trim());
+            const benignPingPayload = value => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+              return Object.entries(value).every(([key, entry]) =>
+                ['type', 'timestamp', 'time', 'sequence_number', 'created_at', 'id'].includes(key)
+                && (entry == null || typeof entry !== 'object'));
+            };
+            const ignorableFrame = frame => {
+              const lines = frame.split(/\r\n|\r|\n/).map(line => line.trim()).filter(Boolean);
+              if (!lines.length || lines.every(line => line.startsWith(':'))) return true;
+              const dataLines = lines.filter(line => /^data:/.test(line)).map(line => line.slice(5).trim());
+              if (dataLines.length && dataLines.every(line => line === '[DONE]')
+                  && lines.every(line => /^(?::|data:)/.test(line))) return true;
+              const eventLines = lines.filter(line => /^event:/.test(line)).map(line => line.slice(6).trim());
+              return eventLines.length === 1 && eventLines.every(pingEventName)
+                && lines.length === 1;
+            };
             // Proof for one buffered client proposal only. Never applies to EOF or image retries.
             let proposal = null, proposalBlocked = false;
             const observeProposal = (event, v) => {
@@ -2207,6 +2230,18 @@ await onStop({ifIdle, keepConfig});
               let event = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
                 || (typeof value.type === 'string' ? value.type : '');
               const declared = lines.filter(line=>line.startsWith('event:')).map(line=>line.slice(6).trim());
+              const pingNames = [...declared, typeof value.type === 'string' ? value.type : ''].filter(Boolean);
+              // Some compatible relays include sequence metadata on a ping or
+              // call the same no-op `response.heartbeat`. It carries no model
+              // output or action; conflating it with a server-side operation
+              // blocks otherwise-safe buffered recovery from stale encrypted
+              // history. Require every alias and every payload field to be
+              // protocol-only before normalizing it to the existing ping frame.
+              const pingFrame = pingNames.length > 0 && pingNames.every(pingEventName)
+                && benignPingPayload(value);
+              if (pingFrame) {
+                event = 'ping';
+              } else {
               // A flat SSE error carries an error category in type, not another event.
               const category = event === 'error' && typeof value.type === 'string' && /^[a-z][a-z0-9_]*_error$/i.test(value.type);
               if (declared.some(name=>name!==event) || (!category && value.type && value.type!==event &&
@@ -2214,7 +2249,8 @@ await onStop({ifIdle, keepConfig});
                 proposalBlocked = serverAction = imageReplayUnsafe = true;
               }
               if (['heartbeat','keepalive'].includes(event) && Object.keys(value).every(key=>key==='type')) event='ping';
-              const unexpectedPing = event === 'ping' && Object.keys(value).some(key=>
+              }
+              const unexpectedPing = event === 'ping' && !pingFrame && Object.keys(value).some(key=>
                 !['type','timestamp','time','sequence_number','created_at','id'].includes(key) ||
                 (value[key] != null && typeof value[key] === 'object'));
               const operation = [value,value.response,value.error,value.response?.error].some(v=>v &&
@@ -2231,6 +2267,8 @@ await onStop({ifIdle, keepConfig});
                 if (typeof meta.model === 'string' && typeof input?.model === 'string') opening.modelMatches = meta.model === input.model;
               }
               evidence.frames++;
+              const observedEvent = (declared[0] || (typeof value.type === 'string' ? value.type : '')).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 80);
+              if (observedEvent) frameEvents.add(observedEvent);
               // Only known text and reasoning frames are disposable on an internal failure.
               const hosted = /(?:web_search|file_search|computer_call|mcp_|code_interpreter|image_generation|shell_call)/;
               // Client-executed function/custom tool arguments are only a
@@ -2382,15 +2420,19 @@ await onStop({ifIdle, keepConfig});
                }
                let boundary, trigger = false;
                while ((boundary = sseBoundary(pending))) {
-                const frame = pending.slice(0, boundary.index);
+                 const frame = pending.slice(0, boundary.index);
                  pending = pending.slice(boundary.index + boundary.length);
-                const parsed = parseFrame(frame);
-                if (!parsed) {
-                  if (/^event: *(ping|heartbeat|keepalive) *$/.test(frame)) continue;
-                  if (frame.split(/\r?\n/).some(line => line && !line.startsWith(':'))) proposalBlocked = serverAction = imageReplayUnsafe = evidence.unsafeItem = true;
-                  continue;
-                }
-                const {event, value} = parsed;
+                 const parsed = parseFrame(frame);
+                 if (!parsed) {
+                   if (/^event: *(ping|heartbeat|keepalive) *$/.test(frame)) continue;
+                   if (ignorableFrame(frame)) continue;
+                   if (frame.split(/\r?\n/).some(line => line && !line.startsWith(':'))) {
+                     malformedFrames++;
+                     proposalBlocked = serverAction = imageReplayUnsafe = evidence.unsafeItem = true;
+                   }
+                   continue;
+                  }
+                 const {event, value} = parsed;
                 // Even undelivered buffered tool calls or deltas disqualify image replay.
                 if (!['error','response.failed'].includes(event) && (
                     !['response.created','response.in_progress','response.queued','ping'].includes(event) ||
@@ -2427,7 +2469,8 @@ await onStop({ifIdle, keepConfig});
                   requestLog('stream-error', {kind: kind || diagnostic.kind || 'other',
                     errorCode: authUnavailable(value) ? 'auth_unavailable' : internal ? code : missingDetails ? 'upstream_failed_without_details' : kind ? errorLabel(kind) : diagnostic.code || code,
                     diagnosticCode: diagnostic.code || null,
-                    errorDetailsPresent: !!(value.error || value.response?.error), evidence:failureEvidence(), bufferedBytes: size});
+                    errorDetailsPresent: !!(value.error || value.response?.error), evidence:failureEvidence(), bufferedBytes: size,
+                    frameEvents:[...frameEvents].slice(0, 16), malformedFrames});
                   if (!atEnd && !imageReplayUnsafe && !serverAction && !everForwarded && !imageWorker && size<=ERROR_LIMIT &&
                       !boundRequest() && !vetoRetry(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value)) {
                     const original = {statusCode:502,headers:{'content-type':'application/json'}};

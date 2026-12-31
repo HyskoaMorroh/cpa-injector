@@ -201,7 +201,7 @@ token.
   mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
   so this is documentation/policy parity rather than a new behavior.
 
-## Continuity recovery (filter v48, package 12.9.0)
+## Continuity and heartbeat recovery (filter v49, package 12.10.0)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
@@ -232,6 +232,15 @@ token.
   `custom_tool_call_input`) are not treated as server actions because they
   have not been delivered to Codex. Hosted/server tool actions, refusals,
   unknown frames and delivered output continue to block replay.
+- Protocol-only heartbeat aliases (`heartbeat`, `response.heartbeat`,
+  `response.ping`, etc.) with scalar metadata and a standalone `[DONE]` marker
+  are not treated as server actions. This lets buffered requests with stale
+  encrypted history or encrypted function output recover through the existing
+  lazy-to-strip retry when an upstream rejects `thinking_signature_invalid`
+  after sending heartbeat frames. Unknown events, tool/action payloads,
+  delivered output, bound requests and compaction state still block replay.
+  Rejected streams log sanitized `frameEvents` names for diagnosis, never
+  payload values.
 - A maximum-stream-duration error may retry once only before output; after
   output it remains terminal.
 - Local window/affinity capacities can be raised with

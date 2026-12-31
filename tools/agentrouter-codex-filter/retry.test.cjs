@@ -2198,6 +2198,61 @@ test('direct signature rejection drops only unportable history once, including H
   }
 });
 
+test('buffered signature recovery ignores protocol-only heartbeat metadata and still blocks unknown actions', async t => {
+  const failures = {
+    heartbeat: 'event: heartbeat\ndata: {"type":"heartbeat","sequence_number":2}\n\n',
+    pingAlias: 'event: ping\ndata: {"type":"response.ping","sequence_number":2}\n\n',
+    responseHeartbeat: 'event: response.heartbeat\ndata: {"type":"response.heartbeat","sequence_number":2}\n\n',
+    doneMarker: 'data: [DONE]\n\n',
+    unknown: 'event: response.unknown\ndata: {"type":"response.unknown","sequence_number":2}\n\n'
+  };
+  for (const [name, extra] of Object.entries(failures)) {
+    const attempts = [], rows = [];
+    const {origin} = await fixture(t, async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      attempts.push(JSON.parse(Buffer.concat(chunks)));
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      if (attempts.length === 1) {
+        res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+        res.write(sse('response.in_progress', {response: {status: 'in_progress', output: []}}));
+        res.write(extra);
+        res.write(extra);
+        res.end(sse('response.failed', {response: {status: 'failed', error: {
+          code: 'thinking_signature_invalid', type: 'invalid_request_error',
+          message: 'Encrypted function output content could not be decrypted or decoded.'}}}));
+        return;
+      }
+      res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+    }, (event, data) => rows.push({event, ...data}), {
+      getAgentrouterModels: () => new Set(), bufferMode: 'buffer'
+    });
+    const original = {model: 'fixture', stream: true, store: true, input: [
+      {type: 'message', role: 'user', content: [
+        {type: 'input_text', text: 'keep this'},
+        {type: 'encrypted_content', encrypted_content: 'private-fixture'}]},
+      {type: 'function_call', name: 'read', arguments: '{}', call_id: 'first', id: 'call-old'},
+      {type: 'function_call_output', output: 'keep tool output', call_id: 'first', id: 'output-old'}]};
+    const response = await fetch(origin + '/responses', {method: 'POST', body: JSON.stringify(original)});
+    const text = await response.text();
+    const expectedAttempts = name === 'unknown' ? 1 : 2;
+    assert.equal(attempts.length, expectedAttempts, name);
+    assert.doesNotMatch(JSON.stringify(rows), /keep this|keep tool output|private-fixture/);
+    if (name === 'unknown') {
+      assert.doesNotMatch(text, /response\.completed/);
+      assert.equal(rows.filter(row => row.event === 'history-degraded').length, 0);
+      continue;
+    }
+    assert.deepEqual(attempts[0], original, name);
+    assert.equal(JSON.stringify(attempts[1]).includes('encrypted_content'), false, name);
+    assert.match(text, /response\.completed/, name);
+    assert.equal(rows.filter(row => row.event === 'history-degraded').length, 1, name);
+    const error = rows.find(row => row.event === 'stream-error');
+    assert.equal(error.evidence.serverAction, false, name);
+    assert.ok(error.frameEvents.length > 0, name);
+  }
+});
+
 test('direct references, compact state and ambiguous signature errors do not trigger blind retries', async t => {
   const inputs = [{input: 'plain'}, {previous_response_id: 'bound', input: [{type: 'reasoning'}]},
     {input: [{type: 'compaction', encrypted_content: 'preserve'}, {type: 'reasoning'}]},
