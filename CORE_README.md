@@ -78,12 +78,15 @@ Key remote properties:
   and prompts are not written to state or logs.
 - The request list's **费用（Sub2API）** column is optional, read-only billing
   enrichment, enabled with `REMOTE_FILTER_SUB2API_COSTS=1` when the existing
-  `REMOTE_FILTER_SUB2API_ADMIN_KEY` is configured. After a client response
-  finishes, the adapter looks up the exact `request_id` plus the
+  `REMOTE_FILTER_SUB2API_ADMIN_KEY` is configured. Sub2API generates one
+  `X-Client-Request-ID` per upstream attempt and bills it under
+  `usage_logs.request_id = "client:" + that id`; the proxy captures those ids
+  from every upstream response and reports them when the filter request
+  finishes. The adapter then looks up each exact `request_id` plus the
   directory-verified Sub2API `user_id` and `api_key_id` through
-  `/api/v1/admin/usage`, then shows `actual_cost` and the account-billed
-  amount (the same calculation as Sub2API's usage page). Multiple usage rows
-  for retries with the same request id are summed. Lookup is bounded, never
+  `/api/v1/admin/usage`, and shows `actual_cost` and the account-billed
+  amount (the same calculation as Sub2API's usage page). Multiple billed
+  attempts for one filter request are summed. Lookup is bounded, never
   blocks forwarding, and reuses the existing admin key; no password or new
   secret is stored. If no billing row can be associated, the column says
   `计费暂不可用` rather than inventing a number.

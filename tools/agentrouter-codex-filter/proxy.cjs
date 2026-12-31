@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 53;
+const FILTER_VERSION = 54;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -684,7 +684,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     // loopback filter behavior byte-for-byte.
     getTenantId = null, onTenantResolved = null, requestIdStart = 1, preserveHost = false, allowBrowserOrigin = false, adminEnabled = true,
     allowCompactGet = false, upstreamValidator = null, requestGate = null,
-    ensureCorrelationId = false, onRequestCorrelation = null, onRequestFinished = null,
+    onRequestFinished = null,
     maxActive: configuredMaxActiveOption = undefined,
     frameLimit = Number(process.env.CPA_FILTER_SSE_FRAME_CHARS) || RESPONSE_SPOOL_THRESHOLD || ERROR_LIMIT,
     responseSpoolThreshold = RESPONSE_SPOOL_THRESHOLD}) {
@@ -779,6 +779,11 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     let resetStreak = 0, freshSocket = false, unregisterWait = null;
     let imageWorker = null;
     const startedAt = Date.now();
+    // Sub2API's billing request id is "client:" + the X-Client-Request-ID it
+    // generates for each upstream attempt and returns in the response headers.
+    // Keep every attempt's id so the remote observatory can look up the exact
+    // usage rows after the client response has finished.
+    const upstreamClientRequestIds = new Set();
     const errorLabel = kind => ({resource: 'different_azure', rateLimit: 'rate_limit', transport: 'stream_incomplete',
       availability: 'no_available_channel'})[kind] || 'other';
     const cancel = () => {
@@ -801,7 +806,10 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
         const finishedOutcome = outcome || 'canceled';
         emit('request-finished', {requestId, outcome: finishedOutcome, durationMs: Date.now() - startedAt});
         if (typeof onRequestFinished === 'function') {
-          try { onRequestFinished({requestId, outcome: finishedOutcome}); } catch {}
+          try {
+            onRequestFinished({requestId, outcome: finishedOutcome, tenantId,
+              clientRequestIds: [...upstreamClientRequestIds]});
+          } catch {}
         }
       }
     };
@@ -922,22 +930,6 @@ await onStop({ifIdle, keepConfig});
       }
       const headers = cleanHeaders(req.headers);
       delete headers['x-cpa-image-retried'];
-      // Sub2API records a valid client X-Request-ID as usage_logs.request_id.
-      // Read-only cost display uses that stable, non-secret correlation key.
-      // Only the remote adapter opts in to assigning one when the client did
-      // not send a usable value; the local filter forwards headers unchanged.
-      let correlationId = null;
-      {
-        const rawCorrelationId = Array.isArray(headers['x-request-id']) ? headers['x-request-id'][0] : headers['x-request-id'];
-        if (typeof rawCorrelationId === 'string') {
-          const trimmed = rawCorrelationId.trim();
-          if (trimmed && trimmed.length <= 256 && /^[\x21-\x7e]+$/.test(trimmed)) correlationId = trimmed;
-        }
-        if (!correlationId && ensureCorrelationId) {
-          correlationId = 'cpa-filter-' + randomBytes(16).toString('hex');
-          headers['x-request-id'] = correlationId;
-        }
-      }
       if (!preserveHost) headers.host = upstream.host;
       let body, requestedStream = false, input, shouldFilter = true, compressionChanged = false, modelChanged = false;
       let guardOptions = DEFAULT_CONTEXT_GUARD, privacyChanged = false;
@@ -1723,9 +1715,6 @@ await onStop({ifIdle, keepConfig});
         else if (filterRoute === 'direct') stats.directRequests++;
         else stats.otherRequests++;
       }
-      if (typeof onRequestCorrelation === 'function') {
-        try { onRequestCorrelation({requestId, correlationId, tenantId}); } catch {}
-      }
       requestLog('request-started', {streaming: requestedStream, maxRetries: MAX_RETRIES, retryLimits: RETRY_LIMITS,
         deadlineMs, model: isResponses ? input?.model : undefined,
         maxOutputTokens: Number.isSafeInteger(input?.max_output_tokens) ? input.max_output_tokens : null,
@@ -2129,6 +2118,13 @@ await onStop({ifIdle, keepConfig});
           connection.received = true;
           clearTimeout(headerGrace);
           upstreamResponse = response;
+          {
+            const clientRequestId = response.headers['x-client-request-id'];
+            if (typeof clientRequestId === 'string') {
+              const value = clientRequestId.trim();
+              if (value && value.length <= 256 && /^[\x21-\x7e]+$/.test(value)) upstreamClientRequestIds.add(value);
+            }
+          }
           if (response.headers['x-cpa-image-retried'] === '1') stats.upstreamImageRetries++;
           if (isResponses) {
             const accountFingerprint = extractAccountFingerprint(response.headers);

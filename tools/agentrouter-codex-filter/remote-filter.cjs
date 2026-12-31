@@ -1783,8 +1783,6 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     contextGuardLearnedPath: files.learned,
     getTenantId: ({headers}) => deriveTenantId(headers),
     onTenantResolved: ({requestId, tenantId}) => recorder.resolve({requestId, tenantId}),
-    ensureCorrelationId: Boolean(costTracker),
-    onRequestCorrelation: info => costTracker?.begin(info),
     onRequestFinished: info => costTracker?.finish(info),
     requestIdStart,
     limit: config.maxBodyBytes,
