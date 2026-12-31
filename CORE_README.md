@@ -340,7 +340,38 @@ token.
   check; and transcript preservation with IDs/status/annotations present. The
   full core suite passes 445/445; package version 12.19.0.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v59)
+## Extended streaming wait budget (filter v60, package 12.20.0)
+
+- The upstream retry policy keeps a bounded streaming wait budget
+  (`streamWaitBudgetMs`, currently 120000 ms) to protect clients from unbounded
+  holds. With `auth_unavailable`/availability errors on streaming requests that
+  budget can stop the verified retry schedule early (four availability attempts
+  instead of the policy's ten), leaving the Codex turn failed even though the
+  account pool may recover shortly.
+- v60 exposes the existing safe wait window as an explicit operator override:
+  the remote adapter continues to use
+  `REMOTE_FILTER_STREAM_WAIT_BUDGET_MS`, and the local filter now accepts
+  `CPA_FILTER_STREAM_WAIT_BUDGET_MS` as a bounded non-negative integer
+  (0..2147483647 ms). If unset or invalid, the dynamically built upstream
+  policy value remains authoritative; no retry limit, delay floor, server
+  `Retry-After`, deadline, heartbeat or request-replay rule is changed.
+- Production ARM1/ARM2 Compose and the matching local deployment copies set
+  `REMOTE_FILTER_STREAM_WAIT_BUDGET_MS=480000` (8 minutes), below the Nginx
+  600-second response read timeout and the filter's 30-minute total deadline.
+  This allows the full availability retry schedule (including
+  `auth_unavailable`) and more rate-limit waits to run before exhaustion. The
+  local CPA toolbox sets the equivalent
+  `CPA_FILTER_STREAM_WAIT_BUDGET_MS=480000` default only when the operator has
+  not already supplied an override.
+- Quota/billing and invalid upstream credential errors remain non-retryable
+  business classifications; v60 does not mask or hammer genuinely terminal
+  errors. Only policy-classified retryable availability/rate-limit/transport
+  paths use the extended window.
+- Regression coverage validates the local override parser (empty, zero,
+  maximum, overflow, negative and invalid strings) and the remote adapter's
+  existing override mapping for 480000 ms. The full core suite passes 446/446.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v60)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an

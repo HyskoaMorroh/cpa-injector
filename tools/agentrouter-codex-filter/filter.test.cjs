@@ -13,7 +13,7 @@ const {spawn} = require('node:child_process');
 const {DatabaseSync} = require('node:sqlite');
 const {makeProxy, filterResponsesRequest, statePreserveReason, localOrigin, ADMIN, FILTER_VERSION} = require('./proxy.cjs');
 const {ConfigRouter, providerBase} = require('./config.cjs');
-const {start, stop, status, parseArgs, formatLog, pruneLog, createLogWriter} = require('./filter.cjs');
+const {start, stop, status, parseArgs, formatLog, pruneLog, createLogWriter, streamWaitBudgetOverride} = require('./filter.cjs');
 
 const {listenTestServer: listen} = require('./test-loopback.cjs');
 
@@ -883,4 +883,15 @@ test('command status JSON decodes losslessly through legacy Windows console code
   const wire = consoleStateJson(state);
   assert.match(wire, /^[\x00-\x7f]+$/);
   assert.deepEqual(JSON.parse(wire), state);
+});
+
+test('local stream wait budget override accepts only bounded non-negative integers', () => {
+  assert.equal(streamWaitBudgetOverride({}), undefined);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: ''}), undefined);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '480000'}), 480000);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '0'}), 0);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '2147483647'}), 2147483647);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '2147483648'}), undefined);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '-1'}), undefined);
+  assert.equal(streamWaitBudgetOverride({CPA_FILTER_STREAM_WAIT_BUDGET_MS: '480s'}), undefined);
 });

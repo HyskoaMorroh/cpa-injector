@@ -32,6 +32,16 @@ function envStoreLimit(name, fallback) {
 }
 const SESSION_AFFINITY_LIMIT = envStoreLimit('CPA_FILTER_MAX_SESSION_ENTRIES', 8192);
 const CONTEXT_GUARD_WINDOW_LIMIT = envStoreLimit('CPA_FILTER_MAX_WINDOW_ENTRIES', 4096);
+// Local operator override for the upstream streaming wait budget. The remote
+// adapter already accepts REMOTE_FILTER_STREAM_WAIT_BUDGET_MS; this gives the
+// local filter the same configurable, non-hardcoded recovery window.
+function streamWaitBudgetOverride(env = process.env) {
+  const raw = String(env?.CPA_FILTER_STREAM_WAIT_BUDGET_MS ?? '').trim();
+  if (!/^\d+$/.test(raw)) return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 && value <= 0x7fffffff ? value : undefined;
+}
+const STREAM_WAIT_BUDGET_MS = streamWaitBudgetOverride();
 function pruneLog(filename, now = Date.now(), maxBytes = LOG_MAX_BYTES) {
   if (!fs.existsSync(filename)) return;
   const original = fs.readFileSync(filename);
@@ -498,6 +508,7 @@ async function serve(options) {
       getContextGuardConfig, sessionAffinity, contextWindowStore, contextGuardLearnedPath,
       getObserverState: () => readPublicObserverState(options.runtime),
       onAuthProfileAccepted: saveLearnedProfile,
+      ...(STREAM_WAIT_BUDGET_MS !== undefined ? {streamWaitBudgetMs: STREAM_WAIT_BUDGET_MS} : {}),
       getState: () => ({instance, state: stopping ? 'stopping' : router.state, upstream,
         filterOrigin: options.filterOrigin, configPath: options.configPath, lastError,
         configAttachedAt: router.attachedAt || null,
@@ -922,4 +933,4 @@ async function main() {
 }
 if (require.main === module) main().catch(error => { console.error('Filter: ' + error.message); process.exitCode = 1; });
 module.exports = {releaseFeed, parseArgs, start, stop, status, serve, ui, request, formatLog, pruneLog, createLogWriter,
-  mergeLearnedContextGuardConfig, sanitizeLearnedLimitRule, consoleStateJson};
+  mergeLearnedContextGuardConfig, sanitizeLearnedLimitRule, consoleStateJson, streamWaitBudgetOverride};
