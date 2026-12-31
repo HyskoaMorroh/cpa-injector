@@ -279,7 +279,27 @@ token.
   never rotate; a delivered streaming rejection is not replayed; and a
   content-free SSE lifecycle prelude does not prevent rotation.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v57)
+## Buffered hard turn-limit rotation (filter v58, package 12.18.0)
+
+- Buffer mode may already hold undelivered text, reasoning or a complete local
+  client tool proposal when the upstream returns
+  `session_turn_limit_exceeded`. v58 reuses the v56
+  `bufferedContentReplayable` proof so that this uncommitted attempt can be
+  discarded and retried under the same single fresh upstream session: the
+  client thread and visible history stay intact and the client sees only the
+  final response.
+- Rotation still requires an enabled in-scope guard, a stateless/non-bound
+  request, no compaction handling, no delivered output, remaining retry budget
+  and no unsafe frame. Hosted/server actions, refusals, unknown or malformed
+  frames and delivered output still block replay. If the replacement session
+  is rejected with the same hard limit, the error surfaces without folding
+  away visible history, as in v57.
+- New regressions cover buffered partial text plus `response.failed` with the
+  hard-turn code rotating to a clean `response.completed` with only the final
+  answer visible, and a buffered hosted `web_search_call` still blocking the
+  rotation. The full core suite passes 442/442; package version 12.18.0.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v58)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
