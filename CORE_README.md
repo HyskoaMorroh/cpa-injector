@@ -256,6 +256,12 @@ token.
   `custom_tool_call_input`) are not treated as server actions because they
   have not been delivered to Codex. Hosted/server tool actions, refusals,
   unknown frames and delivered output continue to block replay.
+- When buffering is active and no semantic output has been forwarded, a
+  retryable failure can discard undelivered generated text, reasoning and
+  fully identified client tool proposals and regenerate the response. The
+  discard requires no hosted/server action, no refusal or unknown frame, no
+  bound/stateful request and no compaction handling; malformed lifecycle
+  events that carry items/output also block replay.
 - Protocol-only heartbeat aliases (`heartbeat`, `response.heartbeat`,
   `response.ping`, etc.) with scalar metadata and a standalone `[DONE]` marker
   are not treated as server actions. This lets buffered requests with stale
@@ -273,7 +279,8 @@ token.
 - `response.queued` is a content-free standard state and no longer sets the
   `unsafeItem` evidence flag, so the existing once-only buffered
   `internal_server_error` retry works after a queued opening. Unknown events,
-  hosted tools, generated content and audio output still block it.
+  hosted tools, already-delivered generated content and audio output still
+  block it.
 - After a direct-routed session has successfully recovered through
   lazy-to-strip, later turns in that session strip the same non-portable
   reasoning/encrypted fields before the first upstream attempt for 30 minutes
@@ -317,10 +324,14 @@ adapter is started only from the built image.
 ## Boundaries
 
 - A response that has already delivered semantic output is never replayed.
-  The filter can only recover before output is committed, or from errors
-  explicitly proven safe to retry.
-- Native Responses compaction requires the guard to be enabled and a stable
-  session identity, matching the local filter contract.
+  With buffering active, undelivered text/reasoning or fully identified client
+  tool proposals can be discarded and regenerated on a retryable failure only
+  when no provider-side action occurred, the request is not bound/stateful and
+  compaction is not involved. Hosted/server actions, refusals, malformed
+  lifecycle payloads and delivered output still block replay.
+- Synthetic guard usage and the local compaction fallback require an enabled
+  guard and a stable session identity. Without them a compact request is
+  forwarded unchanged instead of being rejected locally.
 - The guard is fail-open to the forwarding path: unknown limits, unavailable
   state or unsupported request shapes leave the request unchanged.
 - Server-side filtering cannot fix a timeout that occurs at the Cloudflare

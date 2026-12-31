@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 55;
+const FILTER_VERSION = 56;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -2435,6 +2435,14 @@ await onStop({ifIdle, keepConfig});
               const terminal = responseTerminal(event,value);
               if (terminal === 'failed') proposalBlocked = serverAction = imageReplayUnsafe = true;
               if (terminal) event = 'response.' + terminal;
+              // Lifecycle events may announce an empty response, but carrying
+              // an item/output there is neither standard nor safe to discard:
+              // it can hide an already-started provider action.
+              if (['response.created','response.in_progress','response.queued'].includes(event)
+                  && [value,value.response].some(v => v && (v.item || v.output?.length || v.output_text ||
+                    v.delta || v.tool_calls?.length || v.choices?.length))) {
+                proposalBlocked = serverAction = imageReplayUnsafe = true;
+              }
               if (event === 'response.created' || event === 'response.in_progress' || event === 'response.queued') {
                 const meta = value.response || value;
                 if (Number.isSafeInteger(meta.max_output_tokens) && meta.max_output_tokens > 0) opening.budget = meta.max_output_tokens;
@@ -2617,10 +2625,19 @@ await onStop({ifIdle, keepConfig});
                     [value,value.response].some(v=>v && (v.item || v.output?.length || v.output_text || v.delta || v.tool_calls?.length || v.choices?.length))))
                   imageReplayUnsafe = true;
                 if (event === 'error' || event === 'response.failed') {
+                  // In buffered mode nothing semantic has reached the client.
+                  // A provider-side action can still have side effects, but
+                  // undelivered client text, reasoning or tool proposals can be
+                  // discarded and regenerated safely on a retryable failure.
+                  const bufferedUndelivered = requestBufferMode === 'buffer'
+                    && !everForwarded && !forwarded && !boundRequest() && !serverAction
+                    && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest;
+                  const bufferedContentReplayable = bufferedUndelivered
+                    && (!evidence.toolOutput || Boolean(proposal && !proposalBlocked));
                   let kind = nonRetryableBusiness(value) ? null : retryErrorClass({...value, type: event});
                   // A rejected, still-buffered client function proposal has not executed.
                   // Retain that rate-limit path only, never a hosted or mixed result.
-                  if (kind && hasGeneratedContent(value)) {
+                  if (kind && hasGeneratedContent(value) && !bufferedContentReplayable) {
                     const output = value.response?.output;
                     const onlyProposals = kind === 'rateLimit' && !serverAction && !everForwarded && !boundRequest()
                       && Array.isArray(output) && output.length > 0 && output.every(i=>['function_call','custom_tool_call'].includes(i?.type))
@@ -2637,7 +2654,8 @@ await onStop({ifIdle, keepConfig});
                   if (internal) {
                     const safe = !everForwarded && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
                       && !input?.previous_response_id && !input?.conversation && input?.store !== true
-                      && (localOnly || (!evidence.toolOutput && !evidence.unsafeItem)) && !hasGeneratedContent(value)
+                      && (bufferedContentReplayable
+                        || ((localOnly || (!evidence.toolOutput && !evidence.unsafeItem)) && !hasGeneratedContent(value)))
                       && !nonRetryableBusiness(value) && !retriedInternal;
                     kind = safe ? 'transport' : null;
                     if (safe) retriedInternal = true;

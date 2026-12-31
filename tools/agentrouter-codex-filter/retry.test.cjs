@@ -3807,3 +3807,43 @@ test('pre-output maximum stream duration retries once and output delivery still 
     assert.match(text, /delivered/);
   });
 });
+
+test('buffered partial output from a retryable failed response is discarded before regeneration', {timeout: 10000}, async t => {
+  let attempts = 0;
+  const rows = [];
+  const {origin, health} = await fixture(t, (req, res) => {
+    req.resume(); attempts++;
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (attempts === 1) {
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(sse('response.output_item.added', {output_index: 0,
+        item: {id: 'msg_partial', type: 'message', role: 'assistant', content: []}}));
+      res.write(sse('response.output_text.delta', {item_id: 'msg_partial', output_index: 0,
+        content_index: 0, delta: 'discarded partial'}));
+      res.end(sse('response.failed', {response: {status: 'failed',
+        output: [{id: 'msg_partial', type: 'message', role: 'assistant',
+          content: [{type: 'output_text', text: 'discarded partial'}]}],
+        usage: {input_tokens: 1, output_tokens: 2, total_tokens: 3},
+        error: {code: 'upstream_error', type: 'server_error', message: 'temporary upstream failure'}}}));
+      return;
+    }
+    res.end(sse('response.completed', {response: {status: 'completed',
+      output: [{id: 'msg_final', type: 'message', role: 'assistant',
+        content: [{type: 'output_text', text: 'final answer'}]}],
+      usage: {input_tokens: 1, output_tokens: 2, total_tokens: 3}}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    bufferMode: 'buffer', retryDelay: () => 0, getAgentrouterModels: () => new Set()
+  });
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    body: JSON.stringify({model: 'local-buffer', store: false, stream: true, input: 'hello'})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(attempts, 2);
+  assert.doesNotMatch(text, /discarded partial/);
+  assert.match(text, /final answer/);
+  assert.match(text, /response\.completed/);
+  assert.ok(rows.some(row => row.event === 'retry-scheduled' && row.kind === 'transport'));
+  assert.ok(rows.some(row => row.event === 'retry-accepted'));
+  assert.equal(rows.find(row => row.event === 'request-finished').outcome, 'success');
+  assert.equal((await health()).stats.activeRequests, 0);
+});
