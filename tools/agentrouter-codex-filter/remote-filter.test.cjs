@@ -1527,9 +1527,19 @@ test('native form login supports password managers, safe redirects and two-facto
   assert.equal(failed.text.includes('wrong-password'), false);
   assert.equal(failed.headers.location.includes('alice'), false);
 
+  // Chrome sends Origin: null for a form POST from a no-referrer page, while
+  // retaining Sec-Fetch-Site: same-origin. A null origin from a cross-site
+  // request must still be rejected.
+  const nullOriginCrossSite = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: formHeaders({origin: 'null', 'sec-fetch-site': 'cross-site'}),
+    body: formEncode({identifier: 'alice', password: 'alice-pass-test-123', next: '/'})
+  });
+  assert.equal(nullOriginCrossSite.status, 403);
+  assert.equal(nullOriginCrossSite.json.error.code, 'cross_origin_dashboard_request');
+
   // Username + password from a native form logs in and returns to the aci root.
   const aliceForm = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
-    method: 'POST', headers: formHeaders(),
+    method: 'POST', headers: formHeaders({origin: 'null'}),
     body: formEncode({identifier: 'alice', password: 'alice-pass-test-123', next: '/'})
   });
   assert.equal(aliceForm.status, 303);

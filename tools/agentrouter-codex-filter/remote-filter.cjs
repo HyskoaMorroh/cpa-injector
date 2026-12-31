@@ -193,6 +193,11 @@ function isSameOriginDashboardRequest(req) {
   if (site && site !== 'same-origin' && site !== 'none') return false;
   const origin = req?.headers?.origin;
   if (!origin) return true;
+  // Chrome may serialize Origin as "null" for a form POST when the page is
+  // served with Referrer-Policy: no-referrer. The same-origin fetch metadata
+  // is still present, and the cross-site branch above already rejected every
+  // foreign navigation source.
+  if (String(origin).trim().toLowerCase() === 'null') return site === 'same-origin';
   try {
     return new URL(origin).host.toLowerCase() === String(req.headers.host || '').trim().toLowerCase();
   } catch {
