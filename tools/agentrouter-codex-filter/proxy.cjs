@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 56;
+const FILTER_VERSION = 57;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -727,7 +727,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     authFallbacks: 0, authFallbackAccepted: 0,
     contextGuardSignals: 0, nativeCompactionRequests: 0, nativeCompactionCompleted: 0, contextGuardSkipped: 0,
     nativeCompactionLocalFallbacks: 0, contextGuardLocalFolds: 0,
-    contextGuardLimitRejections: 0, contextGuardInputTrims: 0,
+    contextGuardLimitRejections: 0, contextGuardInputTrims: 0, contextGuardSessionRotations: 0,
     compressedRequests: 0, compressedBytesSaved: 0, compressionCcrReplacements: 0, compressionCcrGateBlocked: 0,
     compressionSkipped: 0,
     compressionLowGainSkips: 0, compressionBackoffSkips: 0, compressionErrors: 0, compressionProbes: 0,
@@ -743,6 +743,12 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
   // identical to the already-successful lazy→strip retry path.
   const historyRepairSessions = new Map();
   const HISTORY_REPAIR_TTL_MS = 30 * 60 * 1000;
+  // Upstream-session overrides for stateless hard-turn-limit recovery. Keys
+  // include the opaque tenant id; values are only opaque session identifiers.
+  // Persisted through SessionAffinityStore when available so a restart does
+  // not send the next turn back to an already exhausted upstream session.
+  const sessionRotations = new Map();
+  const SESSION_ROTATION_LIMIT = 1024;
   const rememberHistoryRepair = key => {
     if (!key) return;
     const now = Date.now();
@@ -945,6 +951,8 @@ await onStop({ifIdle, keepConfig});
     let requestBufferMode = bufferMode, compressionMode = 'none';
       let requestBytes = 0, originalBytes = null, sentItems = null, requestHasNonText = false, clientBound = false;
       let preserveOnly = false, preserveReason = null;
+      let rotationIdentity = '', rotationStoreKey = '', sessionRotationKey = '', sessionRotated = false;
+      let sessionThreadId = '';
       let repairKey = '';
       // A request-local list avoids global or orphaned records on invalid/aborted requests.
       const preprocessing = [];
@@ -1013,22 +1021,43 @@ await onStop({ifIdle, keepConfig});
         // a low-yield skip or a local fold must never move a session to another key.
         const modelInGuardScope = !guardOptions.models?.length || guardOptions.models.includes(requestedModel);
         const threadId = getThreadId(input);
+        sessionThreadId = threadId;
         const hadSessionHeader = hasSessionHeader(headers);
+        const incomingSessionValue = SESSION_HEADER_NAMES
+          .map(name => headers[name])
+          .find(value => typeof value === 'string' && value.trim());
         const guardScopeMatches = contextGuardScopeMatches(guardOptions, 'codex', 'responses');
-        let sessionHeader = preserveOnly ? null : stableSessionHeader(headers, input, sessionAffinity,
+        const baseSessionHeader = preserveOnly ? null : stableSessionHeader(headers, input, sessionAffinity,
           guardOptions.enabled && modelInGuardScope && guardScopeMatches, tenantId);
-        if (sessionHeader) {
-          headers.session_id = sessionHeader;
-          const sessionHash = createHash('sha256').update(SESSION_LOG_SALT).update(String(sessionHeader))
+        rotationIdentity = threadId ? 'thread:' + threadId
+          : incomingSessionValue ? 'header:' + incomingSessionValue.trim()
+            : baseSessionHeader ? 'derived:' + baseSessionHeader : '';
+        sessionRotationKey = rotationIdentity ? String(tenantId ?? '') + '\0' + rotationIdentity : '';
+        rotationStoreKey = rotationIdentity ? 'upstream-rotation:v1:' + rotationIdentity : '';
+        let rotatedSession = '';
+        if (!preserveOnly && sessionRotationKey) {
+          rotatedSession = sessionRotations.get(sessionRotationKey) || '';
+          if (!rotatedSession && rotationStoreKey && sessionAffinity) {
+            try { rotatedSession = sessionAffinity.get(rotationStoreKey, tenantId) || ''; } catch {}
+          }
+        }
+        if (rotatedSession) {
+          for (const name of SESSION_HEADER_NAMES) {
+            if (headers[name] !== undefined) headers[name] = rotatedSession;
+          }
+          headers.session_id = rotatedSession;
+          headers['session-id'] = rotatedSession;
+        } else if (baseSessionHeader) {
+          headers.session_id = baseSessionHeader;
+          const sessionHash = createHash('sha256').update(SESSION_LOG_SALT).update(String(baseSessionHeader))
             .digest('hex').slice(0, 16);
           emit('session-injected', {requestId, sessionHash});
         }
         // A derived cpa-session-* identity is stable even when Codex omitted
         // thread_id and all session headers. Treat it as eligible for the
-        // context guard and use it as the rotation key. Without this, the
-        // request was sent with a stable upstream session but the guard was
-        // disabled and a hard session-turn rejection could not be recovered.
-        stableSession = hadSessionHeader || Boolean(sessionHeader)
+        // context guard and use it as the rotation key; v57 rotation still
+        // requires an enabled guard and a non-bound, stateless request.
+        stableSession = hadSessionHeader || Boolean(baseSessionHeader) || Boolean(rotatedSession)
           || Boolean(threadId && sessionAffinity?.has(threadId, tenantId));
         const repairSessionValue = SESSION_HEADER_NAMES
           .map(name => headers[name])
@@ -1594,9 +1623,10 @@ await onStop({ifIdle, keepConfig});
         } catch { return null; }
       };
       // Learn explicit upstream limits for future in-scope turns. A hard
-      // session-turn rejection is terminal for this request. Never rotate the
-      // upstream identity or replay the rejected request under another session.
-      // Keep the input-item compatibility path limited to a stated hard cap.
+      // session-turn rejection may rotate only the upstream session identifier
+      // for stateless guard-enabled requests while preserving the client thread
+      // and visible history. Bound/stateful requests are never rotated. Keep
+      // the input-item compatibility path limited to a stated hard cap.
       const boundRequest = () => clientBound;
       const hasGeneratedContent = value => [value, value?.response, value?.error, value?.response?.error].some(v => v && (
         ['completed','incomplete'].includes(v.status) || ['response.completed','response.incomplete'].includes(v.type)
@@ -1705,6 +1735,58 @@ await onStop({ifIdle, keepConfig});
           pressureSignal: pressure});
         return 'folded';
       };
+      const trySessionRotation = (value, responseHeaders = {}, unsafe = false) => {
+        if (!contextGuardDecision?.enabled || preserveOnly || boundRequest() || sessionRotated
+            || !sessionRotationKey) return false;
+        if (!isResponses || isCompactionEndpoint || contextGuardDecision.compactionRequest
+            || everForwarded || stopped || res.destroyed) return false;
+        if (unsafe || hasGeneratedContent(value) || vetoRetry(upstreamResponse)
+            || retries >= MAX_RETRIES || Date.now() >= deadlineAt) return false;
+        // A new upstream session cannot validate old encrypted reasoning. Strip
+        // only hidden/unportable history; visible messages and tool pairs stay.
+        let stripped;
+        try {
+          stripped = filterResponsesRequest(input, 'strip', {allowStoreDegradation: false});
+        } catch { return false; }
+        if (stripped.preserved) return false;
+        let nextInput = input;
+        if (!shouldFilter) {
+          if (stripped.removed || stripped.removedItemIds || stripped.removedEncrypted) {
+            nextInput = {...input, input: stripped.body.input};
+          }
+        } else nextInput = stripped.body;
+        const fresh = 'cpa-rotated-' + randomBytes(20).toString('hex');
+        sessionRotated = true;
+        input = nextInput;
+        body = Buffer.from(JSON.stringify(input));
+        headers['content-length'] = String(body.length);
+        requestBytes = body.length;
+        for (const name of SESSION_HEADER_NAMES) {
+          if (headers[name] !== undefined) headers[name] = fresh;
+        }
+        headers.session_id = fresh;
+        headers['session-id'] = fresh;
+        sessionRotations.delete(sessionRotationKey);
+        sessionRotations.set(sessionRotationKey, fresh);
+        while (sessionRotations.size > SESSION_ROTATION_LIMIT) {
+          sessionRotations.delete(sessionRotations.keys().next().value);
+        }
+        if (rotationStoreKey && sessionAffinity) {
+          try { sessionAffinity.set(rotationStoreKey, fresh, tenantId); } catch {}
+        }
+        if (sessionThreadId && sessionAffinity) {
+          try { sessionAffinity.set(sessionThreadId, fresh, tenantId); } catch {}
+        }
+        stats.contextGuardSessionRotations = (stats.contextGuardSessionRotations || 0) + 1;
+        stats.removedReasoningItems += stripped.removed;
+        stats.removedItemIds += stripped.removedItemIds;
+        stats.removedEncryptedParts = (stats.removedEncryptedParts || 0) + (stripped.removedEncrypted || 0);
+        retries++;
+        requestLog('context-guard-session-rotated', {reason: 'session_turn_limit_exceeded',
+          removed: stripped.removed, removedItemIds: stripped.removedItemIds,
+          removedEncrypted: stripped.removedEncrypted || 0});
+        return true;
+      };
       const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false) => {
         const observed = learnObservedLimit(value, responseHeaders);
         if (!isResponses || !diagnostic) return null;
@@ -1717,6 +1799,23 @@ await onStop({ifIdle, keepConfig});
         }
         if (diagnostic.code === 'session_turn_limit_exceeded') {
           stats.contextGuardLimitRejections = (stats.contextGuardLimitRejections || 0) + 1;
+          const rotated = trySessionRotation(value, responseHeaders, unsafe);
+          if (rotated) {
+            requestLog('context-guard-limit-rejected', {model: String(input?.model || ''),
+              hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null,
+              retryable: true, sessionRotated: true});
+            return 'rotated';
+          }
+          if (sessionRotated) {
+            // The one allowed upstream-session rotation already happened and
+            // the replacement session was still rejected. Do not now fold away
+            // older visible turns: preserve the client's conversation and let
+            // the upstream rejection surface after the bounded retry.
+            requestLog('context-guard-limit-rejected', {model: String(input?.model || ''),
+              hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null,
+              retryable: false, sessionRotated: true, rotationExhausted: true});
+            return null;
+          }
           const folded = attemptContextFold('session_turn_limit_exceeded', diagnostic, observed, value, unsafe);
           requestLog('context-guard-limit-rejected', {model: String(input?.model || ''),
             hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null,

@@ -1411,14 +1411,15 @@ test('hard turn-limit rejection on /responses/compact is terminal', async t => {
   assert.equal(forwarded.store, undefined, 'the explicit compact endpoint keeps its compact request shape');
 });
 
-test('derived session identity is reused after a hard turn-limit rejection', async t => {
+test('derived session identity rotates once for a hard turn-limit rejection and the new id is reused', async t => {
   const seen = [], rows = [];
   const guard = {version: 1, enabled: true, turnLimit: 90, inputItemLimit: 800,
     contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}};
-  const {origin} = await fixture(t, async (req, res) => {
+  const {origin, health} = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    seen.push({session: req.headers['session-id'] || req.headers.session_id || ''});
+    seen.push({session: req.headers['session-id'] || req.headers.session_id || '',
+      body: Buffer.concat(chunks).toString('utf8')});
     if (seen.length === 1) {
       res.writeHead(400, {'content-type': 'application/json'});
       res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded', message: 'session reached 105 model turns'}}));
@@ -1432,28 +1433,37 @@ test('derived session identity is reused after a hard turn-limit rejection', asy
   const headers = {'content-type': 'application/json'};
   const body = JSON.stringify({model: 'offline-only', stream: true, input});
   const first = await fetch(origin + '/responses', {method: 'POST', headers, body});
-  assert.equal(first.status, 400);
-  assert.match(await first.text(), /session_turn_limit_exceeded/);
-  assert.equal(seen.length, 1);
+  assert.equal(first.status, 200);
+  assert.match(await first.text(), /response\.completed/);
+  assert.equal(seen.length, 2);
   assert.match(seen[0].session, /^cpa-session-/);
+  assert.match(seen[1].session, /^cpa-rotated-/);
+  assert.notEqual(seen[1].session, seen[0].session);
+  assert.equal(seen[1].body, seen[0].body, 'visible client history must survive the rotation byte-for-byte');
   const followup = await fetch(origin + '/responses', {method: 'POST', headers, body});
   assert.equal(followup.status, 200);
   await followup.text();
-  assert.equal(seen.length, 2);
-  assert.equal(seen[1].session, seen[0].session);
-  assert.ok(!rows.some(row => row.event === 'context-guard-session-rotated'));
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].session, seen[1].session);
+  assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+    && row.reason === 'session_turn_limit_exceeded'));
+  assert.equal((await health()).stats.contextGuardSessionRotations, 1);
 });
 
 test('hard turn-limit failure is not retried after output was delivered', async t => {
   let streamedAttempts = 0;
+  const streamedSessions = [], rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
   const streamed = await fixture(t, (req, res) => {
     req.resume();
     streamedAttempts++;
+    streamedSessions.push(req.headers['session-id'] || '');
     res.writeHead(200, {'content-type': 'text/event-stream'});
     res.end(sse('response.output_text.delta', {delta: 'already delivered'})
       + sse('response.failed', {response: {status: 'failed', error: {code: 'session_turn_limit_exceeded',
         message: 'session reached 105 model turns'}}}));
-  });
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
   const delivered = await fetch(streamed.origin + '/responses', {method: 'POST',
     headers: {'content-type': 'application/json', 'session-id': 'delivered-session'},
     body: JSON.stringify({model: 'offline-only', stream: true,
@@ -1462,6 +1472,235 @@ test('hard turn-limit failure is not retried after output was delivered', async 
   assert.equal(streamedAttempts, 1, 'content sent to Codex must never be replayed');
   assert.match(deliveredBody, /already delivered/);
   assert.match(deliveredBody, /session_turn_limit_exceeded/);
+  assert.equal(streamedSessions[0], 'delivered-session');
+  assert.equal(rows.some(row => row.event === 'context-guard-session-rotated'), false);
+  assert.ok(rows.some(row => row.event === 'stream-error'
+    && row.errorCode === 'session_turn_limit_exceeded_after_content' && row.retryable === false));
+});
+
+test('turn-limit rotation strips hidden history while keeping visible messages and the client tool chain', async t => {
+  const bodies = [], sessions = [], rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    sessions.push(req.headers['session-id'] || '');
+    if (bodies.length === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded',
+        message: 'session reached 105 model turns'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.end(sse('response.completed', {response: {status: 'completed', output: [],
+      usage: {total_tokens: 1}}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+  const payload = {model: 'offline-turn-strip', stream: true, store: false,
+    include: ['reasoning.encrypted_content'],
+    input: [
+      {type: 'message', id: 'msg_user', role: 'user', content: [
+        {type: 'input_text', text: 'keep this'},
+        {type: 'encrypted_content', encrypted_content: 'private-part'}]},
+      {type: 'reasoning', id: 'rs_old', encrypted_content: 'private-reasoning', summary: []},
+      {type: 'message', id: 'msg_assistant', role: 'assistant', content: [
+        {type: 'output_text', text: 'visible answer'}]},
+      {type: 'function_call', id: 'fc_old', call_id: 'call_keep', name: 'shell', arguments: '{"cmd":"pwd"}'},
+      {type: 'function_call_output', id: 'fco_old', call_id: 'call_keep', output: 'visible tool output'}
+    ]};
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'rotate-strip-session'},
+    body: JSON.stringify(payload)});
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /response\.completed/);
+  assert.equal(bodies.length, 2);
+  assert.equal(sessions[0], 'rotate-strip-session');
+  assert.match(sessions[1], /^cpa-rotated-/);
+  const retry = bodies[1];
+  assert.deepEqual(retry.input.map(item => item.type),
+    ['message', 'message', 'function_call', 'function_call_output']);
+  assert.equal(retry.input[0].content[0].text, 'keep this');
+  assert.equal(retry.input[1].content[0].text, 'visible answer');
+  assert.equal(retry.input[2].call_id, 'call_keep');
+  assert.equal(retry.input[2].name, 'shell');
+  assert.equal(retry.input[2].arguments, '{"cmd":"pwd"}');
+  assert.equal(retry.input[3].call_id, 'call_keep');
+  assert.equal(retry.input[3].output, 'visible tool output');
+  assert.equal(retry.input.some(item => item.type === 'reasoning'
+    || JSON.stringify(item).includes('encrypted_content')), false);
+  assert.equal(retry.input.some(item => Object.hasOwn(item, 'id')), false);
+  assert.equal(retry.store, false);
+  assert.deepEqual(retry.include, []);
+  const stats = (await health()).stats;
+  assert.equal(stats.contextGuardSessionRotations, 1);
+  assert.equal(stats.removedReasoningItems, 1);
+  assert.equal(stats.removedItemIds, 4);
+  assert.equal(stats.removedEncryptedParts, 1);
+  assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+    && row.removed === 1 && row.removedItemIds === 4 && row.removedEncrypted === 1));
+});
+
+test('a second hard turn-limit rejection after rotation is not folded away', async t => {
+  const sent = [], rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 20, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.writeHead(400, {'content-type': 'application/json'});
+    res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded',
+      message: 'session reached 26 model turns'}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    getContextGuardConfig: () => guard, retryDelay: () => 0});
+  const input = [];
+  for (let i = 0; i < 25; i++) {
+    input.push({type: 'message', role: 'user', content: 'task ' + i});
+    input.push({type: 'message', role: 'assistant', content: 'progress ' + i});
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'rotate-exhausted-session'},
+    body: JSON.stringify({model: 'offline-rotate-exhausted', stream: false, input})});
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /session_turn_limit_exceeded/);
+  assert.equal(sent.length, 2, 'only the single upstream-session rotation may retry');
+  assert.deepEqual(sent[1].input, sent[0].input,
+    'a failed rotation retry must not fold or discard visible history');
+  assert.equal(rows.filter(row => row.event === 'context-guard-session-rotated').length, 1);
+  assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected'
+    && row.sessionRotated === true && row.retryable === false && row.rotationExhausted === true));
+  assert.equal(rows.some(row => row.event === 'context-guard-local-fold'), false);
+});
+
+test('an SSE lifecycle prelude before a turn-limit failure still rotates without leaking the discarded attempt', async t => {
+  const sessions = [], rows = [];
+  let calls = 0;
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume();
+    calls++;
+    sessions.push(req.headers['session-id'] || '');
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (calls === 1) {
+      res.write(sse('response.created', {response: {id: 'resp_first', status: 'in_progress', output: []}}));
+      res.write(sse('response.in_progress', {response: {id: 'resp_first', status: 'in_progress', output: []}}));
+      res.end(sse('response.failed', {response: {id: 'resp_first', status: 'failed',
+        error: {code: 'session_turn_limit_exceeded', message: 'session reached 105 model turns'}}}));
+      return;
+    }
+    res.end(sse('response.created', {response: {id: 'resp_second', status: 'in_progress', output: []}})
+      + sse('response.completed', {response: {id: 'resp_second', status: 'completed', output: [],
+        usage: {total_tokens: 1}}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'sse-lifecycle-session'},
+    body: JSON.stringify({model: 'offline-sse-turn', stream: true, input: [{role: 'user', content: 'continue'}]})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2);
+  assert.equal(sessions[0], 'sse-lifecycle-session');
+  assert.match(sessions[1], /^cpa-rotated-/);
+  assert.doesNotMatch(text, /resp_first|session_turn_limit_exceeded/);
+  assert.match(text, /resp_second/);
+  assert.equal((text.match(/event: response\.created/g) || []).length, 1,
+    'the discarded attempt must not leak its lifecycle prelude');
+  assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+    && row.reason === 'session_turn_limit_exceeded'));
+});
+
+test('stateful and direct-reference requests never rotate a hard turn-limit rejection', async t => {
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const variants = [
+    ['previous_response_id', {previous_response_id: 'resp_previous'}],
+    ['conversation', {conversation: 'conv_previous'}],
+    ['store', {store: true}],
+    ['background', {background: true}],
+    ['compaction-item', {input: [
+      {type: 'compaction', encrypted_content: 'opaque-compaction'},
+      {type: 'message', role: 'user', content: 'continue'}]}],
+    ['item-reference', {input: [
+      {type: 'item_reference', id: 'msg_reference'},
+      {type: 'message', role: 'user', content: 'continue'}]}]
+  ];
+  for (const [label, extra] of variants) await t.test(label, async t => {
+    const sessions = [], rows = [];
+    let calls = 0;
+    const {origin, health} = await fixture(t, (req, res) => {
+      req.resume();
+      calls++;
+      sessions.push(req.headers['session-id'] || '');
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded',
+        message: 'session reached 105 model turns'}}));
+    }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+    const body = {model: 'offline-bound-turn', stream: false,
+      input: [{role: 'user', content: 'continue'}], ...extra};
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      headers: {'content-type': 'application/json', 'session-id': 'bound-turn-session'},
+      body: JSON.stringify(body)});
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /session_turn_limit_exceeded/);
+    assert.equal(calls, 1);
+    assert.deepEqual(sessions, ['bound-turn-session']);
+    assert.equal(rows.some(row => row.event === 'context-guard-session-rotated'), false);
+    assert.equal((await health()).stats.contextGuardSessionRotations || 0, 0);
+  });
+});
+
+test('the rotated upstream session id survives a filter restart for the same client session', async t => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-rotate-reload-'));
+  t.after(() => fs.rmSync(runtime, {recursive: true, force: true}));
+  const affinityPath = path.join(runtime, 'session-affinity.json');
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const sessions = [], firstRows = [], secondRows = [];
+  const first = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sessions.push(req.headers['session-id'] || '');
+    if (sessions.length === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded',
+        message: 'session reached 105 model turns'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => firstRows.push({event, ...data}), {
+    getContextGuardConfig: () => guard, retryDelay: () => 0,
+    sessionAffinity: new SessionAffinityStore(affinityPath, {maxEntries: 16})});
+  const headers = {'content-type': 'application/json', 'session-id': 'persisted-client-session'};
+  const payload = {model: 'offline-rotate-persist', stream: false,
+    input: [{type: 'message', role: 'user', content: 'continue'}]};
+  const response = await fetch(first.origin + '/responses', {method: 'POST', headers,
+    body: JSON.stringify(payload)});
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(sessions.length, 2);
+  assert.match(sessions[1], /^cpa-rotated-/);
+  assert.ok(firstRows.some(row => row.event === 'context-guard-session-rotated'));
+
+  const reloaded = new SessionAffinityStore(affinityPath, {maxEntries: 16});
+  assert.equal(reloaded.get('upstream-rotation:v1:header:persisted-client-session'), sessions[1],
+    'the synthetic rotation key must persist without storing the raw client session header');
+  const second = await fixture(t, (req, res) => {
+    req.resume();
+    sessions.push(req.headers['session-id'] || '');
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => secondRows.push({event, ...data}), {
+    getContextGuardConfig: () => guard, retryDelay: () => 0, sessionAffinity: reloaded});
+  const followup = await fetch(second.origin + '/responses', {method: 'POST', headers,
+    body: JSON.stringify(payload)});
+  assert.equal(followup.status, 200);
+  await followup.text();
+  assert.equal(sessions.length, 3);
+  assert.equal(sessions[2], sessions[1], 'the next turn must not return to the exhausted upstream session');
+  assert.equal(secondRows.some(row => row.event === 'context-guard-session-rotated'), false);
+  assert.equal((await second.health()).stats.contextGuardSessionRotations || 0, 0);
 });
 
 
@@ -2498,13 +2737,19 @@ test('a post-content SSE rejection is learned from this response only without re
   }, (event,data)=>rows.push({event,...data}), {contextGuardLearnedPath: learnedPath, contextWindowStore: store,
     getContextGuardConfig:()=>normalizeContextGuardOptions({enabled:true,turnLimit:50,inputItemLimit:90,
       contextWindowTokens:1000,autoCompactTokenLimit:900,signalTokens:901})});
+  const attempts = [];
   for (const id of ['fixture-a','fixture-a','fixture-b']) {
     const res = await fetch(origin+'/responses',{method:'POST',headers:{'session-id':id,'content-type':'application/json'},
       body:JSON.stringify({model:'m',stream:true,input:[{role:'user',content:'same'}]})});
     assert.match(await res.text(), /session_turn_limit_exceeded/);
+    attempts.push(n);
   }
   const learned = JSON.parse(fs.readFileSync(learnedPath,'utf8'));
-  assert.equal(n,3);
+  // Delivered content is never replayed. Later rejections arrive before any
+  // output and rotate only the upstream session once, so each of those client
+  // requests makes two upstream attempts.
+  assert.deepEqual(attempts,[1,3,5]);
+  assert.equal(n,5);
   assert.equal(learned.accounts?.[point]?.m?.hardTurnLimit,47);
   assert.equal(learned.models?.m?.hardTurnLimit,83);
   assert.deepEqual(rows.filter(row=>row.event==='request-started').map(row=>row.context.windowRequests),[1,2,1]);
@@ -2550,10 +2795,15 @@ test('window-only learning survives reload without crossing threads or exposing 
   await post(next,'private-a','window-2');
   const learned = JSON.parse(fs.readFileSync(learnedPath,'utf8'));
   const started = rows.filter(r => r.event === 'request-started');
-  assert.equal(n,5);
+  // The first hard-turn rejection rotates the upstream id once; every other
+  // client request succeeds on its first attempt.
+  assert.equal(n,6);
   assert.equal(learned.accounts[point].m.turnLimit,34);
   assert.deepEqual(started.map(r=>r.context.windowRequests),[1,2,3,1,1]);
-  assert.deepEqual(started.map(r=>r.context.turnLimit),[90,34,51,90,90]);
+  // The first request's rotation retry has no channel header, so the second
+  // observed response replaces the account-specific 34-turn lesson with the
+  // model-wide 51-turn lesson before the next client request starts.
+  assert.deepEqual(started.map(r=>r.context.turnLimit),[90,51,51,90,90]);
   const health = await next.health();
   assert.equal(health.contextGuard.windowLimitCount,1);
   assert.equal(health.contextGuard.windowLimits[0].turnLimit,51);
@@ -3513,8 +3763,8 @@ test('a Pirten near-250K rejection folds once and forces a compaction signal on 
   assert.equal((await health()).stats.contextGuardLocalFolds, 1);
 });
 
-test('a foldable hard turn-limit rejection retries once with fewer turns and preserves the session identity', async t => {
-  const sent = [], rows = [];
+test('a hard turn-limit rejection rotates the upstream session once and preserves visible history in-session', async t => {
+  const sent = [], sessions = [], rows = [];
   let calls = 0;
   const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
     contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
@@ -3522,6 +3772,7 @@ test('a foldable hard turn-limit rejection retries once with fewer turns and pre
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    sessions.push(req.headers['session-id'] || '');
     calls++;
     res.writeHead(calls === 1 ? 400 : 200, {'content-type': 'application/json'});
     if (calls === 1) {
@@ -3541,13 +3792,17 @@ test('a foldable hard turn-limit rejection retries once with fewer turns and pre
     body: JSON.stringify({model: 'offline-fold-turn', stream: true, input})});
   assert.equal(response.status, 200);
   assert.equal(calls, 2);
-  assert.ok(sent[1].input.length < sent[0].input.length);
+  assert.equal(sessions[0], 'fold-turn-session');
+  assert.match(sessions[1], /^cpa-rotated-/);
+  assert.notEqual(sessions[1], sessions[0]);
+  assert.deepEqual(sent[1].input, sent[0].input, 'visible history is kept while only the upstream session changes');
   assert.equal(rows.filter(row => row.event === 'request-started').length, 1);
-  assert.ok(rows.some(row => row.event === 'context-guard-local-fold'
-    && row.trigger === 'session_turn_limit_exceeded'));
-  assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected' && row.retryable === true));
-  assert.equal(rows.some(row => row.event === 'context-guard-session-rotated'), false);
-  assert.equal((await health()).stats.contextGuardLocalFolds, 1);
+  assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+    && row.reason === 'session_turn_limit_exceeded'));
+  assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected'
+    && row.retryable === true && row.sessionRotated === true));
+  assert.equal(rows.some(row => row.event === 'context-guard-local-fold'), false);
+  assert.equal((await health()).stats.contextGuardSessionRotations, 1);
 });
 
 test('explicit account capability rejections retry within two bounded replays across HTTP and SSE', async t => {
@@ -3681,7 +3936,7 @@ test('a rejected /responses/compact request returns an assistant replacement mes
   assert.match(value.output[0].content[0].text, /verify and publish/);
 });
 
-test('masked generic 400 limit rejections fold by learned/item evidence instead of dead-ending', async t => {
+test('masked generic 400 limit rejections recover by learned/item evidence instead of dead-ending', async t => {
   const generic = JSON.stringify({error: {type: 'upstream_error', code: 'upstream_error',
     message: 'Upstream request failed'}});
   await t.test('masked input-item limit', async t => {
@@ -3711,13 +3966,14 @@ test('masked generic 400 limit rejections fold by learned/item evidence instead 
     assert.ok(rows.some(row => row.event === 'context-guard-input-trimmed' && row.retry === 1));
   });
   await t.test('masked turn limit', async t => {
-    const sent = [], rows = [];
+    const sent = [], sessions = [], rows = [];
     const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 20, inputItemLimit: 800,
       contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
     const {origin} = await fixture(t, async (req, res) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      sessions.push(req.headers['session-id'] || '');
       if (sent.length === 1) {
         res.writeHead(400, {'content-type': 'application/json'});
         res.end(generic);
@@ -3736,10 +3992,15 @@ test('masked generic 400 limit rejections fold by learned/item evidence instead 
       body: JSON.stringify({model: 'offline-masked-turn', stream: false, input})});
     assert.equal(response.status, 200);
     assert.equal(sent.length, 2);
-    assert.ok(sent[1].input.length < sent[0].input.length);
-    assert.ok(rows.some(row => row.event === 'context-guard-local-fold'
-      && row.trigger === 'session_turn_limit_exceeded'));
-    assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected' && row.retryable === true));
+    assert.equal(sessions[0], 'masked-turn-limit');
+    assert.match(sessions[1], /^cpa-rotated-/);
+    assert.deepEqual(sent[1].input, sent[0].input,
+      'masked turn-limit recovery must not drop visible history');
+    assert.ok(rows.some(row => row.event === 'context-guard-session-rotated'
+      && row.reason === 'session_turn_limit_exceeded'));
+    assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected'
+      && row.retryable === true && row.sessionRotated === true));
+    assert.equal(rows.some(row => row.event === 'context-guard-local-fold'), false);
   });
 });
 

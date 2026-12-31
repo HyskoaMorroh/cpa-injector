@@ -749,12 +749,20 @@ function formatLog(row) {
       message = 'COMPACT-SKIP ' + (row.reason || 'unknown') + ' turns=' + row.historyTurns + ' items=' + row.inputItems;
       note = '自动压缩未触发；原因 ' + (row.reason || 'unknown') + '，不会改写或丢弃会话输入'; break;
     case 'context-guard-session-rotated':
-      message = 'SESSION-ROTATED event from a pre-v26 log';
-      note = '仅用于解释历史日志；新版本在上游会话轮次硬限制后不再轮换 ID 或重放'; break;
+      message = 'SESSION-ROTATED reason=' + (row.reason || 'session_turn_limit_exceeded')
+        + ' removed=' + (row.removed ?? 0) + ' encrypted=' + (row.removedEncrypted ?? 0);
+      note = '仅轮换发往上游的会话标识并在原客户端会话内重试；客户端线程、可见消息与工具链保留，隐藏且不可移植的历史会被移除'; break;
     case 'context-guard-limit-rejected':
       message = 'LIMIT REJECTED model=' + (row.model || '?') + ' hardTurns='
-        + (row.hardTurnLimit ?? '?') + ' retryable=false';
-      note = '上游已拒绝本会话轮次，本请求不重放；已按明确响应学习未来预防阈值。'; break;
+        + (row.hardTurnLimit ?? '?') + ' retryable=' + Boolean(row.retryable)
+        + (row.sessionRotated ? ' session-rotated' : '');
+      note = row.sessionRotated && row.retryable
+        ? '已仅轮换上游会话标识并重放同一请求，客户端会话不变'
+        : row.retryable
+          ? '已尝试安全折叠/恢复并重试；客户端会话不变'
+          : row.sessionRotated
+            ? '已轮换上游会话标识并重试一次，但新会话仍被拒绝；未继续折叠或丢弃可见历史'
+            : '上游已拒绝本会话轮次，本请求未重放；已按明确响应学习未来预防阈值。'; break;
     case 'context-guard-input-trimmed':
       message = 'INPUT-TRIM removed=' + (row.removed ?? '?') + ' kept=' + (row.kept ?? '?');
       note = '上游拒绝超过输入项上限，已保留最新一组完整 user turn 后重试；这是紧急恢复路径'; break;

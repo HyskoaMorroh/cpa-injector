@@ -220,7 +220,66 @@ token.
   mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
   so this is documentation/policy parity rather than a new behavior.
 
-## Continuity and heartbeat recovery (filter v52, package 12.13.0)
+## In-session hard turn-limit recovery (filter v57, package 12.17.0)
+
+- A stateless Responses request in guard scope that reaches an upstream
+  `session_turn_limit_exceeded` rejection may rotate **only the upstream
+  session identifier** and retry once inside the same client conversation. The
+  client thread, visible messages, client tool calls and outputs, tool
+  definitions and output budget remain intact. This is not a new client
+  session: the filter never tells Codex to start a new session and never alters
+  the client's thread identity. Output already delivered to the client is never
+  replayed.
+- Rotation requires an enabled, in-scope guard on a non-preserve-only,
+  non-bound request, before any semantic or committed output, with remaining
+  retry budget and no compaction handling. Requests carrying
+  `previous_response_id`, `conversation`, `store:true`, `background:true`,
+  compaction or item references, or top-level non-reasoning encrypted state
+  are never rotated. A compaction endpoint or compaction prompt is excluded.
+- Before the retry, the request passes through the existing history filter in
+  `strip` mode. Only hidden, non-portable history is removed: reasoning items,
+  nested encrypted content and optional server item IDs. Visible messages and
+  client tool pairs stay. The envelope is not replaced wholesale: model,
+  stream, stateless store choice, effort, tools and output budget remain; on
+  filtered routes the `reasoning.encrypted_content` include entry is removed
+  together with the hidden history. The retry body is reserialized and its
+  content length updated. If stripping cannot be done safely, rotation is
+  abandoned and the existing bounded folding/error path applies.
+- The replacement identifier is `cpa-rotated-` plus 20 random bytes in hex and
+  replaces every supported existing session header plus canonical
+  `session-id`/`session_id`. A salted, bounded (1024 entries) in-memory map is
+  keyed by tenant plus thread, incoming session header or derived session
+  identity; it is also persisted through the existing
+  `session-affinity.json` store under a synthetic `upstream-rotation:v1:` key
+  (never the raw client session header). Threaded requests also update the
+  thread affinity. A restart or later client turn reuses the rotated ID for
+  the same original client session instead of returning to the exhausted
+  upstream session.
+- SSE responses that emitted only a content-free `response.created` /
+  `response.in_progress` prelude before `response.failed` are still retryable;
+  the discarded attempt's prelude is not leaked to the client. A text,
+  reasoning or tool delta already forwarded to the client blocks rotation and
+  every other replay. Guard-disabled, out-of-scope, stateful/bound and
+  already-delivered requests keep the previous behavior.
+- If the replacement upstream session is rejected with the same hard turn
+  limit, the request surfaces that rejection after the single rotation retry.
+  It does not continue into history folding that would discard older visible
+  turns; the failure is logged with `retryable:false`, `sessionRotated:true`
+  and `rotationExhausted:true`.
+- `stats.contextGuardSessionRotations` counts successful rotations.
+  `context-guard-session-rotated` records the reason and removed hidden
+  counts; `context-guard-limit-rejected` includes `retryable:true` and
+  `sessionRotated:true` when the retry is dispatched. The local log formatter
+  and observatory render these events without logging request content or raw
+  session identifiers.
+- Verified by targeted regressions plus the full core test suite: visible
+  history and tool chains survive; hidden reasoning, nested encryption,
+  optional item IDs and `include` entries are stripped; the rotated ID is
+  reused across turns and across a restart; stateful/direct-reference requests
+  never rotate; a delivered streaming rejection is not replayed; and a
+  content-free SSE lifecycle prelude does not prevent rotation.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v57)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
@@ -231,8 +290,11 @@ token.
 - A compacted request is fully buffered (with heartbeats); if a heartbeat has
   already committed SSE headers, the summary is appended as normal assistant
   events rather than opening a second response.
-- Hard turn/context rejections before output can be folded once with the safe
-  turn-window planner and retried. Near-250K evidence is treated as a soft
+- Hard context rejections before output can be folded once with the safe
+  turn-window planner and retried. A hard turn-limit rejection uses the v57
+  upstream-session rotation above when eligible; bounded folding remains only
+  as the fallback for safe histories that cannot rotate. Near-250K evidence is
+  treated as a soft
   pressure signal: the retry folds once and asks Codex to compact. When native
   compaction has failed for a window, later turns use a safe local fold while
   that pause is active. Requests retaining `previous_response_id`, `conversation`

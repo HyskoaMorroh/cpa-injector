@@ -668,7 +668,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, remote.REMOTE_SERVICE);
-  assert.equal(health.json.filterVersion, 56);
+  assert.equal(health.json.filterVersion, 57);
   assert.equal(health.json.upstream, stub.origin);
   assert.equal(health.json.guard.enabled, true);
   assert.equal(health.json.guard.turnLimit, 90);
@@ -844,7 +844,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
   });
   assert.equal(snapshot.status, 200);
   assert.ok(snapshot.json.snapshot.totals.requests >= 1);
-  assert.equal(snapshot.json.state.filterVersion, 56);
+  assert.equal(snapshot.json.state.filterVersion, 57);
   assert.equal(snapshot.json.state.state, 'filtering');
   assert.equal(snapshot.json.state.upstream, stub.origin);
   assert.equal(snapshot.json.state.contextGuard.enabled, true);
@@ -902,7 +902,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
     assert.ok(dataLine, 'SSE frame carries a snapshot');
     return JSON.parse(dataLine.slice(6));
   });
-  assert.equal(payloads[0].state.filterVersion, 56);
+  assert.equal(payloads[0].state.filterVersion, 57);
   assert.ok(payloads[1].snapshot.totals.requests >= 1);
   assert.equal(payloads[1].state.observer.status, 'ready');
   assert.equal(payloads[1].state.observer.counts.channels, 0);
@@ -1992,7 +1992,13 @@ test('x-cpa-route-id limit evidence is learned into hashed accounts and no raw i
   });
   assert.equal(response.status, 400);
   assert.equal(response.json.error.code, 'session_turn_limit_exceeded');
-  assert.equal(stub.requests.length, 1, 'deterministic limit rejections are not replayed');
+  assert.equal(stub.requests.length, 2,
+    'a hard turn-limit rejection rotates the upstream session once before returning the deterministic failure');
+  const sessionHeader = record => record.headers['session-id'] || record.headers.session_id || '';
+  assert.match(sessionHeader(stub.requests[0]), /^cpa-session-/);
+  assert.match(sessionHeader(stub.requests[1]), /^cpa-rotated-/);
+  assert.deepEqual(stub.requests[1].body.input, stub.requests[0].body.input,
+    'the rotation retry must keep the same visible client input');
 
   const fingerprint = createHash('sha256').update(routeId).digest('hex').slice(0, 16);
   const learned = readJsonFile(path.join(service.stateDir, 'context-guard-learned.json'));
@@ -2076,7 +2082,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const selfJson = JSON.parse(selfCheck.stdout.trim().split(/\r?\n/).pop());
   assert.equal(selfJson.event, 'self-check');
   assert.equal(selfJson.ok, true);
-  assert.equal(selfJson.filterVersion, 56);
+  assert.equal(selfJson.filterVersion, 57);
   assert.equal(selfJson.upstream, stub.origin);
   assert.equal(selfJson.policyPath, policyPath);
   assert.equal(selfJson.guard.enabled, true);
@@ -2109,7 +2115,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const healthJson = JSON.parse(healthy.stdout.trim().split(/\r?\n/).pop());
   assert.equal(healthJson.event, 'healthcheck');
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.filterVersion, 56);
+  assert.equal(healthJson.filterVersion, 57);
   assert.equal(healthJson.upstream, stub.origin);
 
   // A closed loopback port must make --healthcheck fail.

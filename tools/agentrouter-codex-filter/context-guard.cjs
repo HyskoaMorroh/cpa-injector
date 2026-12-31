@@ -14,10 +14,11 @@ const DEFAULT_PROTOCOLS = Object.freeze(['responses']);
 const DEFAULT_COMPACTION_PROMPT = 'You are performing a CONTEXT CHECKPOINT COMPACTION.';
 // A deterministic compaction rejection (for example invalid_prompt) means the
 // next proactive compaction for this model is likely to fail the same way.
-// Pause only the synthetic-usage signal. An upstream session-turn rejection is
-// terminal for that request. Explicit numeric input-item limits may still use
-// the separate one-time emergency trim path. A successful compaction clears the
-// pause immediately.
+// Pause only the synthetic-usage signal. A stateless guard-enabled session-turn
+// rejection can rotate only the upstream session identifier and retry in the
+// same client conversation; bound/stateful requests are never rotated. Explicit
+// numeric input-item limits may still use the separate one-time emergency trim
+// path. A successful compaction clears the pause immediately.
 const COMPACTION_FAILURE_PAUSE_MS = 6 * 60 * 60 * 1000;
 function validPersistedSessionId(value) {
   return typeof value === 'string' && (value.startsWith('cpa-session-') || value.startsWith('cpa-rotated-'));
