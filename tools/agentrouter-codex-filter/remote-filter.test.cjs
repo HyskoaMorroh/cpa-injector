@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const vm = require('node:vm');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {createHash} = require('node:crypto');
@@ -447,13 +448,15 @@ test('remote config defaults and environment overrides follow the documented con
   assert.equal(config.policyPath, path.join(ROOT, 'remote-context-guard.json'));
   assert.deepEqual([...config.agentrouterModels], []);
   assert.deepEqual(config.overrides, {});
+  assert.equal(config.dashboardToken, '');
   const custom = remote.resolveConfig({
     REMOTE_FILTER_UPSTREAM: 'http://sub2api:8080', REMOTE_FILTER_PORT: '9000', REMOTE_FILTER_HOST: '127.0.0.1',
     REMOTE_FILTER_STATE_DIR: path.join(os.tmpdir(), 'cpa-remote-config'),
     REMOTE_FILTER_MAX_BODY_BYTES: '123456', REMOTE_FILTER_MAX_ACTIVE: '7',
     REMOTE_FILTER_DEADLINE_MS: '5000', REMOTE_FILTER_HEARTBEAT_MS: '1000',
     REMOTE_FILTER_MAX_SESSION_ENTRIES: '20', REMOTE_FILTER_MAX_WINDOW_ENTRIES: '30',
-    REMOTE_FILTER_AGENTROUTER_MODELS: 'model-agt, model-two'
+    REMOTE_FILTER_AGENTROUTER_MODELS: 'model-agt, model-two',
+    REMOTE_FILTER_DASHBOARD_TOKEN: 'dashboard-token-0123456789abcdef'
   });
   assert.equal(custom.port, 9000);
   assert.equal(custom.host, '127.0.0.1');
@@ -464,8 +467,10 @@ test('remote config defaults and environment overrides follow the documented con
   assert.equal(custom.overrides.deadlineMs, 5000);
   assert.equal(custom.overrides.heartbeatMs, 1000);
   assert.deepEqual([...custom.agentrouterModels], ['model-agt', 'model-two']);
+  assert.equal(custom.dashboardToken, 'dashboard-token-0123456789abcdef');
   assert.throws(() => remote.resolveConfig({REMOTE_FILTER_UPSTREAM: 'http://127.0.0.1:8080', REMOTE_FILTER_MAX_ACTIVE: '-1'}), /REMOTE_FILTER_MAX_ACTIVE/);
   assert.throws(() => remote.resolveConfig({REMOTE_FILTER_UPSTREAM: 'http://127.0.0.1:8080', REMOTE_FILTER_MAX_BODY_BYTES: 'abc'}), /REMOTE_FILTER_MAX_BODY_BYTES/);
+  assert.throws(() => remote.resolveConfig({REMOTE_FILTER_UPSTREAM: 'http://127.0.0.1:8080', REMOTE_FILTER_DASHBOARD_TOKEN: 'short'}), /REMOTE_FILTER_DASHBOARD_TOKEN/);
   assert.throws(() => remote.resolveConfig({}), /REMOTE_FILTER_UPSTREAM/);
 });
 
@@ -554,7 +559,10 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
     ['GET', '/v1/responses/extra'], ['POST', '/v1/responses/compact/extra'], ['GET', '/v1/responses%2Fcompact'],
     ['GET', '/__codex_filter__/health'], ['POST', '/__codex_filter__/stop'], ['GET', '/__codex_filter__/ui'],
     ['GET', '/__codex_filter__/observer'], ['GET', '/__codex_filter__/ui/stream'],
-    ['GET', '/__remote_filter__/'], ['GET', '/__remote_filter__/stop'], ['GET', '/__remote_filter__/dashboard']
+    ['GET', '/__remote_filter__/'], ['GET', '/__remote_filter__/stop'], ['GET', '/__remote_filter__/dashboard'],
+    ['GET', '/__remote_filter__/ui'], ['GET', '/__remote_filter__/ui/stream'], ['GET', '/__remote_filter__/ui/snapshot'],
+    ['GET', '/__remote_filter__/ui/login'], ['POST', '/__remote_filter__/ui/login'], ['POST', '/__remote_filter__/ui/logout'],
+    ['GET', '/__remote_filter__/ui/session'], ['GET', '/__remote_filter__/ui/token']
   ];
   for (const [method, route] of notFound) {
     const denied = await requestRaw(service.origin, route, {method, headers: {'x-filter-token': 'guess', authorization: 'Bearer browser-secret-key'}});
@@ -569,6 +577,446 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(healthMethodDenied.json.error.code, 'method_not_allowed');
   // A browser/unknown path never reaches the upstream or creates a request record.
   assert.equal(stub.requests.filter(record => record.url !== '/v1/responses' && !record.url.startsWith('/v1/responses?') && !record.url.startsWith('/v1/responses/compact?')).length, 0);
+});
+
+test('remote observatory uses an HttpOnly login session, protects live data and reports real learned evidence', {timeout: 30000}, async t => {
+  const token = 'dashboard-test-token-0123456789abcdef';
+  const stub = await startSseStub(t);
+  const service = await startRemote(t, {upstream: stub.origin,
+    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token}});
+  const apiResponse = await requestRaw(service.origin, '/v1/responses', {
+    headers: {authorization: 'Bearer secret-dashboard-client', 'content-type': 'application/json'},
+    body: {model: 'gpt-dashboard-test', stream: true, input: [{type: 'message', role: 'user', content: 'live data'}]}
+  });
+  assert.equal(apiResponse.status, 200);
+
+  const ui = await requestRaw(service.origin, '/__remote_filter__/ui', {method: 'GET'});
+  assert.equal(ui.status, 200);
+  assert.match(String(ui.headers['content-type']), /^text\/html/);
+  assert.match(ui.text, /Codex 远程过滤观测台/);
+  assert.match(ui.text, /var ADMIN = '\/__remote_filter__';/);
+  assert.match(ui.text, /new EventSource\(ADMIN \+ '\/ui\/stream'\)/);
+  assert.match(ui.text, /remoteLogin/);
+  assert.match(ui.text, /\/ui\/login/);
+  assert.match(ui.text, /\/ui\/logout/);
+  assert.match(ui.text, /\/ui\/session/);
+  assert.match(ui.text, /id="loginMessage"/);
+  assert.match(ui.text, /id="remoteLogout"/);
+  for (const forbidden of ['/__codex_filter__', '/ui/token', '?token=', 'localStorage', '127.0.0.1',
+    'renderLocalTurns', 'updateTurnWindowPanel', 'node filter.cjs', '本页数据仅限本机访问', '本机访问令牌',
+    '今日事件总览（本机日期）', '__remote_filter__/turn-window', 'id="turnWindowCard"', 'turnWindowStatus']) {
+    assert.equal(ui.text.includes(forbidden), false, 'remote dashboard must not contain ' + forbidden);
+  }
+  assert.match(ui.text, /远程过滤器观测台。请输入访问令牌/);
+  assert.match(ui.text, /证据来自 Sub2API 响应头与持久学习文件/);
+  assert.match(ui.text, /远程学习 · 响应头与持久证据 → 渠道能力与限额/);
+  assert.match(ui.text, /本机 Codex 与 CC Switch 日志不在远程采集范围内/);
+  assert.equal(ui.text.includes('硬上下文'), true, 'remote channels must render context-cap evidence');
+  assert.equal(ui.text.includes('未记录硬限额'), true, 'remote channels must not claim an uncollected error count');
+  assert.equal(ui.text.includes(token), false);
+  const csp = String(ui.headers['content-security-policy'] || '');
+  assert.match(csp, /connect-src 'self'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.equal(ui.headers['x-frame-options'], 'DENY');
+  assert.equal(ui.headers['referrer-policy'], 'no-referrer');
+
+  const loginGet = await requestRaw(service.origin, '/__remote_filter__/ui/login', {method: 'GET'});
+  assert.equal(loginGet.status, 405);
+  assert.equal(loginGet.headers.allow, 'POST');
+  const loginWrong = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json'}, body: {token: 'wrong-token-0123456789'}
+  });
+  assert.equal(loginWrong.status, 401);
+  assert.equal(loginWrong.json.error.code, 'invalid_dashboard_token');
+  assert.equal(loginWrong.headers['set-cookie'], undefined);
+  const loginForm = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'text/plain'}, body: {token}
+  });
+  assert.equal(loginForm.status, 415);
+  assert.equal(loginForm.json.error.code, 'unsupported_media_type');
+  const oversizedLogin = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json'}, body: {token, padding: 'x'.repeat(4500)}
+  });
+  assert.equal(oversizedLogin.status, 413);
+  assert.equal(oversizedLogin.json.error.code, 'body_too_large');
+  const crossLogin = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json', origin: 'https://evil.example',
+      'sec-fetch-site': 'cross-site', host: 'api.example.test'}, body: {token}
+  });
+  assert.equal(crossLogin.status, 403);
+  assert.equal(crossLogin.json.error.code, 'cross_origin_dashboard_request');
+  assert.equal(crossLogin.headers['set-cookie'], undefined);
+  const login = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json', 'x-forwarded-proto': 'https',
+      origin: service.origin, 'sec-fetch-site': 'same-origin'}, body: {token}
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.json.ok, true);
+  assert.equal(login.text.includes(token), false);
+  const setCookieHeader = login.headers['set-cookie'];
+  const setCookie = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+  assert.match(String(setCookie), /^cpa_remote_dashboard=/);
+  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/', 'Max-Age=43200', 'Secure']) {
+    assert.equal(String(setCookie).includes(attribute), true, 'login cookie should include ' + attribute);
+  }
+  const cookie = String(setCookie).split(';')[0];
+
+  const session = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET', headers: {cookie}});
+  assert.equal(session.status, 200);
+  assert.deepEqual(session.json, {authenticated: true});
+  assert.equal(session.text.includes(token), false);
+  const sessionBearer = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {authorization: 'Bearer ' + token}
+  });
+  assert.equal(sessionBearer.status, 200);
+  const sessionNone = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET'});
+  assert.equal(sessionNone.status, 401);
+  assert.match(sessionNone.json.error.code, /dashboard_token/);
+  const queryEncoded = encodeURIComponent(token);
+  const sessionQuery = await requestRaw(service.origin, '/__remote_filter__/ui/session?token=' + queryEncoded, {method: 'GET'});
+  assert.equal(sessionQuery.status, 401, 'query-string tokens must not authenticate');
+  const snapshotQuery = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?token=' + queryEncoded, {method: 'GET'});
+  assert.equal(snapshotQuery.status, 401, 'query-string tokens must not authenticate');
+  for (const suffix of ['snapshot', 'stream']) {
+    const denied = await requestRaw(service.origin, '/__remote_filter__/ui/' + suffix, {method: 'GET'});
+    assert.equal(denied.status, 401, suffix);
+    assert.match(denied.json.error.code, /dashboard_token/);
+  }
+  const tokenRoute = await requestRaw(service.origin, '/__remote_filter__/ui/token', {
+    method: 'GET', headers: {authorization: 'Bearer ' + token}
+  });
+  assert.equal(tokenRoute.status, 404);
+
+  const snapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {authorization: 'Bearer ' + token}
+  });
+  assert.equal(snapshot.status, 200);
+  assert.ok(snapshot.json.snapshot.totals.requests >= 1);
+  assert.equal(snapshot.json.state.filterVersion, 48);
+  assert.equal(snapshot.json.state.state, 'filtering');
+  assert.equal(snapshot.json.state.upstream, stub.origin);
+  assert.equal(snapshot.json.state.contextGuard.enabled, true);
+  assert.equal(snapshot.json.state.contextGuard.bufferAlwaysModels.length, 3);
+  assert.equal(snapshot.json.state.contextGuard.bufferModels.includes('gpt-6.3-astra'), true);
+  assert.ok(snapshot.json.state.stats.requests >= 1);
+  assert.equal(snapshot.json.state.contextGuardWindowLimit, 16384);
+  assert.equal(snapshot.json.state.sessionAffinityLimit, 8192);
+  assert.equal(snapshot.json.state.observer.status, 'ready');
+  assert.equal(typeof snapshot.json.state.observer.channels, 'object');
+  assert.equal(JSON.stringify(snapshot.json).includes(token), false);
+  assert.equal(JSON.stringify(snapshot.json).includes('secret-dashboard-client'), false);
+
+  const cookieSnapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {cookie}
+  });
+  assert.equal(cookieSnapshot.status, 200);
+  assert.equal(cookieSnapshot.json.state.filterVersion, 48);
+  const crossLogout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', host: 'api.example.test'}
+  });
+  assert.equal(crossLogout.status, 403);
+  assert.equal(crossLogout.json.error.code, 'cross_origin_dashboard_request');
+  assert.equal(crossLogout.headers['set-cookie'], undefined);
+  const logout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {origin: service.origin, 'sec-fetch-site': 'same-origin'}
+  });
+  assert.equal(logout.status, 200);
+  const clearCookieHeader = logout.headers['set-cookie'];
+  const clearCookie = Array.isArray(clearCookieHeader) ? clearCookieHeader[0] : clearCookieHeader;
+  assert.match(String(clearCookie), /Max-Age=0/);
+  assert.match(String(clearCookie), /HttpOnly/);
+  assert.match(String(clearCookie), /SameSite=Strict/);
+
+  const controller = new AbortController();
+  const live = await fetch(service.origin + '/__remote_filter__/ui/stream', {
+    headers: {cookie}, signal: controller.signal
+  });
+  assert.equal(live.status, 200);
+  assert.match(String(live.headers.get('content-type')), /^text\/event-stream/);
+  assert.equal(live.headers.get('x-accel-buffering'), 'no');
+  const reader = live.body.getReader();
+  let sseBuffer = '';
+  const frames = [];
+  const deadline = Date.now() + 6000;
+  while (frames.length < 2 && Date.now() < deadline) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    sseBuffer += Buffer.from(value).toString('utf8');
+    let split;
+    while ((split = sseBuffer.indexOf('\n\n')) >= 0) {
+      const block = sseBuffer.slice(0, split);
+      sseBuffer = sseBuffer.slice(split + 2);
+      if (block.includes('event: snapshot')) frames.push(block);
+    }
+  }
+  assert.equal(frames.length, 2, 'observatory should stream repeated live snapshots');
+  const payloads = frames.map(block => {
+    const dataLine = block.split(/\r?\n/).find(line => line.startsWith('data: '));
+    assert.ok(dataLine, 'SSE frame carries a snapshot');
+    return JSON.parse(dataLine.slice(6));
+  });
+  assert.equal(payloads[0].state.filterVersion, 48);
+  assert.ok(payloads[1].snapshot.totals.requests >= 1);
+  assert.equal(payloads[1].state.observer.status, 'ready');
+  assert.equal(payloads[1].state.observer.counts.channels, 0);
+  await reader.cancel().catch(() => {});
+  controller.abort();
+
+  // Learned evidence: windows and accounts must not be inflated into fake
+  // channels, the channel map uses full fingerprints, and reads are cached by
+  // file stamp. This also exercises truthfulness when the file becomes invalid.
+  const learnedPath = path.join(service.stateDir, 'context-guard-learned.json');
+  const at = index => `2026-12-31T03:0${index}:00.000Z`;
+  const windowKey = letter => letter.repeat(64);
+  const learnedDoc = {
+    version: 1,
+    models: {
+      'model-one': {hardTurnLimit: 100, turnLimit: 85, observedAt: at(0), source: 'observed-upstream-error'},
+      'model-two': {inputItemLimit: 800, observedAt: at(1), source: 'observed-upstream-error'},
+      'model-three': {hardContextTokens: 200000, observedAt: at(2), source: 'observed-upstream-error'},
+      'model-four': {hardTurnLimit: 120, observedAt: at(3), source: 'observed-upstream-error'},
+      'model-five': {scope: 'window', hardTurnLimit: 130, observedAt: at(2), source: 'observed-upstream-error'}
+    },
+    windows: {
+      [windowKey('a')]: {model: 'model-one', hardInputItemLimit: 900, observedAt: at(0), source: 'observed-upstream-error'},
+      [windowKey('b')]: {model: 'model-two', hardTurnLimit: 110, observedAt: at(1), source: 'observed-upstream-error'},
+      [windowKey('c')]: {model: 'model-three', hardContextTokens: 250000, observedAt: at(2), source: 'observed-upstream-error'},
+      [windowKey('e')]: {model: 'model-five', hardTurnLimit: 130, observedAt: at(2), source: 'observed-upstream-error'}
+    },
+    accounts: {
+      a1b2c3d4e5f60718: {
+        'model-one': {hardTurnLimit: 99, observedAt: at(0), source: 'observed-upstream-error'},
+        'model-two': {hardInputItemLimit: 790, observedAt: at(1), source: 'observed-upstream-error'}
+      },
+      b1c2d3e4f5a60718: {
+        'model-three': {hardContextTokens: 180000, observedAt: at(2), source: 'observed-upstream-error'}
+      }
+    },
+    compactionFailures: {
+      [windowKey('d')]: {model: 'model-one', failures: 2, lastErrorCode: 'native_compaction_rejected',
+        observedAt: at(3), source: 'native-compaction'}
+    },
+    bufferAlwaysEvidence: {
+      'model-one': {observedAt: at(3), kind: 'stream-interrupted', errorCode: 'stream_incomplete'}
+    }
+  };
+  fs.writeFileSync(learnedPath, JSON.stringify(learnedDoc, null, 2) + '\n', 'utf8');
+  const learnedSnapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {authorization: 'Bearer ' + token}
+  });
+  assert.equal(learnedSnapshot.status, 200);
+  const observer = learnedSnapshot.json.state.observer;
+  assert.equal(observer.status, 'ready');
+  assert.ok(observer.generatedAt, 'observer timestamp should come from the persistent file');
+  assert.equal(observer.counts.models, 4, 'window-scoped model rollups must not be counted twice');
+  assert.equal(observer.counts.learnedWindows, 4);
+  assert.equal(observer.counts.learnedAccounts, 2);
+  assert.equal(observer.counts.accountRules, 3);
+  assert.equal(observer.counts.channels, 2);
+  assert.equal(observer.counts.compactionFailures, 1);
+  assert.equal(observer.counts.bufferAlwaysEvidence, 1);
+  assert.equal(observer.counts.evidence, 13);
+  assert.deepEqual(Object.keys(observer.channels).sort(), ['a1b2c3d4e5f60718', 'b1c2d3e4f5a60718']);
+  assert.deepEqual(observer.channels.a1b2c3d4e5f60718.models.sort(), ['model-one', 'model-two']);
+  assert.equal(observer.channels.a1b2c3d4e5f60718.hardTurnLimit, 99);
+  assert.equal(observer.channels.a1b2c3d4e5f60718.hardInputItemLimit, 790);
+  assert.equal(observer.channels.b1c2d3e4f5a60718.hardContextTokens, 180000);
+  assert.equal(observer.recentEvidence.length, 13);
+  assert.equal(observer.recentEvidence.some(item => item.host === '窗口模型规则'), false);
+  assert.equal(observer.recentEvidence.some(item => item.source === 'remote-compaction'
+    && item.kind === 'native_compaction_failed'), true);
+  assert.equal(observer.sources.codexSessions.available, false);
+  assert.equal(observer.sources.sub2apiOps.available, false);
+  assert.equal(learnedSnapshot.text.includes(token), false);
+
+  fs.writeFileSync(learnedPath, '{broken', 'utf8');
+  const degraded = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {authorization: 'Bearer ' + token}
+  });
+  assert.equal(degraded.status, 200);
+  assert.equal(degraded.json.state.observer.status, 'degraded');
+  assert.equal(degraded.json.state.observer.counts.channels, 0);
+  assert.equal(degraded.json.state.observer.recentEvidence.length, 0);
+});
+
+test('remote dashboard production login requires HTTPS and caps concurrent streams', {timeout: 30000}, async t => {
+  const token = 'dashboard-test-token-0123456789abcdef';
+  const stub = await startSseStub(t);
+  const production = await startRemote(t, {upstream: stub.origin,
+    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token, NODE_ENV: 'production'}});
+  const httpLogin = await requestRaw(production.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json', origin: production.origin, 'sec-fetch-site': 'same-origin'},
+    body: {token}
+  });
+  assert.equal(httpLogin.status, 400);
+  assert.equal(httpLogin.json.error.code, 'https_required');
+  assert.equal(httpLogin.headers['set-cookie'], undefined);
+  const httpsLogin = await requestRaw(production.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json', 'x-forwarded-proto': 'https',
+      origin: production.origin, 'sec-fetch-site': 'same-origin'},
+    body: {token}
+  });
+  assert.equal(httpsLogin.status, 200);
+  assert.match(String(httpsLogin.headers['set-cookie']), /; Secure/);
+
+  const service = await startRemote(t, {upstream: stub.origin,
+    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token}});
+  const streams = [];
+  try {
+    for (let index = 0; index < 8; index++) {
+      const controller = new AbortController();
+      const response = await fetch(service.origin + '/__remote_filter__/ui/stream', {
+        headers: {authorization: 'Bearer ' + token}, signal: controller.signal
+      });
+      assert.equal(response.status, 200, 'stream ' + index + ' should open');
+      const reader = response.body.getReader();
+      await reader.read();
+      streams.push({controller, reader});
+    }
+    const ninth = await fetch(service.origin + '/__remote_filter__/ui/stream', {
+      headers: {authorization: 'Bearer ' + token}
+    });
+    assert.equal(ninth.status, 429);
+    assert.equal((await ninth.json()).error.code, 'too_many_dashboard_streams');
+  } finally {
+    for (const stream of streams) {
+      stream.controller.abort();
+      await stream.reader.cancel().catch(() => {});
+    }
+  }
+  let after = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await delay(100);
+    after = await fetch(service.origin + '/__remote_filter__/ui/stream', {
+      headers: {authorization: 'Bearer ' + token}
+    });
+    if (after.status === 200) {
+      await after.body?.cancel().catch(() => {});
+      break;
+    }
+    await after.body?.cancel().catch(() => {});
+  }
+  assert.equal(after?.status, 200, 'closed streams should release their slots');
+});
+
+test('remote dashboard browser auth never stores tokens and returns to login instead of looping', async () => {
+  const html = remote.remoteDashboardHtml();
+  const start = html.indexOf('<script>');
+  const end = html.lastIndexOf('</script>');
+  assert.ok(start > 0 && end > start);
+  const script = html.slice(start + '<script>'.length, end);
+
+  function runBrowser({hash = '', fetchImpl}) {
+    const elements = new Map();
+    const element = id => {
+      if (!elements.has(id)) {
+        elements.set(id, {id, style: {}, value: '', disabled: false, hidden: false, textContent: '',
+          className: '', innerHTML: '', dataset: {}, addEventListener() {}, focus() {}, scrollIntoView() {}});
+      }
+      return elements.get(id);
+    };
+    const eventSources = [];
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        this.closed = false;
+        this.listeners = {};
+        this.errorHandler = null;
+        eventSources.push(this);
+      }
+      addEventListener(name, fn) { this.listeners[name] = fn; }
+      close() { this.closed = true; }
+      set onerror(fn) { this.errorHandler = fn; }
+      get onerror() { return this.errorHandler; }
+    }
+    let storageAccess = 0;
+    const localStorage = new Proxy({}, {
+      get() { storageAccess++; return () => { storageAccess++; return null; }; },
+      set() { storageAccess++; return true; }
+    });
+    const timeouts = [];
+    const location = {hash, pathname: '/__remote_filter__/ui', search: '', protocol: 'https:', origin: 'https://remote.example'};
+    const historyCalls = [];
+    const sandbox = {
+      document: {getElementById: element, createElement() { return {style: {}, appendChild() {}}; }},
+      location,
+      history: {replaceState(...args) { historyCalls.push(args); }},
+      localStorage,
+      fetch: fetchImpl,
+      EventSource: FakeEventSource,
+      setTimeout: (fn, ms) => { timeouts.push(ms); return timeouts.length; },
+      clearTimeout() {},
+      setInterval() { return 0; },
+      clearInterval() {},
+      console, Date, JSON, Math, Number, String, Object, Array, Error, Promise, RegExp,
+      parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URLSearchParams
+    };
+    vm.runInNewContext(script, sandbox, {filename: 'remote-dashboard-inline.js'});
+    return {elements, eventSources, timeouts, historyCalls, get storageAccess() { return storageAccess; }};
+  }
+
+  function makeFetch({loginStatuses = [200], sessionStatuses = [401]} = {}) {
+    const calls = [];
+    let loginIndex = 0;
+    let sessionIndex = 0;
+    const fetchImpl = async (url, options = {}) => {
+      calls.push({url, options});
+      let status;
+      if (String(url).endsWith('/ui/login')) status = loginStatuses[Math.min(loginIndex++, loginStatuses.length - 1)];
+      else if (String(url).endsWith('/ui/session')) status = sessionStatuses[Math.min(sessionIndex++, sessionStatuses.length - 1)];
+      else if (String(url).endsWith('/ui/logout')) status = 200;
+      else throw new Error('unexpected dashboard fetch: ' + url);
+      return {ok: status >= 200 && status < 300, status};
+    };
+    return {fetchImpl, calls};
+  }
+
+  // A stale fragment token is rejected, never persisted, and never opens SSE.
+  const stale = makeFetch({loginStatuses: [401]});
+  let run = runBrowser({hash: '#stale-token', fetchImpl: stale.fetchImpl});
+  await delay(20);
+  assert.equal(run.storageAccess, 0);
+  assert.equal(run.eventSources.length, 0);
+  assert.equal(run.timeouts.length, 0, 'rejected credentials must not schedule an auth retry loop');
+  assert.equal(run.elements.get('login').style.display, 'block');
+  assert.equal(run.elements.get('app').style.display, 'none');
+  assert.match(run.elements.get('loginMessage').textContent, /访问令牌无效/);
+  assert.equal(stale.calls.length, 1);
+  assert.match(stale.calls[0].url, /\/ui\/login$/);
+  assert.match(stale.calls[0].options.body, /stale-token/);
+
+  // The operator can correct the token on the login screen; success opens SSE
+  // without putting the token in the URL, browser storage, or cookies set by JS.
+  const wrongThenRight = makeFetch({loginStatuses: [401, 200]});
+  run = runBrowser({hash: '#stale-token', fetchImpl: wrongThenRight.fetchImpl});
+  await delay(20);
+  run.elements.get('token').value = 'good-token-0123456789';
+  run.elements.get('go').onclick();
+  await delay(20);
+  assert.equal(run.storageAccess, 0);
+  assert.equal(run.elements.get('login').style.display, 'none');
+  assert.equal(run.elements.get('app').style.display, 'block');
+  assert.equal(run.eventSources.length, 1);
+  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream');
+  assert.equal(run.eventSources[0].url.includes('token'), false);
+  assert.equal(wrongThenRight.calls.length, 2);
+  assert.equal(run.timeouts.length, 0);
+
+  // A valid session whose SSE connection later receives 401 must return to the
+  // login screen instead of retrying forever with a dead cookie.
+  const expired = makeFetch({sessionStatuses: [200, 401]});
+  run = runBrowser({fetchImpl: expired.fetchImpl});
+  await delay(20);
+  assert.equal(run.eventSources.length, 1);
+  assert.equal(run.elements.get('login').style.display, 'none');
+  assert.equal(typeof run.eventSources[0].errorHandler, 'function');
+  run.eventSources[0].errorHandler();
+  await delay(20);
+  assert.equal(run.storageAccess, 0);
+  assert.equal(run.elements.get('login').style.display, 'block');
+  assert.match(run.elements.get('loginMessage').textContent, /会话已失效/);
+  assert.equal(run.eventSources.length, 1, 'expired sessions must not create another EventSource');
+  assert.equal(run.timeouts.length, 0, 'expired sessions must not schedule retries');
 });
 
 test('stateful previous_response_id/conversation/encrypted-compaction requests bypass history filtering and reach upstream unchanged', {timeout: 30000}, async t => {

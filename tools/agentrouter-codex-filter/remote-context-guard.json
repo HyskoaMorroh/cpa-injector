@@ -28,6 +28,9 @@
     "gpt-6-luna",
     "gpt-6.2-sol"
   ],
+  "bufferModels": [
+    "gpt-6.3-astra"
+  ],
   "bufferMinTurns": 60,
   "compression": {
     "enabled": true,

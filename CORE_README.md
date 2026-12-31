@@ -90,11 +90,71 @@ Key remote properties:
   retried; it continues to send pre-first-byte `response.in_progress`
   heartbeats every 15 seconds. `bufferMinTurns` applies to the separate
   `bufferModels` list learned from other evidence. This mirrors the local
-  operator's current protection level; it is a latency/reliability tradeoff,
-  not a claim that every remote model needs full buffering.
+  operator's current protection level (`remote-context-guard.json` also lists
+  `gpt-6.3-astra` in `bufferModels`); it is a latency/reliability tradeoff, not
+  a claim that every remote model needs full buffering.
 - Remote clients do not receive `x-cpa-route-id`, `x-cpa-image-retried` or
   `x-should-retry`. The nginx entry point hides these internal evidence
   headers; the filter reads them from its direct Sub2API connection.
+
+### Remote observatory
+
+Setting `REMOTE_FILTER_DASHBOARD_TOKEN` (16-256 URL-safe characters) enables a
+read-only remote observatory at `/__remote_filter__/ui`. When the variable is
+empty, every UI path remains 404. The Nginx entry point should expose only
+`/__remote_filter__/ui`, `/__remote_filter__/ui/login`,
+`/__remote_filter__/ui/logout`, `/__remote_filter__/ui/session`,
+`/__remote_filter__/ui/stream` and `/__remote_filter__/ui/snapshot`; health,
+metrics and all other `/__remote_filter__/*` paths stay loopback/private.
+
+- Authentication: `POST /ui/login` with `Content-Type: application/json` and
+  `{"token":"..."}` compares the token in constant time and sets an `HttpOnly`,
+  `SameSite=Strict`, path-scoped cookie (browser `Max-Age` 12 hours; `Secure`
+  when the request is HTTPS directly or `X-Forwarded-Proto: https`). When
+  `NODE_ENV=production`, login over non-HTTPS is rejected with
+  `https_required`; Nginx must forward `X-Forwarded-Proto`. The token is never
+  returned to JavaScript or persisted in browser storage. A URL fragment
+  (`#token`) is consumed once, validated and removed from browser history.
+  `Authorization: Bearer <token>` is supported for read-only automation.
+  Query-string tokens are intentionally rejected. Browser login/logout with
+  foreign `Origin`/`Sec-Fetch-Site` metadata are rejected. `POST /ui/logout`
+  clears the browser cookie.
+- Expiry/revocation boundary: the 12-hour period and logout are enforced by the
+  browser cookie, not by a server-side session registry. A copied cookie can
+  be replayed until it is replaced, and an already-open SSE stream is not
+  revalidated per tick. To revoke dashboard access (and all existing streams),
+  rotate `REMOTE_FILTER_DASHBOARD_TOKEN` and restart the container. Login
+  bodies are limited to 4 KiB by the filter (8 KiB by the provided Nginx
+  entry); login itself is not rate-limited beyond the high-entropy token.
+- Data access: `/ui/session` checks the session; `/ui/snapshot` and `/ui/stream`
+  require it. The HTML page itself contains no runtime data and sends
+  `Content-Security-Policy` (`connect-src 'self'`, `frame-ancestors 'none'`),
+  `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+- The page is read-only: no stop, restart, state-edit or local control-plane
+  actions exist. Runtime totals/guard configuration come from the in-memory
+  recorder and live guard; learned evidence comes from the persistent
+  `context-guard-learned.json` file. The page states that local Codex,
+  CC Switch and Sub2API admin logs are not collected; it removes the local
+  turn-window panel, polling and localhost links.
+- Learned evidence is represented truthfully: only learned account fingerprints
+  are channels (full fingerprint map keys, up to 50 rendered rows), while
+  global model rules, window rules, account rules and compaction evidence appear
+  as recent evidence. Window-scoped model rollups mirrored into `learned.models`
+  are skipped so one window observation is not counted twice; context-token
+  capabilities are rendered, and the local error-count column reports
+  “not collected” rather than zero. The observer payload is cached by
+  learned-file mtime/size and caps recent evidence at 24 rows. Missing/invalid
+  learned state reports `degraded`, not `ready`.
+- SSE sends one snapshot per second plus a 15-second comment ping. It skips
+  snapshot generation while the response is backpressured, resumes on `drain`,
+  destroys clients whose buffered response exceeds 1 MiB, starts a 20-second
+  drain deadline on backpressure, limits concurrent streams (currently 8, 429
+  over the limit), and closes active streams during graceful shutdown. Nginx
+  must disable proxy buffering for the UI/stream routes and forward
+  `X-Forwarded-Proto` so the login cookie gets `Secure`.
+- `bufferModels` in `remote-context-guard.json` now includes `gpt-6.3-astra` to
+  mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
+  so this is documentation/policy parity rather than a new behavior.
 
 ## Continuity recovery (filter v48, package 12.9.0)
 
