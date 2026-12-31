@@ -527,7 +527,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, remote.REMOTE_SERVICE);
-  assert.equal(health.json.filterVersion, 47);
+  assert.equal(health.json.filterVersion, 48);
   assert.equal(health.json.upstream, stub.origin);
   assert.equal(health.json.guard.enabled, true);
   assert.equal(health.json.guard.turnLimit, 90);
@@ -826,7 +826,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const selfJson = JSON.parse(selfCheck.stdout.trim().split(/\r?\n/).pop());
   assert.equal(selfJson.event, 'self-check');
   assert.equal(selfJson.ok, true);
-  assert.equal(selfJson.filterVersion, 47);
+  assert.equal(selfJson.filterVersion, 48);
   assert.equal(selfJson.upstream, stub.origin);
   assert.equal(selfJson.policyPath, policyPath);
   assert.equal(selfJson.guard.enabled, true);
@@ -859,7 +859,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const healthJson = JSON.parse(healthy.stdout.trim().split(/\r?\n/).pop());
   assert.equal(healthJson.event, 'healthcheck');
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.filterVersion, 47);
+  assert.equal(healthJson.filterVersion, 48);
   assert.equal(healthJson.upstream, stub.origin);
 
   // A closed loopback port must make --healthcheck fail.

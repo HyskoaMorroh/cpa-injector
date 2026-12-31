@@ -2783,15 +2783,26 @@ test('internal_server_error retries uncommitted text once and preserves business
   }
 });
 
-test('gateway auth, bad parameters and HTML have distinct replay limits',async t=>{
-  for(const [status,error] of [[503,{code:'auth_unavailable',message:'no auth available'}],
-    [503,{code:'upstream_error',message:'relay: auth_unavailable: no auth available'}],
-    [400,{type:'invalid_request_error',param:null,message:'invalid request'}],[200,null]]){
+test('upstream pool auth_unavailable retries as availability while bad parameters and HTML keep distinct limits',async t=>{
+  for(const [status,error] of [[400,{type:'invalid_request_error',param:null,message:'invalid request'}],[200,null]]){
     let n=0;
     const {origin}=await fixture(t,(req,res)=>{req.resume();n++;res.writeHead(status,{'content-type':error?'application/json':'text/html'});res.end(error?JSON.stringify({error}):'<html>private gateway details</html>');});
     const reply=await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'});
     assert.equal(reply.status,error?status:502);const body=await reply.json();
     if(error)assert.deepEqual(body.error,error);else assert.equal(body.error.code,'upstream_html_response');assert.equal(n,error?1:2);
+  }
+  for(const [status,error] of [[503,{code:'auth_unavailable',message:'no auth available'}],
+    [503,{code:'upstream_error',message:'relay: auth_unavailable: no auth available'}]]){
+    let n=0;
+    const {origin,health}=await fixture(t,(req,res)=>{req.resume();n++;
+      if(n<3){res.writeHead(status,{'content-type':'application/json','retry-after':'0'});res.end(JSON.stringify({error}));return;}
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({status:'completed',output:[]}));
+    },()=>{},{retryDelay:()=>0});
+    const reply=await fetch(origin+'/responses',{method:'POST',body:'{"stream":false}'});
+    assert.equal(reply.status,200);
+    assert.equal((await reply.json()).status,'completed');
+    assert.equal(n,3);
+    assert.equal((await health()).stats.availabilityRetries,2);
   }
 });
 test('unknown, malformed and embedded actions block internal replay and hosted tools block EOF replay',async t=>{
@@ -2861,14 +2872,25 @@ test('Sub2API terminal aliases and complete EOF frames do not become extra POSTs
    if(event==='response.incomplete')assert.equal(rows.filter(r=>r.event==='response-incomplete').length,1);
  }
 });
-test('refusals, partially prepared tool arguments and textual quota errors are terminal',async t=>{
- for(const event of ['response.refusal.delta','response.function_call_arguments.done','response.custom_tool_call_input.delta','plain']){
-  let n=0;const {origin}=await fixture(t,(req,res)=>{n++;req.resume();
-    if(event==='plain'){res.writeHead(503,{'content-type':'text/plain'});return res.end('quota exhausted');}
-    res.writeHead(200,{'content-type':'text/event-stream'});res.end(sse(event,{delta:'part'})+sse('response.failed',{response:{error:{code:'upstream_http2_stream_error'}}}));
-  },()=>{},{bufferMode:'buffer'});
-  await (await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'})).text();assert.equal(n,1,event);
- }
+test('refusals and textual quota errors are terminal while undelivered client tool arguments retry once',async t=>{
+  for(const event of ['response.refusal.delta','plain']){
+   let n=0;const {origin}=await fixture(t,(req,res)=>{n++;req.resume();
+     if(event==='plain'){res.writeHead(503,{'content-type':'text/plain'});return res.end('quota exhausted');}
+     res.writeHead(200,{'content-type':'text/event-stream'});res.end(sse(event,{delta:'part'})+sse('response.failed',{response:{error:{code:'upstream_http2_stream_error'}}}));
+   },()=>{},{bufferMode:'buffer'});
+   await (await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'})).text();assert.equal(n,1,event);
+  }
+  for(const event of ['response.function_call_arguments.done','response.custom_tool_call_input.delta']){
+    let n=0;const rows=[];const {origin}=await fixture(t,(req,res)=>{n++;req.resume();
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      if(n===1)return res.end(sse(event,{delta:'part'})+sse('response.failed',{response:{error:{code:'upstream_http2_stream_error'}}}));
+      res.end(sse('response.completed',{response:{status:'completed',output:[]}}));
+    },(event,data)=>rows.push({event,...data}),{bufferMode:'buffer',retryDelay:()=>0});
+    const response=await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'});
+    assert.equal(response.status,200,event);assert.match(await response.text(),/response\.completed/);
+    assert.equal(n,2,event);
+    assert.ok(rows.some(row=>row.event==='retry-scheduled'&&row.kind==='transport'),event);
+  }
 });
 
 
@@ -2988,8 +3010,8 @@ test('masked 400 recovery never replays conflicting evidence, previously retried
   assert.equal(rows.some(x=>x.event==='image-limit-retry'||x.event==='retry-dispatched'),false);
  });
 });
-test('explicit text-only, model missing and maximum stream duration keep original failure with one dispatch',async t=>{
- for(const [code,message] of [['unsupported_input_modality','本站只收文本，请去掉图片、音频、文件等非文本内容'],['model_not_found','model not found'],['upstream_stream_duration_exceeded','Upstream response exceeded the maximum stream duration']]){
+test('explicit text-only and model-not-found failures keep the original response with one dispatch',async t=>{
+  for(const [code,message] of [['unsupported_input_modality','本站只收文本，请去掉图片、音频、文件等非文本内容'],['model_not_found','model not found']]){
   let calls=0;const rows=[];const {origin}=await fixture(t,(req,res)=>{req.resume();calls++;res.writeHead(503,{'content-type':'application/json'});res.end(JSON.stringify({error:{type:'upstream_error',message}}));},(event,data)=>rows.push({event,...data}));
   const res=await fetch(origin+'/responses',{method:'POST',body:JSON.stringify({model:'unmapped',input:[]})});
   assert.equal((await res.json()).error.message,message);assert.equal(calls,1);assert.equal(rows.find(r=>r.event==='http-error').errorCode,code);
@@ -3209,3 +3231,415 @@ test('chunked image rejection waits for a definitive clean end before replay', {
   }
 });
 
+test('nested encrypted content is stripped once on resource rejection and the original conversation remains', async t => {
+  const sent = [], rows = [];
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    if (sent.length === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {code: 'thinking_signature_invalid', type: 'invalid_request_error',
+        message: 'Encrypted function output content could not be decrypted or decoded.'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.end(sse('response.output_text.delta', {delta: 'nested_recovered'})
+      + sse('response.completed', {response: {status: 'completed', output: []}}));
+  }, (event, data) => rows.push({event, ...data}), {getAgentrouterModels: () => new Set()});
+  const body = {model: 'direct-nested', stream: true, store: false, input: [
+    {type: 'message', role: 'user', content: 'continue'},
+    {type: 'agent_message', author: '/root/task', recipient: '/root', content: [
+      {type: 'input_text', text: 'visible message text'},
+      {type: 'encrypted_content', encrypted_content: 'private-cipher-fixture'}
+    ]},
+    {type: 'function_call', name: 'read', arguments: '{}', call_id: 'call_nested'},
+    {type: 'function_call_output', call_id: 'call_nested', output: 'tool result'},
+    {type: 'message', role: 'assistant', content: 'last assistant'}
+  ]};
+  const response = await fetch(origin + '/responses', {method: 'POST', body: JSON.stringify(body)});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(text, /nested_recovered/);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[0].input.some(item => JSON.stringify(item).includes('private-cipher-fixture')));
+  assert.equal(sent[1].input.some(item => JSON.stringify(item).includes('encrypted_content')), false);
+  assert.ok(sent[1].input.some(item => JSON.stringify(item).includes('visible message text')));
+  assert.ok(sent[1].input.some(item => item.call_id === 'call_nested'));
+  const helpers = (await health()).stats;
+  assert.equal(helpers.removedEncryptedParts, 1);
+  assert.ok(rows.some(row => row.event === 'history-degraded' && row.removedEncrypted === 1));
+});
+
+test('a rejected prompt-based native compaction falls back to a bounded local summary and keeps the session', async t => {
+  const rows = [];
+  let upstreamCalls = 0;
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin, health} = await fixture(t, async (req, res) => {
+    req.resume(); upstreamCalls++;
+    res.writeHead(400, {'content-type': 'application/json'});
+    res.end(JSON.stringify({error: {type: 'upstream_error', code: 'upstream_error',
+      message: '本站不支持上下文压缩，请直接新开一个会话继续'}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, heartbeatMs: 10000});
+  const input = [];
+  for (let i = 0; i < 4; i++) {
+    input.push({type: 'message', role: 'user', content: 'user objective ' + i + ' retain this progress detail'});
+    input.push({type: 'message', role: 'assistant', content: 'assistant progress ' + i + ' retain this result'});
+  }
+  input.push({type: 'message', role: 'user',
+    content: 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary.'});
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'local-compact-fallback'},
+    body: JSON.stringify({model: 'offline-compact', stream: true, store: false, input})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(text, /event: response\.output_text\.delta/);
+  assert.match(text, /event: response\.output_item\.done/);
+  assert.match(text, /event: response\.completed/);
+  assert.match(text, /local filter fallback compaction/);
+  assert.match(text, /user objective 3 retain this progress detail/);
+  assert.doesNotMatch(text, /You are performing a CONTEXT CHECKPOINT COMPACTION/);
+  assert.equal(upstreamCalls, 1);
+  const stats = (await health()).stats;
+  assert.equal(stats.nativeCompactionLocalFallbacks, 1);
+  assert.equal(stats.activeRequests, 0);
+  assert.ok(rows.some(row => row.event === 'native-compaction-local-fallback'
+    && row.slot === 'compaction-prompt' && row.mode === 'extractive'));
+  assert.equal(rows.some(row => row.event === 'context-guard-compaction-failed'), false);
+});
+
+test('a Pirten near-250K rejection folds once and forces a compaction signal on the retried completion', async t => {
+  const sent = [], rows = [];
+  let calls = 0;
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    calls++;
+    if (calls === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {code: 'context_length_exceeded',
+        message: '当前会话上下文已接近 250K 上限，请直接新开一个会话继续'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.end(sse('response.completed', {response: {status: 'completed', output: [],
+      usage: {input_tokens: 4000, output_tokens: 100, total_tokens: 4100}}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+  const input = [];
+  for (let i = 0; i < 6; i++) {
+    input.push({type: 'message', role: 'user', content: 'task ' + i + ' ' + 'detail '.repeat(80)});
+    input.push({type: 'message', role: 'assistant', content: 'progress ' + i + ' ' + 'result '.repeat(80)});
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'near-k-session'},
+    body: JSON.stringify({model: 'offline-near', stream: true, store: false, input})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2);
+  assert.ok(sent[1].input.length < sent[0].input.length);
+  assert.ok(rows.some(row => row.event === 'context-guard-local-fold'
+    && row.trigger === 'context_length_exceeded' && row.nearK === 250));
+  assert.ok(rows.some(row => row.event === 'context-guard-token-rejected'
+    && row.retryable === true && row.softContextTokens === 256000));
+  assert.match(text, /"total_tokens":900001/);
+  assert.equal((await health()).stats.contextGuardLocalFolds, 1);
+});
+
+test('a foldable hard turn-limit rejection retries once with fewer turns and preserves the session identity', async t => {
+  const sent = [], rows = [];
+  let calls = 0;
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    calls++;
+    res.writeHead(calls === 1 ? 400 : 200, {'content-type': 'application/json'});
+    if (calls === 1) {
+      res.end(JSON.stringify({error: {code: 'session_turn_limit_exceeded',
+        message: 'reached 26 model turns'}}));
+      return;
+    }
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+  const input = [];
+  for (let i = 0; i < 25; i++) {
+    input.push({type: 'message', role: 'user', content: 'task ' + i});
+    input.push({type: 'message', role: 'assistant', content: 'progress ' + i});
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'fold-turn-session'},
+    body: JSON.stringify({model: 'offline-fold-turn', stream: true, input})});
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2);
+  assert.ok(sent[1].input.length < sent[0].input.length);
+  assert.equal(rows.filter(row => row.event === 'request-started').length, 1);
+  assert.ok(rows.some(row => row.event === 'context-guard-local-fold'
+    && row.trigger === 'session_turn_limit_exceeded'));
+  assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected' && row.retryable === true));
+  assert.equal(rows.some(row => row.event === 'context-guard-session-rotated'), false);
+  assert.equal((await health()).stats.contextGuardLocalFolds, 1);
+});
+
+test('explicit account capability rejections retry within two bounded replays across HTTP and SSE', async t => {
+  const image = 'data:image/png;base64,AA==';
+  for (const [label, body, message] of [
+    ['http-text-only', {model: 'cap-text', stream: true,
+      input: [{role: 'user', content: [{type: 'input_image', image_url: image}]}]},
+      '本站只收文本，请去掉图片、音频、文件等非文本内容'],
+    ['http-model-missing', {model: 'cap-model', stream: true,
+      input: [{role: 'user', content: 'continue'}]}, 'source_model_unavailable']
+  ]) await t.test(label, async t => {
+    const rows = [];
+    let calls = 0;
+    const code = label === 'http-text-only' ? 'unsupported_input_modality' : 'source_model_unavailable';
+    const {origin} = await fixture(t, (req, res) => {
+      req.resume(); calls++;
+      if (calls === 1) {
+        res.writeHead(400, {'content-type': 'application/json'});
+        res.end(JSON.stringify({error: {code, type: 'invalid_request_error', message}}));
+        return;
+      }
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({status: 'completed', output: []}));
+    }, (event, data) => rows.push({event, ...data}), {retryDelay: () => 0});
+    const response = await fetch(origin + '/responses', {method: 'POST', body: JSON.stringify(body)});
+    assert.equal(response.status, 200);
+    assert.equal(calls, 2);
+    assert.ok(rows.some(row => row.event === 'capability-http400-retry'
+      && row.attempt === 1 && row.reason === (label === 'http-text-only' ? 'nontext-input' : 'model-unavailable')));
+  });
+  await t.test('sse-model-missing', async t => {
+    const rows = [];
+    let calls = 0;
+    const {origin} = await fixture(t, (req, res) => {
+      req.resume(); calls++;
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      if (calls === 1) {
+        res.end(sse('response.failed', {response: {status: 'failed',
+          error: {code: 'source_model_unavailable', message: 'source_model_unavailable'}}}));
+        return;
+      }
+      res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+    }, (event, data) => rows.push({event, ...data}), {bufferMode: 'buffer', retryDelay: () => 0});
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      body: JSON.stringify({stream: true, model: 'cap-sse', input: [{role: 'user', content: 'continue'}]})});
+    assert.equal(response.status, 200);
+    assert.equal(calls, 2);
+    assert.ok(rows.some(row => row.event === 'capability-http400-retry'
+      && row.source === 'sse-response-failed' && row.reason === 'model-unavailable'));
+  });
+});
+
+test('compaction-paused windows use a safe local fold instead of leaving the next turn unprotected', async t => {
+  const sent = [], rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 5, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {},
+    compactionPausedModels: ['offline-paused']});
+  const {origin} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard});
+  const input = [];
+  for (let i = 0; i < 8; i++) {
+    input.push({type: 'message', role: 'user', content: 'task ' + i});
+    input.push({type: 'message', role: 'assistant', content: 'progress ' + i});
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'paused-fold-session'},
+    body: JSON.stringify({model: 'offline-paused', stream: false, input})});
+  assert.equal(response.status, 200);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].input.length < input.length, 'the paused window is locally folded before forwarding');
+  assert.ok(rows.some(row => row.event === 'context-guard-input-trimmed'
+    && row.fallback === 'compaction-paused' && row.folded > 0));
+});
+
+test('a compaction fallback still completes after a heartbeat has already committed SSE headers', async t => {
+  const rows = [];
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin} = await fixture(t, async (req, res) => {
+    req.resume();
+    await new Promise(resolve => setTimeout(resolve, 35));
+    res.writeHead(400, {'content-type': 'application/json'});
+    res.end(JSON.stringify({error: {type: 'upstream_error', code: 'upstream_error',
+      message: '本站不支持上下文压缩，请直接新开一个会话继续'}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, heartbeatMs: 5});
+  const input = [];
+  for (let i = 0; i < 3; i++) {
+    input.push({type: 'message', role: 'user', content: 'latest task ' + i});
+    input.push({type: 'message', role: 'assistant', content: 'latest progress ' + i});
+  }
+  input.push({type: 'message', role: 'user',
+    content: 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary.'});
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'heartbeat-fallback'},
+    body: JSON.stringify({model: 'offline-compact-heartbeat', stream: true, store: false, input})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(text, /response\.in_progress/);
+  assert.match(text, /local filter fallback compaction/);
+  assert.match(text, /event: response\.completed/);
+  assert.doesNotMatch(text, /event: error|response\.failed/);
+  assert.ok(rows.some(row => row.event === 'native-compaction-local-fallback'));
+});
+
+test('a rejected /responses/compact request returns an assistant replacement message locally', async t => {
+  const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+  const {origin} = await fixture(t, async (req, res) => {
+    req.resume();
+    res.writeHead(400, {'content-type': 'application/json'});
+    res.end(JSON.stringify({error: {code: 'invalid_prompt', message: 'context compaction is not supported'}}));
+  }, () => {}, {getContextGuardConfig: () => guard});
+  const input = [
+    {type: 'message', role: 'user', content: 'objective: finish the release'},
+    {type: 'message', role: 'assistant', content: 'finished code, waiting for verification'},
+    {type: 'message', role: 'user', content: 'verify and publish'}
+  ];
+  const response = await fetch(origin + '/responses/compact', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'compact-endpoint-fallback'},
+    body: JSON.stringify({model: 'offline-compact-endpoint', input})});
+  const value = await response.json();
+  assert.equal(response.status, 200);
+  assert.ok(Array.isArray(value.output) && value.output.length === 1);
+  assert.equal(value.output[0].role, 'assistant');
+  assert.match(value.output[0].content[0].text, /local filter fallback compaction/);
+  assert.match(value.output[0].content[0].text, /verify and publish/);
+});
+
+test('masked generic 400 limit rejections fold by learned/item evidence instead of dead-ending', async t => {
+  const generic = JSON.stringify({error: {type: 'upstream_error', code: 'upstream_error',
+    message: 'Upstream request failed'}});
+  await t.test('masked input-item limit', async t => {
+    const sent = [], rows = [];
+    const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 1000, inputItemLimit: 800,
+      contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+    const {origin} = await fixture(t, async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      if (sent.length === 1) {
+        res.writeHead(400, {'content-type': 'application/json'});
+        res.end(generic);
+        return;
+      }
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({status: 'completed', output: []}));
+    }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+    const input = Array.from({length: 1100}, (_, i) => ({type: 'message', role: i % 2 ? 'assistant' : 'user',
+      content: 'item ' + i + ' ' + 'detail '.repeat(30)}));
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      headers: {'content-type': 'application/json', 'session-id': 'masked-item-limit'},
+      body: JSON.stringify({model: 'offline-masked-item', stream: false, input})});
+    assert.equal(response.status, 200);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].input.length < 800);
+    assert.ok(rows.some(row => row.event === 'context-guard-input-trimmed' && row.retry === 1));
+  });
+  await t.test('masked turn limit', async t => {
+    const sent = [], rows = [];
+    const guard = normalizeContextGuardOptions({enabled: true, turnLimit: 20, inputItemLimit: 800,
+      contextWindowTokens: 1000000, autoCompactTokenLimit: 950000, models: [], modelPolicies: {}});
+    const {origin} = await fixture(t, async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      sent.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      if (sent.length === 1) {
+        res.writeHead(400, {'content-type': 'application/json'});
+        res.end(generic);
+        return;
+      }
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({status: 'completed', output: []}));
+    }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard, retryDelay: () => 0});
+    const input = [];
+    for (let i = 0; i < 25; i++) {
+      input.push({type: 'message', role: 'user', content: 'task ' + i});
+      input.push({type: 'message', role: 'assistant', content: 'progress ' + i});
+    }
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      headers: {'content-type': 'application/json', 'session-id': 'masked-turn-limit'},
+      body: JSON.stringify({model: 'offline-masked-turn', stream: false, input})});
+    assert.equal(response.status, 200);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].input.length < sent[0].input.length);
+    assert.ok(rows.some(row => row.event === 'context-guard-local-fold'
+      && row.trigger === 'session_turn_limit_exceeded'));
+    assert.ok(rows.some(row => row.event === 'context-guard-limit-rejected' && row.retryable === true));
+  });
+});
+
+test('a masked generic 400 replays when observed channel evidence says the model is unavailable somewhere', async t => {
+  const rows = [];
+  let calls = 0;
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume(); calls++;
+    if (calls === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {type: 'upstream_error', code: 'upstream_error',
+        message: 'Upstream request failed'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => rows.push({event, ...data}), {
+    getObserverState: () => ({channels: {'openminds.one': {unavailableModels: ['observed-missing-model']}}}),
+    retryDelay: () => 0
+  });
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    body: JSON.stringify({model: 'observed-missing-model', input: [{role: 'user', content: 'continue'}]})});
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2);
+  assert.ok(rows.some(row => row.event === 'capability-http400-retry'
+    && row.reason === 'observed-model-unavailable'));
+});
+
+test('pre-output maximum stream duration retries once and output delivery still blocks replay', async t => {
+  await t.test('pre-output retry', async t => {
+    const rows = [];
+    let calls = 0;
+    const {origin, health} = await fixture(t, (req, res) => {
+      req.resume(); calls++;
+      if (calls === 1) {
+        res.writeHead(503, {'content-type': 'application/json'});
+        res.end(JSON.stringify({error: {code: 'upstream_stream_duration_exceeded',
+          message: 'Upstream response exceeded the maximum stream duration'}}));
+        return;
+      }
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+    }, (event, data) => rows.push({event, ...data}), {retryDelay: () => 0});
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      body: JSON.stringify({model: 'stream-limit', stream: true, input: 'continue'})});
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /response\.completed/);
+    assert.equal(calls, 2);
+    assert.ok(rows.some(row => row.event === 'stream-limit-retry' && row.attempt === 1));
+  });
+  await t.test('after output', async t => {
+    let calls = 0;
+    const {origin} = await fixture(t, (req, res) => {
+      req.resume(); calls++;
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      res.end(sse('response.output_text.delta', {delta: 'delivered'})
+        + sse('response.failed', {response: {status: 'failed', output_text: 'delivered',
+          error: {code: 'upstream_stream_duration_exceeded',
+            message: 'Upstream response exceeded the maximum stream duration'}}}));
+    }, () => {}, {bufferMode: 'stream'});
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      body: JSON.stringify({model: 'stream-limit-after-output', stream: true, input: 'continue'})});
+    const text = await response.text();
+    assert.equal(calls, 1);
+    assert.match(text, /delivered/);
+  });
+});

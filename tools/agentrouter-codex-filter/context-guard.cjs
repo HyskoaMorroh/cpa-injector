@@ -490,6 +490,8 @@ function errorDiagnostic(value) {
   const quota = /quota|(?:rate|usage)[_ -]limit|billing|credit|额度|配额|每(?:秒|分钟|小时|天|日|周|月)|(?:per|each|every)\s+(?:\d+\s+)?(?:second|minute|hour|day|week|month)s?\b|(?:^|\s)429(?:\s|$)/i.test(evidence+' '+message);
   // Account quotas and time buckets cannot establish a per-thread limit.
   if (quota || /^(?:max_output_tokens|too_many_requests|invalid_api_key|authentication_error|permission_denied|unauthorized|forbidden)$/.test(code)) return {code:code.replace(/[^a-z0-9_.-]/g,'').slice(0,80)||'other',kind:null};
+  const pirten = !quota && require('./pirten-adapter.cjs').recognizeSignal(message,upstreamBuild.pirten?.signals);
+  if (pirten?.nearK) return pirten;
   const capacity = /(?:\bmax(?:imum)?\s+context\s+(?:length|size|window)(?:\s+(?:is|of))?|\bcontext\s+(?:length|window)\s+(?:limit|maximum)(?:\s+(?:is|of))?|上下文(?:长度|窗口)?(?:的)?(?:上限|最大值|最大长度)(?:为|是)?)\s*[:=：]?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*(?:tokens?\b|个?令牌)/ig;
   const caps = new Set([...message.matchAll(capacity)].map(m=>Number(m[1].replaceAll(',',''))));
   const contextCode = /^(?:context_length_exceeded|prompt_too_long|context_window_exceeded|context_limit_exceeded|input_too_long)$/.test(code);
@@ -498,7 +500,6 @@ function errorDiagnostic(value) {
     return {code:'context_length_exceeded',kind:'contextLimit',
       hardContextTokens:Number.isSafeInteger(limit) && limit > 0 ? limit : null};
   }
-  const pirten = !quota && require('./pirten-adapter.cjs').recognizeSignal(message,upstreamBuild.pirten?.signals);
   if (pirten) return pirten;
   const turns = /(?:已回复|reached)\s*(\d+)\s*(?:轮|model turns?\b)/i.exec(message)
     || /(?:maximum (?:number )?of (?:model )?turns (?:per|in (?:a|this)) session|session[_\s-]*turn[_\s-]*limit)\s*(?:is|of|:|=)?\s*(\d+)\b/i.exec(message)

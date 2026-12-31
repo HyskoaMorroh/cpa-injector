@@ -57,6 +57,8 @@ const KIND_LABELS = Object.freeze({
   stream_interrupted: '响应流中断',
   stream_timeout: '响应流超时',
   stream_disconnected: '完成前断连',
+  thinking_signature_invalid: '加密历史签名失效',
+  invalid_encrypted_content: '加密历史内容无效',
   gateway_timeout_524: '网关 524 超时',
   context_limit: '上下文容量上限',
   compaction_interrupted: '压缩中断',

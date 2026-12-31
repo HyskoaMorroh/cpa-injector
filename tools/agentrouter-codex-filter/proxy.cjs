@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 47;
+const FILTER_VERSION = 48;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -34,7 +34,7 @@ const LIMIT = (() => {
   return DEFAULT_FILTER_BODY_BYTES;
 })();
 const ERROR_LIMIT = 64 * 1024;
-const {foldRejectedItems,planLocalWindow} = require('./turn-window.cjs');
+const {foldRejectedItems,planLocalWindow,localCompactionSummary} = require('./turn-window.cjs');
 // 超过此大小的 Responses 请求改为落盘后流式转发，避免把大图/长上下文整个读进内存。
 const SPOOL_THRESHOLD = (() => {
   const n = Number(process.env.CPA_FILTER_SPOOL_THRESHOLD_BYTES || 16 * 1024 * 1024);
@@ -62,6 +62,10 @@ const MAX_AUTH_FALLBACKS = 3;
 // can still opt into a limit with CODEX_FILTER_MAX_ACTIVE.
 const DEFAULT_MAX_ACTIVE_RESPONSES = 0;
 const RETRY_LIMITS = transportPolicy.limits;
+const LEARNED_WINDOW_LIMIT = (() => {
+  const raw = Number(process.env.CPA_FILTER_MAX_LEARNED_WINDOWS || '');
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : 4096;
+})();
 function requireOnlinePolicy() {
   if (!RETRY_LIMITS || !upstreamBuild.delays || !upstreamBuild.replay || !upstreamBuild.rapidRefill ||
       !Number.isSafeInteger(upstreamBuild.streamWaitBudgetMs)) {
@@ -79,6 +83,51 @@ class FilterError extends Error {
     this.code = code;
     this.status = status;
   }
+}
+
+// Strip encrypted content nested inside message/content parts while preserving
+// the surrounding text.  Top-level encrypted items are handled separately and
+// remain non-portable because dropping the whole item would lose its meaning.
+function scrubEncryptedFields(node, depth = 0) {
+  if (depth > 16 || node == null || typeof node !== 'object') {
+    return {value: node, removed: 0};
+  }
+  if (Array.isArray(node)) {
+    let changed = false, removed = 0;
+    const out = [];
+    for (const entry of node) {
+      const result = scrubEncryptedFields(entry, depth + 1);
+      removed += result.removed;
+      if (result.value === undefined) {
+        changed = true;
+        if (!result.removed) removed++;
+      } else {
+        if (result.removed) changed = true;
+        out.push(result.value);
+      }
+    }
+    return {value: changed ? out : node, removed};
+  }
+  const encryptedOnly = node.type === 'encrypted_content' || node.type === 'reasoning.encrypted_content';
+  let changed = false, removed = 0;
+  const out = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'encrypted_content') {
+      changed = true; removed++;
+      continue;
+    }
+    const result = scrubEncryptedFields(value, depth + 1);
+    removed += result.removed;
+    if (result.value === undefined) {
+      changed = true;
+      if (!result.removed) removed++;
+    } else {
+      if (result.removed) changed = true;
+      out[key] = result.value;
+    }
+  }
+  if (encryptedOnly) return {value: undefined, removed: Math.max(1, removed)};
+  return {value: changed ? out : node, removed};
 }
 
 // mode 'strip' (v10): history reasoning and portable item ids are always removed.
@@ -106,7 +155,7 @@ function filterResponsesRequest(body, mode = 'strip', options = {}) {
   }
   const clean = {...body, store: false};
   const lazy = mode === 'lazy';
-  let removed = 0, removedItemIds = 0, kept = 0, changed = body.store !== false;
+  let removed = 0, removedItemIds = 0, removedEncrypted = 0, kept = 0, changed = body.store !== false;
   if (body.include && !lazy) {
     const filtered = body.include.filter(value => value !== 'reasoning.encrypted_content');
     if (filtered.length !== body.include.length) changed = true;
@@ -138,6 +187,17 @@ function filterResponsesRequest(body, mode = 'strip', options = {}) {
           throw new FilterError('encrypted_context_not_portable',
             'Encrypted compaction/context references cannot safely cross accounts. Start a new session with a text summary; history has NOT been silently discarded.');
         }
+        // Codex can attach encrypted content to a nested content part (for
+        // example an agent_message with input_text + encrypted_content). The
+        // top-level check above cannot see that shape. Drop only encrypted
+        // parts/fields while preserving adjacent text and tool records.
+        const scrubbed = scrubEncryptedFields(item);
+        if (scrubbed.removed) {
+          removedEncrypted += scrubbed.removed;
+          changed = true;
+          item = scrubbed.value;
+        }
+        if (item === undefined) return null;
         const isMessage = item && item.type === undefined && typeof item.role === 'string' && item.content !== undefined;
         if (item && (PORTABLE_ITEMS.has(item.type) || isMessage) && Object.hasOwn(item, 'id')) {
           const portable = {...item};
@@ -146,13 +206,13 @@ function filterResponsesRequest(body, mode = 'strip', options = {}) {
           return portable;
         }
         return item;
-      });
+      }).filter(Boolean);
       if (removed || removedItemIds) changed = true;
     }
   }
   // call_id pairs calls/results and is not the server-side item id.
   // Preserve it, this turn's effort, all message contents, and nested resource IDs.
-  return {body: clean, removed, removedItemIds, kept, changed};
+  return {body: clean, removed, removedItemIds, removedEncrypted, kept, changed};
 }
 
 function localOrigin(value) {
@@ -401,7 +461,6 @@ function authUnavailable(value) {
 }
 
 function nonRetryableBusiness(value) {
-  if (authUnavailable(value)) return true;
   const error = value?.error || value?.response?.error || value;
   if (!error) return false;
   const message = typeof error === 'string' ? error : (typeof error.message === 'string' ? error.message : '');
@@ -447,6 +506,11 @@ function retryErrorClass(value, httpStatus) {
   if (nonRetryableBusiness(value)) return null;
   const message = typeof error.message === 'string' ? error.message : '';
   const code = String(error.code || error.type || '').toLowerCase();
+  // A 5xx auth_unavailable is an upstream pool availability failure, not a
+  // rejection of the caller's credential.  Retry it within the bounded
+  // availability budget so another account/channel can serve the turn.  Real
+  // 401/403 authentication failures are still stopped by the HTTP/Sse paths.
+  if (authUnavailable(error)) return 'availability';
   const crossResource = /created under a different[\s\S]*?OpenAI resource/i.test(message)
     && /Use the same resource that created the item to access it/i.test(message);
   // Encrypted reasoning/function-output state is bound to the account that
@@ -620,7 +684,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
   const stats = {verifiedSources: upstreamBuild.verifiedSources || 0, retrySource:upstreamBuild.retrySource,
     plannedWindows:0, upstreamImageRetries:0,
     routeHeaderDefault: upstreamBuild.routeHeaderDefault ?? null, imageRetryHeaderDefault: upstreamBuild.imageRetryHeaderDefault ?? null, observedChannelResponses: 0, unboundResponses: 0,
-    rapidRefills: 0, compactFailurePauses:0, requests: 0, filteredRequests: 0, removedReasoningItems: 0, removedItemIds: 0, reasoningKept: 0,
+    rapidRefills: 0, compactFailurePauses:0, requests: 0, filteredRequests: 0, removedReasoningItems: 0, removedItemIds: 0, removedEncryptedParts: 0, reasoningKept: 0,
     blockedRequests: 0, upstreamErrors: 0, upstreamHttpErrors: 0, lastFilteredAt: null, lastUpstreamStatus: null,
     resourceRetries: 0, resourceRetryAccepted: 0, resourceRetryExhausted: 0,
     rateLimitRetries: 0, rateLimitRetryAccepted: 0, rateLimitRetryExhausted: 0,
@@ -630,6 +694,8 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     agentrouterRequests: 0, directRequests: 0, otherRequests: 0,
     authFallbacks: 0, authFallbackAccepted: 0,
     contextGuardSignals: 0, nativeCompactionRequests: 0, nativeCompactionCompleted: 0, contextGuardSkipped: 0,
+    nativeCompactionLocalFallbacks: 0, contextGuardLocalFolds: 0,
+    contextGuardLimitRejections: 0, contextGuardInputTrims: 0,
     compressedRequests: 0, compressedBytesSaved: 0, compressionCcrReplacements: 0, compressionCcrGateBlocked: 0,
     compressionSkipped: 0,
     compressionLowGainSkips: 0, compressionBackoffSkips: 0, compressionErrors: 0, compressionProbes: 0,
@@ -1015,12 +1081,41 @@ await onStop({ifIdle, keepConfig});
               folded:plan.folded,mode:plan.mode,omitted:plan.omitted,partial:plan.partial,planned:true});
           }
         }
+        // Once a native compaction has been rejected for this window, the
+        // guard intentionally pauses synthetic usage signals. Do not leave the
+        // conversation to grow until a hard upstream rejection: fall back to a
+        // safe local fold for in-scope turns while that pause is active.
+        if (isResponses && !isCompactionEndpoint && contextGuardDecision?.enabled
+            && !contextGuardDecision.compactionRequest && contextGuardDecision.compactionPaused
+            && contextGuardDecision.reasons?.includes('turn_limit')
+            && !modelChanged && !compressionChanged && guardOptions.turnWindow?.enabled !== true) {
+          const target = Math.max(2, Math.min(500,
+            Math.floor((Number(contextGuardDecision.turnLimit) || 85) * 0.6)));
+          const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy: 'user',
+            pinFirst: true, mergeOriginal: false, allowExcerpts: true, digestBudget: 16000, digestChars: 600});
+          if (plan) {
+            input.input = plan.input;
+            compressionChanged = true;
+            compressionMode = 'turn-window';
+            stats.plannedWindows = (stats.plannedWindows || 0) + 1;
+            stats.contextGuardLocalFolds = (stats.contextGuardLocalFolds || 0) + 1;
+            afterRegistration('context-guard-input-trimmed', {requestId, removed: plan.removed,
+              kept: input.input.length, folded: plan.folded, mode: plan.mode, omitted: plan.omitted,
+              partial: plan.partial, planned: true, fallback: 'compaction-paused'});
+          }
+        }
         // Buffer only when the model has actual after-content failure evidence
         // (or explicit wildcard) AND this is a long-enough request. Short
         // requests retain incremental streaming; the threshold is configurable.
-        if (isResponses && !isCompactionEndpoint && guardScopeMatches) {
+        if (isResponses && !isCompactionEndpoint && (guardScopeMatches || contextGuardDecision.compactionRequest)) {
           let bufferDecision;
-          if (bufferMode === 'stream') {
+          if (contextGuardDecision.compactionRequest) {
+            // Hold a compaction response until it is complete so a rejected
+            // compaction can still be replaced by the local fallback summary.
+            requestBufferMode = 'buffer';
+            bufferDecision = {mode: 'buffer', reason: 'compaction-local-fallback',
+              turns: contextGuardDecision.turns, minTurns: Number(guardOptions.bufferMinTurns) || 0};
+          } else if (bufferMode === 'stream') {
             bufferDecision = contextGuardBufferDecision(requestedModel, contextGuardDecision.turns, guardOptions);
             if (bufferDecision.mode === 'buffer') requestBufferMode = 'buffer';
           } else {
@@ -1106,7 +1201,8 @@ await onStop({ifIdle, keepConfig});
         stats.activeRequests++;
         active = true;
       }
-      let retries = 0, compactionHttp400Retries = 0, capabilityHttp400Retries = 0;
+      let retries = 0, compactionHttp400Retries = 0, capabilityHttp400Retries = 0, streamLimitRetries = 0;
+      let contextFoldRetried = false;
       let phase = 'upstream', authProfileAttempts = 0, activeAuthProfile = null;
       const attemptedAuthProfiles = new Set();
       const retriesByKind = {resource: 0, rateLimit: 0, transport: 0, availability: 0};
@@ -1332,9 +1428,9 @@ await onStop({ifIdle, keepConfig});
             learned.models[observed.model] = {...savedRule, scope:'window',
               legacy:previous?.scope === 'window' ? previous.legacy : previous};
             const keys = Object.keys(learned.windows);
-            if (keys.length > 512) {
+            if (keys.length > LEARNED_WINDOW_LIMIT) {
               keys.sort((a,b)=>Date.parse(learned.windows[b]?.observedAt) - Date.parse(learned.windows[a]?.observedAt));
-              for (const key of keys.slice(512)) delete learned.windows[key];
+              for (const key of keys.slice(LEARNED_WINDOW_LIMIT)) delete learned.windows[key];
             }
           }
           writeLearned(learned);
@@ -1373,25 +1469,116 @@ await onStop({ifIdle, keepConfig});
           [detail.type,detail.code].includes('upstream_error') &&
           /^Upstream request failed\.?$/i.test(String(detail.message||'').trim());
       };
+      // Explicit account-capability 400s are deterministic for the account that
+      // produced them, but another account in the pool may accept the same
+      // request.  Only use this for non-text requests on a text-only account
+      // and for an account that lacks the requested source model; ordinary
+      // invalid-parameter, auth and quota 400s keep their own handling.
+      const accountCapabilityReason = (diagnostic, value) => {
+        const detail = value?.error || value?.response?.error || value;
+        const message = typeof detail === 'string' ? detail : String(detail?.message || '');
+        if (diagnostic?.kind === 'inputUnsupported' && requestHasNonText) {
+          // Mixed image-size/quota/policy evidence is not a pure capability
+          // rejection; keep the original response instead of guessing.
+          if (/quota|billing|(?:image|file|audio)[^\n]{0,80}(?:size|limit|exceed|bytes?|\bmb\b)|content[ _-]?(?:policy|filter)|safety|too many requests/i.test(message)) return null;
+          return 'nontext-input';
+        }
+        if (diagnostic?.code === 'source_model_unavailable') {
+          if (/quota|billing|invalid_api_key|authentication|permission|forbidden/i.test(message)) return null;
+          return 'model-unavailable';
+        }
+        return null;
+      };
+      const observedUnavailableModel = () => {
+        const model = String(input?.model || '').trim();
+        if (!model || typeof getObserverState !== 'function') return false;
+        try {
+          const state = getObserverState();
+          const channels = state && state.channels && typeof state.channels === 'object'
+            ? Object.values(state.channels) : [];
+          return channels.some(channel => Array.isArray(channel?.unavailableModels)
+            && channel.unavailableModels.includes(model));
+        } catch { return false; }
+      };
+      const emergencyFoldOptions = () => guardOptions.turnWindow
+        && Object.prototype.hasOwnProperty.call(guardOptions.turnWindow, 'allowExcerpts')
+        ? guardOptions.turnWindow : {...(guardOptions.turnWindow || {}), allowExcerpts: true};
+      // A hard context/turn rejection before any output may be recoverable by
+      // folding the oldest complete turns. Reuse the standalone planner's safe
+      // history gates (opaque/encrypted items, tool pairing, stateful bodies,
+      // media preservation) instead of rewriting arbitrary history here.
+      const attemptContextFold = (kind, diagnostic, observed, value, unsafe) => {
+        if (contextFoldRetried || isCompactionEndpoint || contextGuardDecision?.compactionRequest) return null;
+        if (!Array.isArray(input?.input) || everForwarded || unsafe || stopped || res.destroyed
+            || retries >= MAX_RETRIES || Date.now() >= deadlineAt || boundRequest()
+            || vetoRetry(upstreamResponse) || hasGeneratedContent(value)) return null;
+        const currentTurns = Math.max(2, Number(contextGuardDecision?.turns) || 2);
+        let target = Math.max(2, Math.min(500, Math.ceil(currentTurns / 2)));
+        let contextTokens = 0, pressure = false;
+        if (kind === 'context_length_exceeded') {
+          const cap = Number.isSafeInteger(diagnostic.hardContextTokens) && diagnostic.hardContextTokens > 0
+            ? diagnostic.hardContextTokens
+            : (Number.isSafeInteger(diagnostic.nearK) && diagnostic.nearK > 0 ? diagnostic.nearK * 1024 : 0);
+          if (cap > 0) contextTokens = Math.max(1024, Math.floor(cap * (diagnostic.nearK ? 0.72 : 0.8)));
+          pressure = true;
+        } else if (kind === 'session_turn_limit_exceeded') {
+          const hard = Number.isSafeInteger(diagnostic.hardTurnLimit) && diagnostic.hardTurnLimit > 0
+            ? diagnostic.hardTurnLimit
+            : (Number.isSafeInteger(observed?.hardTurnLimit) && observed.hardTurnLimit > 0 ? observed.hardTurnLimit : 0);
+          if (hard > 2) target = Math.max(2, Math.floor(hard * 0.45));
+        }
+        target = Math.min(target, currentTurns - 1);
+        if (target < 2) return null;
+        const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy: 'user',
+          contextTokens, pinFirst: true, mergeOriginal: false, allowExcerpts: true,
+          digestBudget: 16000, digestChars: 600});
+        if (!plan) return null;
+        input.input = plan.input;
+        body = Buffer.from(JSON.stringify(input));
+        headers['content-length'] = String(body.length);
+        contextFoldRetried = true;
+        retries++;
+        stats.contextGuardLocalFolds = (stats.contextGuardLocalFolds || 0) + 1;
+        if (pressure && contextGuardDecision && !contextGuardDecision.compactionPaused) {
+          // The response to this folded retry is still a safe point to ask
+          // Codex to compact natively (the local fallback covers no-compact
+          // accounts). This makes a near-window signal actionable.
+          contextGuardDecision.shouldSignal = true;
+          contextGuardDecision.continuitySignal = true;
+          contextGuardDecision.signalAttempted = false;
+          if (!Array.isArray(contextGuardDecision.reasons)) contextGuardDecision.reasons = [];
+          if (!contextGuardDecision.reasons.includes('continuity_fold')) contextGuardDecision.reasons.push('continuity_fold');
+        }
+        requestLog('context-guard-local-fold', {retry: retries, trigger: kind, removed: plan.removed,
+          folded: plan.folded, mode: plan.mode, omitted: plan.omitted, partial: plan.partial,
+          kept: input.input.length, targetTurns: target,
+          ...(contextTokens ? {contextTokens} : {}), ...(diagnostic.nearK ? {nearK: diagnostic.nearK} : {}),
+          pressureSignal: pressure});
+        return 'folded';
+      };
       const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false) => {
         const observed = learnObservedLimit(value, responseHeaders);
         if (!isResponses || !diagnostic) return null;
         if (diagnostic.code === 'context_length_exceeded') {
-          requestLog('context-guard-token-rejected',{hardContextTokens:diagnostic.hardContextTokens,
-            ...(diagnostic.nearK ? {nearK:diagnostic.nearK} : {}),retryable:false});
-          return null;
+          const folded = attemptContextFold('context_length_exceeded', diagnostic, observed, value, unsafe);
+          requestLog('context-guard-token-rejected',{hardContextTokens: diagnostic.nearK ? null : diagnostic.hardContextTokens,
+            ...(diagnostic.nearK ? {softContextTokens: diagnostic.nearK * 1024, nearK: diagnostic.nearK} : {}),
+            retryable: Boolean(folded), ...(folded ? {localFold: true} : {})});
+          return folded;
         }
         if (diagnostic.code === 'session_turn_limit_exceeded') {
           stats.contextGuardLimitRejections = (stats.contextGuardLimitRejections || 0) + 1;
+          const folded = attemptContextFold('session_turn_limit_exceeded', diagnostic, observed, value, unsafe);
           requestLog('context-guard-limit-rejected', {model: String(input?.model || ''),
-            hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null, retryable: false});
-          return null;
+            hardTurnLimit: diagnostic.hardTurnLimit ?? observed?.hardTurnLimit ?? null,
+            retryable: Boolean(folded), ...(folded ? {localFold: true} : {})});
+          return folded;
         }
         if (!isCompactionEndpoint && diagnostic.code === 'input_item_limit_exceeded'
             && !everForwarded && !stopped && !res.destroyed && retries < MAX_RETRIES && Date.now() < deadlineAt
             && !unsafe && !vetoRetry(upstreamResponse) && !boundRequest() && !hasGeneratedContent(value)
             && Array.isArray(input?.input) && !inputItemsTrimmed) {
-          const recovered = foldRejectedItems(input,diagnostic.hardInputItemLimit,guardOptions.turnWindow);
+          const recovered = foldRejectedItems(input,diagnostic.hardInputItemLimit,emergencyFoldOptions());
           if (recovered) {
             inputItemsTrimmed = true;
             retries++;
@@ -1468,7 +1655,84 @@ await onStop({ifIdle, keepConfig});
           res.end('event: error\ndata: ' + JSON.stringify({...failure,type:'error',code,message:errorMessage}) + '\n\n');
         }
       };
+      const localSse = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
+      const fallbackBlockedByAuthOrQuota = (response, errorBody) => {
+        if ([401, 403].includes(Number(response?.statusCode))) return true;
+        let detail = null;
+        try { detail = JSON.parse(decodeBody(errorBody, response?.headers?.['content-encoding'], ERROR_LIMIT)); } catch {}
+        const parts = [detail?.error, detail?.response?.error, typeof detail === 'string' ? detail : '',
+          detail?.error?.message, detail?.response?.error?.message].filter(Boolean)
+          .map(value => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
+        return /invalid_api_key|authentication_error|permission_denied|unauthorized|forbidden|insufficient_quota|quota|billing|balance|credit|额度|配额/i.test(parts);
+      };
+      // A rejected native compaction must not end the Codex session. Codex
+      // installs an ordinary assistant message as replacement history, so a
+      // bounded extractive summary of the existing conversation can keep the
+      // original thread alive when an account/model has no compaction support.
+      // Never do this after output was delivered, and never mask an explicit
+      // credential/quota rejection as a successful upstream compaction.
+      const tryLocalCompactionFallback = (response, errorBody, source = 'http-error') => {
+        if (!contextGuardDecision?.compactionRequest || everForwarded
+            || res.writableEnded || res.destroyed) return false;
+        const alreadyStreaming = res.headersSent;
+        if (alreadyStreaming && (!requestedStream || isCompactionEndpoint)) return false;
+        if (fallbackBlockedByAuthOrQuota(response, errorBody)) return false;
+        let summary;
+        try { summary = localCompactionSummary(input, {digestBudget: 12000}); } catch { summary = null; }
+        if (!summary || summary.turns < 2) return false;
+        const now = Math.floor(Date.now() / 1000);
+        const responseId = 'resp_local_compact_' + requestId;
+        const itemId = 'msg_local_compact_' + requestId;
+        const item = {id: itemId, type: 'message', role: 'assistant', status: 'completed',
+          phase: 'final_answer', content: [{type: 'output_text', text: summary.text, annotations: []}]};
+        const summaryTokens = Math.max(1, Math.ceil(summary.text.length / 4));
+        const usage = {input_tokens: summaryTokens, output_tokens: summaryTokens, total_tokens: summaryTokens * 2};
+        const responseValue = {id: responseId, object: 'response', created_at: now, status: 'completed',
+          model: String(input?.model || ''), output: [item], usage};
+        outcome = 'success';
+        everForwarded = true;
+        stopHeartbeat();
+        stats.nativeCompactionLocalFallbacks++;
+        requestLog('native-compaction-local-fallback', {source: source,
+          slot: isCompactionEndpoint ? 'compact-endpoint' : 'compaction-prompt',
+          reason: 'upstream-compaction-unavailable', turns: summary.turns, excerpts: summary.excerpts,
+          omitted: summary.omitted, partial: summary.partial, mode: summary.mode,
+          streaming: requestedStream && !isCompactionEndpoint});
+        try { clearCompactionFailure(); } catch {}
+        if (isCompactionEndpoint) {
+          res.writeHead(200, {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
+          res.end(JSON.stringify({id: responseId, object: 'response', created_at: now,
+            status: 'completed', output: [item], usage}));
+          return true;
+        }
+        if (requestedStream) {
+          if (!alreadyStreaming) {
+            res.writeHead(200, {'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache', 'connection': 'keep-alive'});
+          }
+          res.end(
+            (alreadyStreaming ? '' : localSse('response.created', {type: 'response.created', response: {...responseValue, status: 'in_progress', output: []}})
+              + localSse('response.in_progress', {type: 'response.in_progress', response: {...responseValue, status: 'in_progress', output: []}}))
+            + localSse('response.output_item.added', {type: 'response.output_item.added', output_index: 0,
+              item: {...item, status: 'in_progress', content: []}})
+            + localSse('response.content_part.added', {type: 'response.content_part.added', item_id: itemId,
+              output_index: 0, content_index: 0, part: {type: 'output_text', text: '', annotations: []}})
+            + localSse('response.output_text.delta', {type: 'response.output_text.delta', item_id: itemId,
+              output_index: 0, content_index: 0, delta: summary.text})
+            + localSse('response.output_text.done', {type: 'response.output_text.done', item_id: itemId,
+              output_index: 0, content_index: 0, text: summary.text})
+            + localSse('response.content_part.done', {type: 'response.content_part.done', item_id: itemId,
+              output_index: 0, content_index: 0, part: {type: 'output_text', text: summary.text, annotations: []}})
+            + localSse('response.output_item.done', {type: 'response.output_item.done', output_index: 0, item})
+            + localSse('response.completed', {type: 'response.completed', response: responseValue}));
+          return true;
+        }
+        res.writeHead(200, {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'});
+        res.end(JSON.stringify(responseValue));
+        return true;
+      };
       const finishError = (response, errorBody) => {
+        if (tryLocalCompactionFallback(response, errorBody, 'upstream-error')) return;
         outcome = 'failed';
         stopHeartbeat();
         if (res.headersSent) {
@@ -1500,7 +1764,7 @@ await onStop({ifIdle, keepConfig});
           return false;
         }
         if (!shouldFilter) {
-          if (!result.removed && !result.removedItemIds) return false;
+          if (!result.removed && !result.removedItemIds && !result.removedEncrypted) return false;
           // Keep store, include, effort, tool pair IDs, and the output budget.
           result.body = {...input, input: result.body.input};
         }
@@ -1510,7 +1774,9 @@ await onStop({ifIdle, keepConfig});
         headers['content-length'] = String(body.length);
         stats.removedReasoningItems += result.removed;
         stats.removedItemIds += result.removedItemIds;
-        requestLog('history-degraded', {removed: result.removed, removedItemIds: result.removedItemIds, filterRoute,
+        stats.removedEncryptedParts = (stats.removedEncryptedParts || 0) + (result.removedEncrypted || 0);
+        requestLog('history-degraded', {removed: result.removed, removedItemIds: result.removedItemIds,
+          removedEncrypted: result.removedEncrypted || 0, filterRoute,
           sentItems: Array.isArray(input.input) ? input.input.length : null});
         return true;
       };
@@ -1749,6 +2015,14 @@ await onStop({ifIdle, keepConfig});
                 sessionStable: stableSession, priorRequests: prior.turns, accountFingerprint, tenantId});
               applyCompactPause(compactThreadKey,actual);
               actual.signalAttempted = prior.signalAttempted;
+              if (prior.continuitySignal && !actual.compactionPaused) {
+                // Preserve a fold-triggered signal that the fresh evaluation
+                // cannot derive from turn/item counts alone.
+                actual.continuitySignal = true;
+                actual.shouldSignal = true;
+                if (!Array.isArray(actual.reasons)) actual.reasons = [];
+                if (!actual.reasons.includes('continuity_fold')) actual.reasons.push('continuity_fold');
+              }
               contextGuardDecision = actual;
               requestLog('context-guard-response-policy', {channelObserved: Boolean(accountFingerprint),
                 turnLimit: actual.turnLimit, inputItemLimit: actual.inputItemLimit, hardContextTokens:actual.hardContextTokens});
@@ -1939,7 +2213,11 @@ await onStop({ifIdle, keepConfig});
               evidence.frames++;
               // Only known text and reasoning frames are disposable on an internal failure.
               const hosted = /(?:web_search|file_search|computer_call|mcp_|code_interpreter|image_generation|shell_call)/;
-              serverAction ||= /^response\.(?:refusal|function_call_arguments|custom_tool_call_input)\./.test(event) || hosted.test(event) || [value,value.response].some(v => v &&
+              // Client-executed function/custom tool arguments are only a
+              // proposal until they reach Codex. In buffered mode nothing has
+              // been delivered, so they remain safely discardable. Hosted tool
+              // actions, refusals and unknown frames still block replay.
+              serverAction ||= /^response\.refusal\./.test(event) || hosted.test(event) || [value,value.response].some(v => v &&
                 (hosted.test(v.item?.type) || (Array.isArray(v.output) && v.output.some(i => hosted.test(i?.type)))));
               const clientOnly = /^(?:message|reasoning|function_call|custom_tool_call)$/;
               serverAction ||= !/^(?:ping|error|response\.(?:created|in_progress|queued|failed|incomplete|completed|output_item\.(?:added|done)|output_text\.(?:delta|done)|content_part\.(?:added|done)|reasoning(?:_summary)?_(?:text|part)\.(?:added|delta|done)|function_call_arguments\.(?:delta|done)|custom_tool_call_input\.(?:delta|done)))$/.test(event)
@@ -2164,6 +2442,47 @@ await onStop({ifIdle, keepConfig});
                     responseAccumulator = null;
                     discard();
                     dispatch();
+                    return;
+                  }
+                  // SSE response.failed can report an explicit account capability
+                  // rejection (text-only account or missing source model). Treat
+                  // it like the equivalent HTTP 400: retry only while nothing was
+                  // delivered and the request is not bound, with a two-replay cap.
+                  const capabilityReason = !serverAction && !everForwarded && !boundRequest()
+                    && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
+                    ? accountCapabilityReason(diagnostic, value) : null;
+                  if (capabilityReason && capabilityHttp400Retries < 2
+                      && schedule('transport', response, diagnostic.code || 'capability_rejected')) {
+                    capabilityHttp400Retries++;
+                    stats.streamRetryErrors++;
+                    requestLog('capability-http400-retry', {status: 200, source: 'sse-response-failed',
+                      attempt: capabilityHttp400Retries, maxAttempts: 2, reason: capabilityReason});
+                    settled = true;
+                    detach();
+                    try { responseAccumulator?.cleanup(); } catch {}
+                    responseAccumulator = null;
+                    discard();
+                    return;
+                  }
+                  if (capabilityReason && capabilityHttp400Retries > 0) {
+                    requestLog('capability-http400-exhausted', {status: 200, source: 'sse-response-failed',
+                      attempts: capabilityHttp400Retries + 1, reason: capabilityReason});
+                  }
+                  const streamLimitReason = diagnostic.kind === 'streamLimit' && !serverAction
+                    && !everForwarded && !imageReplayUnsafe && !boundRequest()
+                    && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
+                    && !hasGeneratedContent(value) && streamLimitRetries < 1;
+                  if (streamLimitReason && schedule('availability', response,
+                      diagnostic.code || 'upstream_stream_duration_exceeded')) {
+                    streamLimitRetries++;
+                    stats.streamRetryErrors++;
+                    requestLog('stream-limit-retry', {status: 200, source: 'sse-response-failed',
+                      attempt: streamLimitRetries, errorCode: diagnostic.code || 'upstream_stream_duration_exceeded'});
+                    settled = true;
+                    detach();
+                    try { responseAccumulator?.cleanup(); } catch {}
+                    responseAccumulator = null;
+                    discard();
                     return;
                   }
                   // No model/tool output has been delivered to the client. Discard
@@ -2476,7 +2795,7 @@ await onStop({ifIdle, keepConfig});
             if (!kind && response.statusCode >= 500 && !albBadRequest && !nonRetryableBusiness(value)) {
               kind = 'transport';
             }
-            if ([401, 403].includes(response.statusCode) || nonRetryableBusiness(value) || authUnavailable(decoded && !value ? decoded : null) || hasGeneratedContent(value)) kind = null;
+            if ([401, 403].includes(response.statusCode) || nonRetryableBusiness(value) || hasGeneratedContent(value)) kind = null;
             const diagnostic = errorDiagnostic(value);
               const code = String(value?.error?.code || value?.error?.type || 'other').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
             const specificCodes = new Set(['session_turn_limit_exceeded', 'input_item_limit_exceeded',
@@ -2518,27 +2837,67 @@ await onStop({ifIdle, keepConfig});
             // same body a few times so another account can serve it. Explicit
             // image-limit errors were already handled above; text-only requests
             // and bound/stateful requests retain the original behavior.
-            if (genericRejection && requestHasNonText && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
-                && !everForwarded && response.statusCode === 400 && errorCode === 'upstream_error'
+            const explicitCapability = !vetoRetry(response) && !serverAction && !imageReplayUnsafe
+              && !everForwarded && !boundRequest() && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
+              && response.statusCode === 400 ? accountCapabilityReason(diagnostic, value) : null;
+            // The observer can show that some accounts lack the requested
+            // model. A masked generic 400 may be that account-specific failure,
+            // so allow the same bounded fresh replay used for explicit evidence.
+            const observedMasked = genericRejection && !explicitCapability && observedUnavailableModel()
+              ? 'observed-model-unavailable' : null;
+            if (((genericRejection && requestHasNonText && errorCode === 'upstream_error') || explicitCapability || observedMasked)
                 && capabilityHttp400Retries < 2) {
               if (schedule('transport', response, errorCode)) {
                 capabilityHttp400Retries++;
-                requestLog('capability-http400-retry', {status: 400, attempt: capabilityHttp400Retries,
-                  maxAttempts: 2, reason: 'nontext-input'});
+                requestLog('capability-http400-retry', {status: response.statusCode, attempt: capabilityHttp400Retries,
+                  maxAttempts: 2, reason: explicitCapability || observedMasked || 'nontext-input'});
                 settled = true;
                 discard();
                 return;
               }
             }
             if (!kind) {
-              if (requestHasNonText && response.statusCode === 400 && errorCode === 'upstream_error'
-                  && capabilityHttp400Retries > 0) {
-                requestLog('capability-http400-exhausted', {status: 400, attempts: capabilityHttp400Retries + 1});
+              if (capabilityHttp400Retries > 0 && (explicitCapability || observedMasked
+                  || (requestHasNonText && response.statusCode === 400 && errorCode === 'upstream_error'))) {
+                requestLog('capability-http400-exhausted', {status: response.statusCode,
+                  attempts: capabilityHttp400Retries + 1,
+                  reason: explicitCapability || observedMasked || 'nontext-input'});
               }
               if (!nonRetryableBusiness(value) && !hasGeneratedContent(value) && !boundRequest())
                 recordCompactionFailure(errorCode, value, genericRejection ? response.statusCode : null);
             }
-            const recovered = prepareContextLimitRecovery(diagnostic, value, response.headers, imageReplayUnsafe);
+            // A stream-duration limit is safe to retry once before any output
+            // was delivered; after delivery the normal path still refuses replay.
+            const preOutputStreamLimit = diagnostic.kind === 'streamLimit' && !hasGeneratedContent(value)
+              && !everForwarded && !boundRequest() && !imageReplayUnsafe && !serverAction
+              && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest && streamLimitRetries < 1;
+            if (preOutputStreamLimit && schedule('availability', response, errorCode)) {
+              streamLimitRetries++;
+              requestLog('stream-limit-retry', {status: response.statusCode, attempt: streamLimitRetries,
+                errorCode: diagnostic.code || errorCode});
+              settled = true;
+              discard();
+              return;
+            }
+            // Sub2API masks many upstream 400 details behind the exact generic
+            // "Upstream request failed" wrapper. If local guard evidence shows
+            // the input already crossed its configured/learned turn or item
+            // threshold, fold safely once and retry instead of dead-ending.
+            let recoveryDiagnostic = diagnostic;
+            if (genericRejection && contextGuardDecision?.enabled && !isCompactionEndpoint
+                && !contextGuardDecision.compactionRequest) {
+              if (Number.isSafeInteger(contextGuardDecision.inputItemLimit) && contextGuardDecision.inputItemLimit > 0
+                  && Number.isSafeInteger(contextGuardDecision.inputItems)
+                  && contextGuardDecision.inputItems >= contextGuardDecision.inputItemLimit) {
+                recoveryDiagnostic = {code: 'input_item_limit_exceeded',
+                  hardInputItemLimit: contextGuardDecision.inputItemLimit, inferredFromLocalThreshold: true};
+              } else if (Number.isSafeInteger(contextGuardDecision.turnLimit) && contextGuardDecision.turnLimit > 0
+                  && contextGuardDecision.turns >= contextGuardDecision.turnLimit) {
+                recoveryDiagnostic = {code: 'session_turn_limit_exceeded',
+                  hardTurnLimit: contextGuardDecision.turnLimit, inferredFromLocalThreshold: true};
+              }
+            }
+            const recovered = prepareContextLimitRecovery(recoveryDiagnostic, value, response.headers, imageReplayUnsafe);
             if (recovered) {
               settled = true;
               discard();

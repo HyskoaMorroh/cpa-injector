@@ -19,6 +19,19 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const LOG_MAX_BYTES = 4 * 1024 * 1024;
 const LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_SHUTDOWN_DRAIN_MS = 30000;
+// Persisted conversation-window and thread-affinity maps used to be capped at
+// 512 entries (the ContextWindowStore constructor default). The live map hit
+// that ceiling and began evicting active long-session state. Keep the library
+// defaults backward compatible, but let the local service use configurable
+// capacities that match its longer-running workload.
+function envStoreLimit(name, fallback) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (!/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 ? value : fallback;
+}
+const SESSION_AFFINITY_LIMIT = envStoreLimit('CPA_FILTER_MAX_SESSION_ENTRIES', 8192);
+const CONTEXT_GUARD_WINDOW_LIMIT = envStoreLimit('CPA_FILTER_MAX_WINDOW_ENTRIES', 4096);
 function pruneLog(filename, now = Date.now(), maxBytes = LOG_MAX_BYTES) {
   if (!fs.existsSync(filename)) return;
   const original = fs.readFileSync(filename);
@@ -299,8 +312,10 @@ async function serve(options) {
     return mergeLearnedContextGuardConfig(getContextGuardBaseConfig(), learned,
       Date.now(), readObserverModelPolicies(options.runtime));
   };
-  const sessionAffinity = new SessionAffinityStore(path.join(options.runtime, 'session-affinity.json'));
-  const contextWindowStore = new ContextWindowStore(path.join(options.runtime, 'context-guard-windows.json'));
+  const sessionAffinity = new SessionAffinityStore(path.join(options.runtime, 'session-affinity.json'),
+    {maxEntries: SESSION_AFFINITY_LIMIT});
+  const contextWindowStore = new ContextWindowStore(path.join(options.runtime, 'context-guard-windows.json'),
+    {maxEntries: CONTEXT_GUARD_WINDOW_LIMIT});
   fs.mkdirSync(options.runtime, {recursive: true});
   let upstream = options.upstream || discoverCcSwitch(options.databasePath);
   if (new URL(upstream).port === String(options.port)) throw new Error('Filter port must differ from CC Switch port.');
@@ -489,7 +504,9 @@ async function serve(options) {
         shutdown: stopping ? {startedAt: shutdownStartedAt, forcedCloseAt, drainWarningAt} : null,
         filterVersion: FILTER_VERSION, historyMode: 'lazy', headerProfiles: headerProfiles.length, bufferMode: 'stream',
          agentrouterModels: agentrouterModels ? agentrouterModels.size : null, contextGuard: getContextGuardConfig(),
-         sessionAffinityEntries: sessionAffinity.entries.size, contextGuardWindows: contextWindowStore.entries.size, dashboard: ADMIN + '/ui',
+         sessionAffinityEntries: sessionAffinity.entries.size, contextGuardWindows: contextWindowStore.entries.size,
+         sessionAffinityLimit: sessionAffinity.maxEntries, contextGuardWindowLimit: contextWindowStore.maxEntries,
+         dashboard: ADMIN + '/ui',
         logPolicy: {retentionHours: 24, maxBytes: LOG_MAX_BYTES, cleanupIntervalMs: 60000}})});
     await new Promise((resolve, reject) => {
       server.once('error', reject);

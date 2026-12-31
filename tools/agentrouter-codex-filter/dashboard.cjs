@@ -417,13 +417,20 @@ module.exports = `<!doctype html>
          + ' · 响应落盘 ' + fmtInt(guardStats.responseBufferSpills || 0)
          + '（' + fmtInt(guardStats.responseBufferSpillBytes || 0) + ' 字节）'
           + ' · 上游硬限额拒绝 ' + (guardStats.contextGuardLimitRejections == null ? '当前运行版未提供' : fmtInt(guardStats.contextGuardLimitRejections))
-         + ' · 紧急裁剪 ' + fmtInt(guardStats.contextGuardInputTrims || 0)
+          + ' · 紧急裁剪 ' + fmtInt(guardStats.contextGuardInputTrims || 0)
+          + ' · 本地折叠 ' + fmtInt(guardStats.contextGuardLocalFolds || 0)
+          + ' · 本地压缩回退 ' + fmtInt(guardStats.nativeCompactionLocalFallbacks || 0)
+          + ' · 去嵌套密文 ' + fmtInt(guardStats.removedEncryptedParts || 0)
+          + ' · 窗口容量 ' + fmtInt(state.contextGuardWindows || 0) + '/'
+          + (state.contextGuardWindowLimit != null ? fmtInt(state.contextGuardWindowLimit) : '旧版未提供')
+          + ' · 会话亲和 ' + fmtInt(state.sessionAffinityEntries || 0) + '/'
+          + (state.sessionAffinityLimit != null ? fmtInt(state.sessionAffinityLimit) : '旧版未提供')
          + ' · compress-core 命中 ' + fmtInt(guardStats.compressedRequests || 0)
          + '（节省 ' + fmtInt(guardStats.compressedBytesSaved || 0) + ' 字节，跳过 '
          + fmtInt(guardStats.compressionSkipped || 0) + '，CCR 持久替换 '
          + fmtInt(guardStats.compressionCcrReplacements || 0) + ' 块）'
           + compressionHint
-           + ' · 达到已配置或已学习的上游限制前发送原生压缩信号；不假定各渠道共用轮数。硬限额拒绝不会换会话 ID 自动重放，详情见最近请求和错误分类。')
+           + ' · 达到已配置或已学习的上游限制前发送原生压缩信号；不假定各渠道共用轮数。硬限额拒绝不会换会话 ID 自动重放；无输出且历史可安全折叠时会先做一次本地折叠重试，原生压缩被拒则改用本地摘要续接。详情见最近请求和错误分类。')
       : '当前过滤器进程可能早于守卫代码启动；从 CPA 工具箱重新启动过滤器后会显示真实状态与计数。';
 
     var active = el('activeList'); active.innerHTML = '';
@@ -461,6 +468,7 @@ module.exports = `<!doctype html>
     compaction_unsupported: '不支持上下文压缩', source_model_unavailable: '账号缺少模型',
     overloaded: '上游过载', auth_unavailable: '认证不可用', http2_stream_error: 'HTTP/2 断流',
     stream_interrupted: '响应流中断', stream_timeout: '响应流超时', stream_disconnected: '完成前断连',
+    thinking_signature_invalid: '加密历史签名失效', invalid_encrypted_content: '加密历史内容无效',
     gateway_timeout_524: '网关 524 超时',
     context_limit: '上下文容量', compaction_interrupted: '压缩中断', generic_upstream_400: '通用 400',
     upstream_error_502: '上游 502', service_unavailable: '服务暂不可用', upstream_400: '上游 400',
