@@ -201,7 +201,7 @@ token.
   mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
   so this is documentation/policy parity rather than a new behavior.
 
-## Continuity and heartbeat recovery (filter v51, package 12.12.0)
+## Continuity and heartbeat recovery (filter v52, package 12.13.0)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
@@ -249,6 +249,13 @@ token.
   `unsafeItem` evidence flag, so the existing once-only buffered
   `internal_server_error` retry works after a queued opening. Unknown events,
   hosted tools, generated content and audio output still block it.
+- After a direct-routed session has successfully recovered through
+  lazy-to-strip, later turns in that session strip the same non-portable
+  reasoning/encrypted fields before the first upstream attempt for 30 minutes
+  (bounded salted in-memory session map, no prompt content retained). The
+  effective request is the same stripped body the prior retry already used;
+  this only removes the repeated wasted rejection. Bound/compaction requests
+  and other sessions keep lazy recovery.
 - A maximum-stream-duration error may retry once only before output; after
   output it remains terminal.
 - Local window/affinity capacities can be raised with

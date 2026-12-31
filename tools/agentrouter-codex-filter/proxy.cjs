@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 51;
+const FILTER_VERSION = 52;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -722,9 +722,37 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     compressionSkipped: 0,
     compressionLowGainSkips: 0, compressionBackoffSkips: 0, compressionErrors: 0, compressionProbes: 0,
     contextGuardBufferDecisions: 0, contextGuardBufferStreamSelections: 0, contextGuardBufferBufferedSelections: 0,
+    historyProactiveStrips: 0,
     responseBufferSpills: 0, responseBufferSpillBytes: 0,
     lastRoute: null, lastModel: null};
   const compressionYieldGuard = createCompressionYieldGuard();
+  // A session that already proved its encrypted history cannot cross its
+  // current channel should not pay one failed attempt on every later turn.
+  // This map only stores a salted, bounded session identity and an expiry;
+  // it never stores prompts or payloads. Effective stripped context is
+  // identical to the already-successful lazy→strip retry path.
+  const historyRepairSessions = new Map();
+  const HISTORY_REPAIR_TTL_MS = 30 * 60 * 1000;
+  const rememberHistoryRepair = key => {
+    if (!key) return;
+    const now = Date.now();
+    historyRepairSessions.set(key, now + HISTORY_REPAIR_TTL_MS);
+    if (historyRepairSessions.size <= 4096) return;
+    for (const [candidate, expiresAt] of historyRepairSessions) {
+      if (expiresAt <= now) historyRepairSessions.delete(candidate);
+    }
+    while (historyRepairSessions.size > 4096) {
+      historyRepairSessions.delete(historyRepairSessions.keys().next().value);
+    }
+  };
+  const historyRepairActive = key => {
+    if (!key) return false;
+    const expiresAt = historyRepairSessions.get(key);
+    if (!expiresAt) return false;
+    if (expiresAt > Date.now()) return true;
+    historyRepairSessions.delete(key);
+    return false;
+  };
   // Only pending extensions are held. A recovered origin releases them
   // without polling a provider or sharing any request data between clients.
   const waitingForOrigin = new Map();
@@ -894,6 +922,7 @@ await onStop({ifIdle, keepConfig});
       let guardOptions = DEFAULT_CONTEXT_GUARD, privacyChanged = false;
     let requestBufferMode = bufferMode, compressionMode = 'none';
       let requestBytes = 0, originalBytes = null, sentItems = null, requestHasNonText = false, clientBound = false;
+      let repairKey = '';
       // A request-local list avoids global or orphaned records on invalid/aborted requests.
       const preprocessing = [];
       const afterRegistration = (event, data) => preprocessing.push([event,data]);
@@ -972,6 +1001,14 @@ await onStop({ifIdle, keepConfig});
         // disabled and a hard session-turn rejection could not be recovered.
         stableSession = hadSessionHeader || Boolean(sessionHeader)
           || Boolean(threadId && sessionAffinity?.has(threadId, tenantId));
+        const repairSessionValue = SESSION_HEADER_NAMES
+          .map(name => headers[name])
+          .find(value => typeof value === 'string' && value.trim());
+        const repairSessionSeed = repairSessionValue || threadId;
+        repairKey = repairSessionSeed
+          ? createHash('sha256').update(SESSION_LOG_SALT).update('\0')
+            .update(String(tenantId || '')).update('\0').update(repairSessionSeed).digest('hex')
+          : '';
         contextGuardAttempts = null;
         contextGuardDecision = evaluateContextGuard(input, route, guardOptions,
           {sessionStable: stableSession, sessionHeaders: headers, agent: 'codex', protocol: 'responses', tenantId});
@@ -1202,6 +1239,28 @@ await onStop({ifIdle, keepConfig});
           // silently discarded CCR markers/instructions while logs claimed
           // they were delivered.
           body = (privacyChanged || compressionChanged || modelChanged) ? Buffer.from(JSON.stringify(input)) : raw;
+          if (isResponses && !isCompactionEndpoint && !clientBound
+              && !contextGuardDecision.compactionRequest && historyRepairActive(repairKey)) {
+            try {
+              const repaired = filterResponsesRequest(input, 'strip', {allowStableCompaction: false});
+              if (repaired.changed) {
+                // A direct request cannot carry the non-portable reasoning that
+                // already failed on this session. Strip exactly as the proven
+                // retry would, but before the first upstream attempt.
+                input = {...input, input: repaired.body.input};
+                body = Buffer.from(JSON.stringify(input));
+                stats.historyProactiveStrips++;
+                stats.removedReasoningItems += repaired.removed;
+                stats.removedItemIds += repaired.removedItemIds;
+                stats.removedEncryptedParts += repaired.removedEncrypted || 0;
+                emit('history-proactively-degraded', {requestId, removed: repaired.removed,
+                  removedItemIds: repaired.removedItemIds, removedEncrypted: repaired.removedEncrypted || 0,
+                  filterRoute: 'direct', sentItems: Array.isArray(input.input) ? input.input.length : null});
+              }
+            } catch (error) {
+              if (!(error instanceof FilterError)) throw error;
+            }
+          }
           sentItems = Array.isArray(input?.input) ? input.input.length : null;
           stats.bypassedRequests++;
           emit('bypassed', {requestId, model: input?.model || ''});
@@ -1820,6 +1879,7 @@ await onStop({ifIdle, keepConfig});
         requestLog('history-degraded', {removed: result.removed, removedItemIds: result.removedItemIds,
           removedEncrypted: result.removedEncrypted || 0, filterRoute,
           sentItems: Array.isArray(input.input) ? input.input.length : null});
+        if (repairKey) rememberHistoryRepair(repairKey);
         return true;
       };
       let waitedMs = 0;

@@ -2315,6 +2315,51 @@ test('queued and empty audio metadata still allow the bounded internal-error ret
   assert.equal(error.evidence.unsafeItem, false);
 });
 
+test('a recovered direct session proactively strips encrypted history on later turns', async t => {
+  const attempts = [], rows = [];
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    attempts.push(body);
+    const hasNonPortable = Array.isArray(body.input) && (body.input.some(item => item.type === 'reasoning')
+      || JSON.stringify(body.input).includes('encrypted_content'));
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (hasNonPortable) {
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(sse('response.queued', {response: {status: 'queued', output: []}}));
+      res.write('event: response.audio.done\ndata: {"type":"response.audio.done","sequence_number":2}\n\n');
+      res.end(sse('response.failed', {response: {status: 'failed', error: {
+        code: 'thinking_signature_invalid', type: 'invalid_request_error',
+        message: 'Encrypted function output content could not be decrypted or decoded.'}}}));
+      return;
+    }
+    res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    getAgentrouterModels: () => new Set(), bufferMode: 'buffer'
+  });
+  const original = {model: 'fixture', stream: true, input: [
+    {type: 'message', role: 'user', content: [
+      {type: 'input_text', text: 'keep this'},
+      {type: 'encrypted_content', encrypted_content: 'private-fixture'}]},
+    {type: 'reasoning', encrypted_content: 'private-reasoning'},
+    {type: 'function_call', name: 'read', arguments: '{}', call_id: 'first', id: 'call-old'},
+    {type: 'function_call_output', output: 'keep tool output', call_id: 'first', id: 'output-old'}]};
+  const headers = {'content-type': 'application/json', 'session_id': 'stable-session-one'};
+  await (await fetch(origin + '/responses', {method: 'POST', headers, body: JSON.stringify(original)})).text();
+  assert.equal(attempts.length, 2);
+  await (await fetch(origin + '/responses', {method: 'POST', headers, body: JSON.stringify(original)})).text();
+  assert.equal(attempts.length, 3, 'the second client turn must not make a second rejected attempt');
+  assert.doesNotMatch(JSON.stringify(attempts[2]), /private-fixture|private-reasoning|encrypted_content/);
+  assert.equal(rows.filter(row => row.event === 'history-proactively-degraded').length, 1);
+  assert.equal((await health()).stats.historyProactiveStrips, 1);
+  await (await fetch(origin + '/responses', {method: 'POST', headers: {
+    ...headers, 'session_id': 'stable-session-two'
+  }, body: JSON.stringify(original)})).text();
+  assert.equal(attempts.length, 5, 'a different session must still use lazy recovery once');
+  assert.equal(rows.filter(row => row.event === 'history-degraded').length, 2);
+});
+
 test('direct references, compact state and ambiguous signature errors do not trigger blind retries', async t => {
   const inputs = [{input: 'plain'}, {previous_response_id: 'bound', input: [{type: 'reasoning'}]},
     {input: [{type: 'compaction', encrypted_content: 'preserve'}, {type: 'reasoning'}]},
