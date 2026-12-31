@@ -1735,6 +1735,8 @@ await onStop({ifIdle, keepConfig});
           pressureSignal: pressure});
         return 'folded';
       };
+      // v58 lets buffer-mode callers pass the v56 replay proof for generated,
+      // undelivered output; without it, only content-free failures rotate.
       const trySessionRotation = (value, responseHeaders = {}, unsafe = false,
           replayableGenerated = false) => {
         if (!contextGuardDecision?.enabled || preserveOnly || boundRequest() || sessionRotated
