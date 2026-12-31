@@ -76,6 +76,22 @@ Key remote properties:
   salted with a SHA-256 digest of the caller's API key, so two tenants sending
   the same conversation do not share guard history. Raw keys, request bodies
   and prompts are not written to state or logs.
+- The request list's **费用（Sub2API）** column is optional, read-only billing
+  enrichment, enabled with `REMOTE_FILTER_SUB2API_COSTS=1` when the existing
+  `REMOTE_FILTER_SUB2API_ADMIN_KEY` is configured. After a client response
+  finishes, the adapter looks up the exact `request_id` plus the
+  directory-verified Sub2API `user_id` and `api_key_id` through
+  `/api/v1/admin/usage`, then shows `actual_cost` and the account-billed
+  amount (the same calculation as Sub2API's usage page). Multiple usage rows
+  for retries with the same request id are summed. Lookup is bounded, never
+  blocks forwarding, and reuses the existing admin key; no password or new
+  secret is stored. If no billing row can be associated, the column says
+  `计费暂不可用` rather than inventing a number.
+- This column is **cost, not output budget**. The requested
+  `max_output_tokens` remains available in the row detail tooltip; when a
+  Responses request does not carry it, the tooltip says `跟随上游默认` (the
+  upstream model's default), never `未指定`. Cost cannot be substituted for a
+  token budget or vice versa.
 - Browser-origin API requests are permitted by the adapter. The upstream must
   be explicitly configured with `REMOTE_FILTER_UPSTREAM`; the adapter is not a
   generic open proxy.

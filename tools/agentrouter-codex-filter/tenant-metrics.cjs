@@ -334,10 +334,12 @@ class TenantRecorderRouter {
   }
 
   // Fan an event out to the global Recorder and (for attributed, non-anonymous
-  // active requests) to that request's tenant Recorder. The event object is
-  // forwarded untouched; nothing is added to it. A tenant failure is contained
-  // and logged without body data. Global errors are re-thrown after the tenant
-  // has still received the event and attribution cleanup has happened.
+  // active requests) to that request's tenant Recorder. Cost evidence arrives
+  // after Sub2API has written its usage row, so that one event may also reach
+  // the still-retained recent owner. The event object is forwarded untouched;
+  // nothing is added to it. A tenant failure is contained and logged without
+  // body data. Global errors are re-thrown after the tenant has still received
+  // the event and attribution cleanup has happened.
   observe(event, data = {}) {
     let requestId = null;
     try {
@@ -345,7 +347,10 @@ class TenantRecorderRouter {
     } catch {
       requestId = null;
     }
-    const owner = requestId !== null ? this.activeOwners.get(requestId) : undefined;
+    let owner = requestId !== null ? this.activeOwners.get(requestId) : undefined;
+    if (owner === undefined && requestId !== null && event === 'cost-observed') {
+      owner = this.recentOwners.get(requestId);
+    }
     try {
       this.globalRecorder.observe(event, data);
     } finally {

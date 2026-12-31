@@ -30,6 +30,7 @@ const {
   buildSessionCookie, buildChallengeCookie, readCookie
 } = require('./dashboard-auth.cjs');
 const {Sub2apiDirectory, tenantIdForKey} = require('./sub2api-directory.cjs');
+const {Sub2apiCostTracker} = require('./sub2api-costs.cjs');
 const {TenantRecorderRouter} = require('./tenant-metrics.cjs');
 const DASHBOARD_HTML = require('./dashboard.cjs');
 const {atomicWrite} = require('./config.cjs');
@@ -103,6 +104,15 @@ function envInteger(env, name, fallback, {min = 0, max = Number.MAX_SAFE_INTEGER
     throw new Error(name + ' must be an integer between ' + min + ' and ' + max + '.');
   }
   return value;
+}
+
+function envFlag(env, name, fallback = false) {
+  const raw = env?.[name];
+  if (raw === undefined || raw === '') return fallback;
+  const text = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'on', 'yes'].includes(text)) return true;
+  if (['0', 'false', 'off', 'no'].includes(text)) return false;
+  throw new Error(name + ' must be a boolean flag (1/0, true/false, on/off).');
 }
 
 // ---------------------------------------------------------------------------
@@ -857,6 +867,7 @@ function resolveConfig(env = process.env) {
   }
   const directoryRefreshMs = envInteger(env, 'REMOTE_FILTER_DIRECTORY_REFRESH_MS', 60000, {min: 100, max: 3600000});
   const directoryTimeoutMs = envInteger(env, 'REMOTE_FILTER_DIRECTORY_TIMEOUT_MS', 5000, {min: 100, max: 60000});
+  const sub2apiCosts = envFlag(env, 'REMOTE_FILTER_SUB2API_COSTS', false);
   const maxTenantRecorders = envInteger(env, 'REMOTE_FILTER_MAX_TENANT_RECORDERS', 512, {min: 1, max: 4096});
   const maxRequestOwners = envInteger(env, 'REMOTE_FILTER_MAX_REQUEST_OWNERS', 4096, {min: 16, max: 100000});
   const loginPerMinute = envInteger(env, 'REMOTE_FILTER_LOGIN_PER_MINUTE', 12, {min: 1, max: 1000});
@@ -864,7 +875,7 @@ function resolveConfig(env = process.env) {
   const sessionSeconds = envInteger(env, 'REMOTE_FILTER_SESSION_SECONDS', DASHBOARD_SESSION_SECONDS, {min: 300, max: 30 * 24 * 60 * 60});
   return {port, host, stateDir, policyPath, upstream, maxBodyBytes, maxActive, spoolThreshold,
     maxSessionEntries, maxWindowEntries, shutdownDrainMs, metricsFlushMs, healthcheckTimeoutMs,
-    overrides, agentrouterModels, dashboardToken, sub2apiAdminKey, directoryRefreshMs,
+    overrides, agentrouterModels, dashboardToken, sub2apiAdminKey, sub2apiCosts, directoryRefreshMs,
     directoryTimeoutMs, maxTenantRecorders, maxRequestOwners, loginPerMinute,
     globalLoginPerMinute, sessionSeconds};
 }
@@ -952,6 +963,19 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     log
   });
   directory.start();
+  // Cost enrichment is strictly post-response and opt-in. It reuses the
+  // existing read-only admin key and the directory owner mapping; the request
+  // forwarding path never waits for Sub2API billing to become available.
+  const costTracker = config.sub2apiCosts && config.sub2apiAdminKey
+    ? new Sub2apiCostTracker({
+      origin: config.upstream,
+      adminKey: config.sub2apiAdminKey,
+      directory,
+      observe: data => recorder.observe('cost-observed', data),
+      log
+    })
+    : null;
+  if (costTracker) log('sub2api-costs-enabled', {});
   const syncTenantDirectory = () => {
     let status = null;
     try { status = directory.describe(); } catch {}
@@ -1393,6 +1417,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
       auth: {
         operatorTokenConfigured: Boolean(config.dashboardToken),
         sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+        sub2apiCostsEnabled: Boolean(costTracker),
         mapping: safeDirectoryStatus(),
         sessions: auth.stats(),
         tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
@@ -1410,6 +1435,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     auth: {
       operatorTokenConfigured: Boolean(config.dashboardToken),
       sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+      sub2apiCostsEnabled: Boolean(costTracker),
       mapping: safeDirectoryStatus(),
       sessions: auth.stats(),
       tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
@@ -1757,6 +1783,9 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     contextGuardLearnedPath: files.learned,
     getTenantId: ({headers}) => deriveTenantId(headers),
     onTenantResolved: ({requestId, tenantId}) => recorder.resolve({requestId, tenantId}),
+    ensureCorrelationId: Boolean(costTracker),
+    onRequestCorrelation: info => costTracker?.begin(info),
+    onRequestFinished: info => costTracker?.finish(info),
     requestIdStart,
     limit: config.maxBodyBytes,
     maxActive: config.maxActive,
@@ -1796,6 +1825,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     if (forceTimer) clearTimeout(forceTimer);
     process.removeListener('SIGTERM', onSigterm);
     process.removeListener('SIGINT', onSigint);
+    try { costTracker?.stop(); } catch {}
     try { directory.stop(); } catch {}
     flushMetrics();
     log('remote-filter-stopped', {source, uptimeMs: Date.now() - state.startedAtMs});
@@ -1847,6 +1877,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     auth: {
       operatorTokenConfigured: Boolean(config.dashboardToken),
       sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+      sub2apiCostsEnabled: Boolean(costTracker),
       mapping: safeDirectoryStatus(),
       tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
     },
@@ -1857,7 +1888,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
   });
 
   return {server, config, port: actualPort, shutdown, stopped, log, files, recorder, globalRecorder,
-    directory, auth, sessionAffinity, contextWindowStore, policyLoader, buildInfo};
+    directory, auth, costTracker, sessionAffinity, contextWindowStore, policyLoader, buildInfo};
 }
 
 // ---------------------------------------------------------------------------

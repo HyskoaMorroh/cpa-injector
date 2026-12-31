@@ -65,6 +65,10 @@ module.exports = `<!doctype html>
   #login button { padding: 9px 22px; border-radius: 10px; border: 0; background: var(--accent); color: #08101f; font-weight: 600; cursor: pointer; }
   .hint { color: var(--muted); font-size: 12px; }
   .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .cost-main { color: var(--ok); font-weight: 600; }
+  .cost-account { color: var(--warn); font-size: 11px; margin-top: 2px; }
+  .cost-long { display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px; color: var(--warn);
+    border: 1px solid rgba(251,191,36,.35); background: rgba(251,191,36,.1); }
   .empty { color: var(--muted); font-size: 12px; padding: 12px 4px; }
   .req-note { display: block; font-size: 11px; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; color: #a8b4cc; }
   #reqRows td { vertical-align: top; }
@@ -230,14 +234,14 @@ module.exports = `<!doctype html>
 
   <div class="card requests">
     <h2>最近请求</h2>
-    <div class="sub">最近 200 条，按时间倒序。预算取自请求，未指定时无法推断上游默认值。用量仅显示同一请求回报的数据，推理已包含在输出中。</div>
+    <div class="sub">最近 200 条，按时间倒序。费用与 Sub2API 使用记录同源，按请求 ID 与调用者关联；实际费用取 actual_cost，A 费用按账户倍率计算。用量仅显示同一请求回报的数据，推理已包含在输出中。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
       <input id="reqSearch" placeholder="搜索编号、模型、路径或错误码" style="flex:1;min-width:180px;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text)">
       <select id="reqOutcome" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text)">
         <option value="">全部结果</option><option value="success">成功</option><option value="failed">失败</option><option value="canceled">取消</option><option value="interrupted">中断</option>
       </select>
     </div>
-    <div class="scroll"><table><thead><tr><th>#</th><th>开始时间</th><th>模型</th><th>结果</th><th class="num">耗时</th><th class="num">首包</th><th class="num">重试调度</th><th>错误与处理</th><th class="num">输出预算</th><th class="num">用量（入 / 出）</th></tr></thead>
+    <div class="scroll"><table><thead><tr><th>#</th><th>开始时间</th><th>模型</th><th>结果</th><th class="num">耗时</th><th class="num">首包</th><th class="num">重试调度</th><th>错误与处理</th><th class="num">费用（Sub2API）</th><th class="num">用量（入 / 出）</th></tr></thead>
     <tbody id="reqRows"></tbody></table></div>
   </div>
   <div class="hint" style="text-align:center">数据来自过滤层内存聚合，每秒推送；重启后保留当日累计。原始日志仍可用 node filter.cjs logs 查看。</div>
@@ -336,6 +340,7 @@ module.exports = `<!doctype html>
   }
   var fmtInt = function (n) { return (n || 0).toLocaleString('zh-CN'); };
   var fmtSec = function (ms) { return ms == null ? '-' : ms < 10000 ? (ms / 1000).toFixed(2) + 's' : (ms / 1000).toFixed(1) + 's'; };
+  var fmtCost = function (n) { return Number.isFinite(n) && n >= 0 ? '$' + n.toFixed(6) : '—'; };
   function fmtBytes(n) {
     if (!n) return '0';
     if (n < 1024) return n + 'B';
@@ -808,7 +813,17 @@ module.exports = `<!doctype html>
       var retryNote = r.retries ? r.retries + '次(' + r.kinds.map(function (k) { return KIND_NAME[k] || k; }).join(',') + ')' : '-';
       var ctx = r.context || {}, inc = r.incomplete, usage = inc || r.tokens;
       var num = function (n) { return Number.isSafeInteger(n) ? fmtInt(n) : '—'; };
-      var budget = r.maxOutputTokens != null ? num(r.maxOutputTokens) : (r.budgetKnown && r.filterRoute !== 'non-responses' ? '未指定' : '—');
+      var budget = r.maxOutputTokens != null ? num(r.maxOutputTokens) : (r.budgetKnown && r.filterRoute !== 'non-responses' ? '跟随上游默认' : '—');
+      var costCell = '<span class="hint">—</span>';
+      if (r.cost) {
+        costCell = '<span class="cost-main">' + esc(fmtCost(r.cost.actualCost)) + '</span>' +
+          (r.cost.longContext ? ' <span class="cost-long">长上下文</span>' : '') +
+          (r.cost.accountCost != null ? '<div class="cost-account">A ' + esc(fmtCost(r.cost.accountCost)) + '</div>' : '');
+      } else if (r.costStatus === 'unavailable') {
+        costCell = '<span class="hint" title="尚未取得 Sub2API 计费记录；不影响调用。">计费暂不可用</span>';
+      } else if (!r.outcome || (r.outcome === 'success' && r.endTs && Date.now() - r.endTs < 120000)) {
+        costCell = '<span class="hint">计费中</span>';
+      }
       var route = ({direct: '直连', agentrouter: '过滤', 'non-responses': '其他'})[r.filterRoute] || '';
       var reason = inc ? inc.reasoning : r.reasoningTokens;
       var notes = [];
@@ -870,6 +885,7 @@ module.exports = `<!doctype html>
           note(caller.keyName || '') + '</td>';
       }
       var detail = '阶段: ' + (r.phase || (r.outcome ? 'done' : 'unknown')) + '\\n状态: ' + (r.status || '-') + '\\n错误: ' + (errors || '-') + '\\n重试: ' + retryNote;
+      detail += '\\n输出预算 ' + budget;
       if (ctx.originalBytes != null) detail += '\\n原始输入 ' + num(ctx.originalBytes) + ' B · 首发 ' + num(r.requestBytes) + ' B · 实发输入项 ' + num(ctx.sentItems);
       detail += '\\n窗口请求 ' + num(ctx.windowRequests) + ' · 轮次预警 ' + num(ctx.turnLimit) + ' · 输入预警 ' + num(ctx.inputItemLimit);
       return '<tr title="' + esc(detail) + '"><td data-name="#" class="mono">' + esc(r.id) + '</td><td data-name="时间">' + fmtClock(new Date(r.startTs).toISOString()) + '</td>' +
@@ -878,7 +894,7 @@ module.exports = `<!doctype html>
         '<td data-name="结果"><span class="badge ' + badge[1] + '">' + esc(badge[0]) + '</span></td>' +
         '<td data-name="耗时" class="num">' + fmtSec(r.durationMs) + '</td><td data-name="首包" class="num">' + fmtSec(r.ttfbMs) + '</td>' +
         '<td data-name="重试" class="num">' + esc(retryNote) + '</td><td data-name="处理" class="hint diagnostic">' + esc(errors || (notes.length ? '' : '—')) + notes.map(note).join('') + '</td>' +
-        '<td data-name="预算" class="num">' + esc(budget) + '</td><td data-name="用量（入 / 出）" class="num usage">' +
+        '<td data-name="费用" class="num cost">' + costCell + '</td><td data-name="用量（入 / 出）" class="num usage">' +
         (usage ? num(usage.input) + ' / ' + num(usage.output) : '—') + note(reason != null ? '含推理 ' + num(reason) : '') + note(windowNote) + '</td></tr>';
     });
     el('reqRows').innerHTML = rows.join('') || '<tr><td colspan="' + (SHOW_CALLER ? 11 : 10) + '" class="empty">没有匹配的请求</td></tr>';

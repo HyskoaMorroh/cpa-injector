@@ -309,7 +309,7 @@ test('resolve validates attribution and owner maps are FIFO-bounded', () => {
   assert.equal(bounded.snapshotOwn([A, B]).totals.requests, 2);
 });
 
-test('request-finished reaches the tenant before cleanup; late events are global-only', () => {
+test('request-finished reaches the tenant before cleanup; only late cost evidence follows the retained owner', () => {
   const backing = new Recorder();
   const seen = [];
   const globalRecorder = {
@@ -363,9 +363,17 @@ test('request-finished reaches the tenant before cleanup; late events are global
   assert.equal(global.recent.length, 1);
   assert.equal(global.recent[0].outcome, 'success', 'Recorder never rewrites a finished row');
   assert.equal(global.totalFailed.counts[0], 1);
+  // Sub2API billing rows are written after the response. That one late event
+  // may update the tenant row while the recent owner is still retained.
+  router.observe('cost-observed', {requestId: 'a1', status: 'ready',
+    cost: {actualCost: 0.012345, totalCost: 0.02469}});
+  own = router.snapshotOwn([A]);
+  assert.equal(own.recent[0].cost.actualCost, 0.012345);
+  global = router.snapshot();
+  assert.equal(global.recent[0].cost.actualCost, 0.012345);
   // Global received each event exactly once.
   assert.deepEqual(seen, ['request-started', 'response-usage', 'request-finished',
-    'response-usage', 'http-error', 'request-finished']);
+    'response-usage', 'http-error', 'request-finished', 'cost-observed']);
   assert.equal(logs.length, 0);
 });
 

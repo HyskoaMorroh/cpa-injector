@@ -18,6 +18,11 @@ test('turn tables label narrow rows and offline plugins leave no empty action ti
   assert.ok(DASHBOARD_HTML.includes('esc(headers[index] || \'\')'));
   assert.ok(DASHBOARD_HTML.includes('id="token" type="password"'));
   assert.ok(!DASHBOARD_HTML.includes('可获取带令牌的完整链接'));
+  assert.ok(DASHBOARD_HTML.includes('费用（Sub2API）'));
+  assert.ok(!DASHBOARD_HTML.includes('<th class="num">输出预算</th>'));
+  assert.ok(DASHBOARD_HTML.includes('跟随上游默认'));
+  assert.ok(DASHBOARD_HTML.includes('计费暂不可用'));
+  assert.ok(DASHBOARD_HTML.includes('r.costStatus'));
 });
 
 test('dashboard exposes turn-window activity with separate request accounting', () => {
@@ -394,9 +399,11 @@ test('dashboard renders request and error strings as text and does not invent re
     localStorage: {getItem: () => 'test-only-secret', setItem() {}}});
   const payload = '<img src=x onerror="globalThis.reviewXss=1">&\'';
   const recorder = new Recorder();
-  recorder.observe('request-started', {requestId: 1, model: payload});
+  recorder.observe('request-started', {requestId: 1, model: payload, maxOutputTokens: null, filterRoute: 'direct'});
   recorder.observe('stream-error', {requestId: 1, kind: payload, errorCode: payload});
   recorder.observe('retry-scheduled', {requestId: 1, kind: 'transport', delayMs: 10000});
+  recorder.observe('cost-observed', {requestId: 1, status: 'ready',
+    cost: {actualCost: 0.0207846, totalCost: 0.0415692, accountCost: 0.0311769, longContext: true}});
   const snapshot = recorder.snapshot();
   listeners.snapshot({data: JSON.stringify({snapshot, state: {state: 'filtering'}})});
   for (const html of [elements.get('activeList').children[0].innerHTML,
@@ -409,6 +416,11 @@ test('dashboard renders request and error strings as text and does not invent re
   assert.match(retry, /计划等待/);
   assert.match(retry, /取消前未等满也计入/);
   assert.doesNotMatch(retry, /0%/);
+  const requests = elements.get('reqRows').innerHTML;
+  assert.match(requests, /\$0\.020785/);
+  assert.match(requests, /A \$0\.031177/);
+  assert.match(requests, /长上下文/);
+  assert.match(requests, /跟随上游默认/);
   const persistedAverage = {...snapshot, totals: {...snapshot.totals, ttfbMs: 5000, ttfbSamples: 2}, series: []};
   listeners.snapshot({data: JSON.stringify({snapshot: persistedAverage, state: {}})});
   assert.equal(elements.get('kTtfb').textContent, '2.50s');
@@ -474,6 +486,29 @@ test('the same request retains budget, incomplete usage, limits and recovery wit
     assert.equal(result.totals.usageReports, 0);
     assert.doesNotMatch(JSON.stringify(result), /sensitive-fixture|ab0123456789cd12/);
   }
+});
+
+test('late Sub2API cost evidence survives snapshot, persistence and hydration without unknown fields', () => {
+  const recorder = new Recorder();
+  const requestId = 91;
+  recorder.observe('request-started', {requestId, model: 'cost-fixture', filterRoute: 'direct'});
+  recorder.observe('request-finished', {requestId, outcome: 'success', durationMs: 25});
+  recorder.observe('cost-observed', {requestId, status: 'ready',
+    cost: {actualCost: 0.0207846, totalCost: 0.0415692, accountCost: 0.0623538,
+      accountRateMultiplier: 1.5, longContext: true, rawResponse: 'must-not-persist'}});
+  const row = recorder.snapshot().recent[0];
+  assert.deepEqual(row.cost, {
+    actualCost: 0.0207846, totalCost: 0.0415692, accountCost: 0.0623538,
+    accountRateMultiplier: 1.5, longContext: true
+  });
+  const persisted = JSON.stringify(recorder);
+  assert.doesNotMatch(persisted, /must-not-persist|rawResponse/);
+  const restored = new Recorder();
+  assert.equal(restored.hydrate(JSON.parse(persisted)), true);
+  assert.deepEqual(restored.snapshot().recent[0].cost, row.cost);
+  restored.observe('cost-observed', {requestId, status: 'unavailable'});
+  assert.equal(restored.snapshot().recent[0].cost, undefined);
+  assert.equal(restored.snapshot().recent[0].costStatus, 'unavailable');
 });
 
 test('transport counters deduplicate failures and survive daily hydration without exposing data',()=>{

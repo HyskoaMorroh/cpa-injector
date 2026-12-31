@@ -17,6 +17,28 @@ const MAX_SERIES = 180;
 // Never persist a raw response, channel identifier, or arbitrary failure text.
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const enumValue = (value, choices, fallback = null) => choices.includes(value) ? value : fallback;
+function costNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 && number <= 1e12 ? number : null;
+}
+// Sub2API usage rows expose actual_cost, total_cost, account_stats_cost and
+// account_rate_multiplier. Keep only the fields needed to render the same two
+// amounts as its usage page; never persist response bodies or billing details.
+function normalizeCost(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const actualCost = costNumber(value.actualCost);
+  const totalCost = costNumber(value.totalCost);
+  if (actualCost === null || totalCost === null) return null;
+  const accountCost = costNumber(value.accountCost);
+  const accountRateMultiplier = costNumber(value.accountRateMultiplier);
+  return {
+    actualCost, totalCost,
+    ...(accountCost !== null ? {accountCost} : {}),
+    ...(accountRateMultiplier !== null ? {accountRateMultiplier} : {}),
+    ...(value.longContext === true ? {longContext: true} : {})
+  };
+}
 function incompleteReason(reason) {
   return enumValue(reason, ['max_output_tokens', 'content_filter', 'context_length_exceeded',
     'max_tokens', 'max_tool_calls', 'unspecified'], 'other');
@@ -24,8 +46,11 @@ function incompleteReason(reason) {
 function requestEvidence(record) {
   const ctx = record.context || {};
   const inc = record.incomplete;
+  const cost = normalizeCost(record.cost);
   return {
     maxOutputTokens: count(record.maxOutputTokens), budgetKnown: record.budgetKnown === true,
+    ...(cost ? {cost} : {}),
+    ...(record.costStatus === 'unavailable' && !cost ? {costStatus: 'unavailable'} : {}),
     filterRoute: enumValue(record.filterRoute, ['agentrouter', 'direct', 'non-responses']),
     nativeCompaction: record.nativeCompaction === true, recovered: record.recovered === true,
     retryStop: record.retryStop ? {
@@ -246,6 +271,31 @@ class Recorder {
           record.tokens = {input, output, cached};
           record.reasoningTokens = count(usage.output_tokens_details?.reasoning_tokens);
         });
+        break;
+      }
+      case 'cost-observed': {
+        // Sub2API writes usage after the response has completed. The request is
+        // no longer active, so update its retained recent row instead.
+        let record = this.active.get(data.requestId);
+        if (!record) {
+          for (let index = this.recent.length - 1; index >= 0; index--) {
+            if (this.recent[index].id === data.requestId) {
+              record = this.recent[index];
+              break;
+            }
+          }
+        }
+        if (!record) break;
+        const cost = normalizeCost(data.cost);
+        if (cost) {
+          record.cost = cost;
+          delete record.costStatus;
+        } else if (data.status === 'unavailable') {
+          delete record.cost;
+          record.costStatus = 'unavailable';
+        } else {
+          break;
+        }
         break;
       }
       case 'image-limit-retry': {
@@ -529,4 +579,4 @@ function localDate(now = new Date()) {
   return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
 }
 
-module.exports = {Recorder, RETRY_KINDS, TTFB_BUCKETS, TOTAL_BUCKETS, localDate};
+module.exports = {Recorder, RETRY_KINDS, TTFB_BUCKETS, TOTAL_BUCKETS, localDate, normalizeCost};
