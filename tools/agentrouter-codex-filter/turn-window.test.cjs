@@ -173,3 +173,44 @@ test('configured compact fallback uses one deadline and returns last true failur
  const res=await send({input:[{type:'compaction_trigger'}]});
  assert.equal(posts.length,2);assert.equal(posts[1].body.model,'test/alternative');assert.equal(posts[0].signal,posts[1].signal);assert.match(await res.text(),/failure-2/);
 });
+
+test('lossless emergency transcript preserves visible messages and tool records without metadata',()=>{
+ const input=[
+  {type:'message',role:'system',content:'system rule'},
+  {type:'message',role:'developer',content:'developer rule'},
+ ];
+ for(let i=0;i<5;i++){
+  input.push({type:'message',role:'user',id:`u${i}`,status:'completed',
+    content:[{type:'input_text',text:`VISIBLE-USER-${i}`,annotations:[]}]});
+  input.push({type:'message',role:'assistant',id:`a${i}`,status:'completed',
+    content:[{type:'output_text',text:`VISIBLE-ASSISTANT-${i}`,annotations:[{type:'x'}]}]});
+  input.push({type:'function_call',id:`fc${i}`,call_id:`call-${i}`,name:'shell',
+    arguments:`{"cmd":"echo ${i}"}`,status:'completed'});
+  input.push({type:'function_call_output',id:`fco${i}`,call_id:`call-${i}`,
+    output:`VISIBLE-TOOL-${i}`,status:'completed'});
+ }
+ input.push({type:'message',role:'user',id:'ulast',content:'LATEST-USER'});
+ input.push({type:'message',role:'assistant',id:'alast',content:'LATEST-ASSISTANT'});
+ const before=JSON.stringify(input);
+ const result=foldRejectedItems({model:'m',input},10,{allowExcerpts:true,losslessTranscript:true});
+ assert.ok(result);
+ assert.equal(result.mode,'verbatim');
+ assert.equal(result.omitted,0);
+ assert.equal(result.partial,0);
+ assert.ok(result.input.length<=10);
+ assert.deepEqual(result.input[0],input[0]);
+ assert.deepEqual(result.input[1],input[1]);
+ assert.equal(result.input.at(-2).content,'LATEST-USER');
+ assert.equal(result.input.at(-1).content,'LATEST-ASSISTANT');
+ const all=JSON.stringify(result.input);
+ for(let i=0;i<5;i++){
+  assert.match(all,new RegExp(`VISIBLE-USER-${i}`));
+  assert.match(all,new RegExp(`VISIBLE-ASSISTANT-${i}`));
+  assert.match(all,new RegExp(`VISIBLE-TOOL-${i}`));
+  assert.match(all,new RegExp(`call-${i}`));
+  assert.match(all,new RegExp(`echo ${i}`));
+ }
+ assert.match(all,/Earlier turns are supplied as quoted history/);
+ assert.doesNotMatch(all,/excerpts only, details may be missing/);
+ assert.equal(JSON.stringify(input),before,'the folding helper must not mutate the source request');
+});

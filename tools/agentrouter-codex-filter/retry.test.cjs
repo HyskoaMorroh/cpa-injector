@@ -4198,3 +4198,108 @@ test('buffered hosted actions still block a hard turn-limit rotation', {timeout:
     && row.retryable === true), false);
   assert.match(text, /session_turn_limit_exceeded/);
 });
+
+test('1000-item recovery strips hidden reasoning then folds visible history losslessly', {timeout: 15000}, async t => {
+  const bodies = [], rows = [];
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    if (bodies.length === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {type: 'invalid_request_error',
+        message: 'Invalid input: Maximum of 1000 items allowed in input. Request id: x'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => rows.push({event, ...data}), {retryDelay: () => 0});
+  const input = [];
+  for (let i = 0; i < 550; i++) {
+    input.push({type: 'message', role: 'user', id: `u${i}`, status: 'completed',
+      content: [{type: 'input_text', text: `VISIBLE-USER-${i}`, annotations: []}]});
+    input.push({type: 'message', role: 'assistant', id: `a${i}`, status: 'completed',
+      content: [{type: 'output_text', text: `VISIBLE-ASSISTANT-${i}`, annotations: []}]});
+    if (i % 100 === 0) {
+      input.push({type: 'function_call', id: `fc${i}`, call_id: `call-${i}`, name: 'shell',
+        arguments: `{"cmd":"echo ${i}"}`, status: 'completed'});
+      input.push({type: 'function_call_output', id: `fco${i}`, call_id: `call-${i}`,
+        output: `VISIBLE-TOOL-${i}`, status: 'completed'});
+    }
+    if (i % 20 === 0) {
+      input.push({type: 'reasoning', id: `rs${i}`, encrypted_content: `HIDDEN-REASONING-${i}`, summary: []});
+    }
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({model: 'offline-item-history', store: false, stream: false,
+      include: ['reasoning.encrypted_content'], input})});
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(bodies.length, 2);
+  assert.ok(input.length > 1000);
+  assert.ok(bodies[0].input.length > 1000);
+  assert.ok(bodies[1].input.length < 1000);
+  assert.equal(bodies[1].store, false);
+  assert.deepEqual(bodies[1].include, []);
+  const retryText = JSON.stringify(bodies[1].input);
+  assert.equal((retryText.match(/VISIBLE-USER-/g) || []).length, 550);
+  assert.equal((retryText.match(/VISIBLE-ASSISTANT-/g) || []).length, 550);
+  assert.equal((retryText.match(/VISIBLE-TOOL-/g) || []).length, 6);
+  assert.doesNotMatch(retryText, /HIDDEN-REASONING/);
+  assert.match(retryText, /VISIBLE-USER-549/);
+  assert.match(retryText, /VISIBLE-ASSISTANT-549/);
+  assert.match(retryText, /Earlier turns are supplied as quoted history/);
+  assert.doesNotMatch(retryText, /excerpts only, details may be missing/);
+  const trimRow = rows.find(row => row.event === 'context-guard-input-trimmed');
+  assert.ok(trimRow);
+  assert.equal(trimRow.mode, 'verbatim');
+  assert.equal(trimRow.hiddenStripped, true);
+  assert.equal(trimRow.hiddenReasoningRemoved, 28);
+  assert.equal(trimRow.hiddenEncryptedRemoved, 0);
+  assert.ok(trimRow.removed > 0 && trimRow.folded > 0);
+  assert.equal((await health()).stats.contextGuardInputTrims, 1);
+});
+
+test('1000-item recovery strips hidden reasoning alone when visible history already fits', async t => {
+  const bodies = [], rows = [];
+  const {origin} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    if (bodies.length === 1) {
+      res.writeHead(400, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: {type: 'invalid_request_error',
+        message: 'Invalid input: Maximum of 1000 items allowed in input.'}}));
+      return;
+    }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({status: 'completed', output: []}));
+  }, (event, data) => rows.push({event, ...data}), {retryDelay: () => 0});
+  const input = [];
+  for (let i = 0; i < 600; i++) {
+    input.push({type: 'message', role: i % 2 ? 'assistant' : 'user', id: `msg-${i}`,
+      content: `VISIBLE-STRIP-${i}`});
+    if (i < 450) input.push({type: 'reasoning', id: `rs-${i}`,
+      encrypted_content: `HIDDEN-STRIP-${i}`, summary: []});
+  }
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({model: 'offline-item-strip', store: false, stream: false,
+      include: ['reasoning.encrypted_content'], input})});
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].input.length, 600);
+  assert.deepEqual(bodies[1].include, []);
+  const retryText = JSON.stringify(bodies[1].input);
+  assert.equal((retryText.match(/VISIBLE-STRIP-/g) || []).length, 600);
+  assert.doesNotMatch(retryText, /HIDDEN-STRIP/);
+  assert.doesNotMatch(retryText, /Automatic recovery|Earlier turns are supplied as quoted history/);
+  const trimRow = rows.find(row => row.event === 'context-guard-input-trimmed');
+  assert.ok(trimRow);
+  assert.equal(trimRow.mode, 'hidden-strip');
+  assert.equal(trimRow.folded, 0);
+  assert.equal(trimRow.hiddenReasoningRemoved, 450);
+  assert.equal(trimRow.kept, 600);
+});

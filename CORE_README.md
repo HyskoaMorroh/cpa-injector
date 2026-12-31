@@ -299,7 +299,48 @@ token.
   answer visible, and a buffered hosted `web_search_call` still blocking the
   rotation. The full core suite passes 442/442; package version 12.18.0.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v58)
+## Lossless 1000-item recovery (filter v59, package 12.19.0)
+
+- An upstream `Maximum of N items allowed in input` rejection is a request
+  representation limit, not a client-session limit. v59 first applies the
+  existing history `strip` pass to a stateless, non-compaction request before
+  retrying: hidden reasoning items, nested encrypted content and optional server
+  item IDs are removed, while every visible message and client tool chain stays
+  in place. The response `include` entry for encrypted reasoning is removed on
+  filtered routes. If the remaining visible items already fit below the stated
+  limit, the retry keeps them all as separate input items (mode
+  `hidden-strip`).
+- If the visible items still exceed the hard limit, oldest complete turns are
+  folded into a **verbatim transcript** rather than a lossy summary. The
+  transcript preserves every visible user/assistant text and every client tool
+  call/output record (including `call_id`, name, arguments, input and output);
+  it omits only hidden reasoning and non-visible metadata such as optional IDs,
+  status or annotations. Original `system`/`developer` items remain in their
+  authoritative positions, the latest complete user turn remains verbatim, and
+  tool transactions are never split across the transcript boundary.
+- The transcript budget is derived from the serialized input size (plus
+  headroom), capped at 16 MiB, instead of the former 12k-character digest
+  budget. Verbatim mode reports `omitted:0` and `partial:0`. If an input cannot
+  be safely represented (for example non-text message parts, opaque state,
+  incomplete tool transactions, attachments or preserved state references), the
+  filter does not guess: it either uses the bounded excerpt fallback already
+  allowed by policy or returns the upstream error unchanged. It never mutates
+  the caller's source array.
+- The emergency path is limited to the same pre-output, non-bound, non-compaction
+  conditions as before and retries once for this item-limit reason. The client
+  thread/id and client-visible history are unchanged: only the upstream request
+  representation is compacted. Event `context-guard-input-trimmed` now records
+  `mode` (`hidden-strip`/`verbatim`/`excerpts`), `folded`, `omitted`, `partial`,
+  `hiddenStripped`, `hiddenReasoningRemoved` and `hiddenEncryptedRemoved`;
+  existing hidden-count stats are incremented when the strip pass is used.
+- New regressions cover: encrypted reasoning removal with no visible history
+  loss when items already fit; hidden-strip followed by a verbatim 550-turn
+  transcript that keeps all 550 user and 550 assistant messages plus tool
+  records while keeping the final body below 1000 items; a source-immutability
+  check; and transcript preservation with IDs/status/annotations present. The
+  full core suite passes 445/445; package version 12.19.0.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v59)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an

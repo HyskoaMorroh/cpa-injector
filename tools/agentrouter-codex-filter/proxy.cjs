@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 58;
+const FILTER_VERSION = 59;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -1679,9 +1679,12 @@ await onStop({ifIdle, keepConfig});
             && channel.unavailableModels.includes(model));
         } catch { return false; }
       };
-      const emergencyFoldOptions = () => guardOptions.turnWindow
-        && Object.prototype.hasOwnProperty.call(guardOptions.turnWindow, 'allowExcerpts')
-        ? guardOptions.turnWindow : {...(guardOptions.turnWindow || {}), allowExcerpts: true};
+      const emergencyFoldOptions = () => {
+        const options = guardOptions.turnWindow
+          && Object.prototype.hasOwnProperty.call(guardOptions.turnWindow, 'allowExcerpts')
+          ? guardOptions.turnWindow : {...(guardOptions.turnWindow || {}), allowExcerpts: true};
+        return {...options, losslessTranscript: true};
+      };
       // A hard context/turn rejection before any output may be recoverable by
       // folding the oldest complete turns. Reuse the standalone planner's safe
       // history gates (opaque/encrypted items, tool pairing, stateful bodies,
@@ -1836,16 +1839,37 @@ await onStop({ifIdle, keepConfig});
             && !everForwarded && !stopped && !res.destroyed && retries < MAX_RETRIES && Date.now() < deadlineAt
             && !unsafe && !vetoRetry(upstreamResponse) && !boundRequest() && !hasGeneratedContent(value)
             && Array.isArray(input?.input) && !inputItemsTrimmed) {
-          const recovered = foldRejectedItems(input,diagnostic.hardInputItemLimit,emergencyFoldOptions());
+          const originalItemCount = input.input.length;
+          const hardItemLimit = diagnostic.hardInputItemLimit;
+          let stripped = null;
+          try {
+            stripped = filterResponsesRequest(input, 'strip', {allowStoreDegradation: false});
+          } catch {}
+          const hiddenStripped = Boolean(stripped && !stripped.preserved && stripped.body
+            && Array.isArray(stripped.body.input));
+          const base = hiddenStripped
+            ? (shouldFilter ? stripped.body : {...input, input: stripped.body.input})
+            : input;
+          const recovered = hiddenStripped && base.input.length < hardItemLimit
+            ? {input: base.input, folded: 0, mode: 'hidden-strip', omitted: 0, partial: 0}
+            : foldRejectedItems(base, hardItemLimit, emergencyFoldOptions());
           if (recovered) {
             inputItemsTrimmed = true;
             retries++;
-            input.input = recovered.input;
+            input = {...base, input: recovered.input};
             body = Buffer.from(JSON.stringify(input));
             headers['content-length'] = String(body.length);
+            if (hiddenStripped) {
+              stats.removedReasoningItems += stripped.removed;
+              stats.removedItemIds += stripped.removedItemIds;
+              stats.removedEncryptedParts += stripped.removedEncrypted || 0;
+            }
             stats.contextGuardInputTrims = (stats.contextGuardInputTrims || 0) + 1;
-            requestLog('context-guard-input-trimmed', {retry:retries, removed: recovered.removed, kept: input.input.length,
-              folded: recovered.folded, mode: recovered.mode, omitted: recovered.omitted, partial: recovered.partial});
+            requestLog('context-guard-input-trimmed', {retry:retries,
+              removed: originalItemCount - input.input.length, kept: input.input.length,
+              folded: recovered.folded, mode: recovered.mode, omitted: recovered.omitted, partial: recovered.partial,
+              hiddenStripped, hiddenReasoningRemoved: hiddenStripped ? stripped.removed : 0,
+              hiddenEncryptedRemoved: hiddenStripped ? (stripped.removedEncrypted || 0) : 0});
             return 'trimmed';
           }
         }
