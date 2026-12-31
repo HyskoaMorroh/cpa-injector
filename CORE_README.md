@@ -76,10 +76,15 @@ Key remote properties:
   the local retrieve MCP and a cross-tenant content store is unsafe. The safe
   built-in compression strategies, native-compaction signalling, turn/window
   guard, bounded retries and observed-limit learning remain active.
-- `gpt-6.2-sol`, `gpt-6.3-astra` and `gpt-6-luna` retain the post-content
-  buffering evidence learned by the local operator; buffering only starts at
-  the configured long-session threshold. Other models learn from their own
-  service-side evidence.
+- `gpt-6.2-sol`, `gpt-6.3-astra` and `gpt-6-luna` are seeded in
+  `bufferAlwaysModels` from the local operator's post-content failure
+  evidence. For those three models the adapter buffers the complete response
+  before delivering semantic output, so an after-content failure can still be
+  retried; it continues to send pre-first-byte `response.in_progress`
+  heartbeats every 15 seconds. `bufferMinTurns` applies to the separate
+  `bufferModels` list learned from other evidence. This mirrors the local
+  operator's current protection level; it is a latency/reliability tradeoff,
+  not a claim that every remote model needs full buffering.
 - Remote clients do not receive `x-cpa-route-id`, `x-cpa-image-retried` or
   `x-should-retry`. The nginx entry point hides these internal evidence
   headers; the filter reads them from its direct Sub2API connection.
