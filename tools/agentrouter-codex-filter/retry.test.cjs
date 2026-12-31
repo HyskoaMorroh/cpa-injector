@@ -2203,6 +2203,7 @@ test('buffered signature recovery ignores protocol-only heartbeat metadata and s
     heartbeat: 'event: heartbeat\ndata: {"type":"heartbeat","sequence_number":2}\n\n',
     pingAlias: 'event: ping\ndata: {"type":"response.ping","sequence_number":2}\n\n',
     responseHeartbeat: 'event: response.heartbeat\ndata: {"type":"response.heartbeat","sequence_number":2}\n\n',
+    audioDone: 'event: response.audio.done\ndata: {"type":"response.audio.done","sequence_number":2,"item_id":"audio-1","output_index":0,"content_index":0}\n\n',
     doneMarker: 'data: [DONE]\n\n',
     unknown: 'event: response.unknown\ndata: {"type":"response.unknown","sequence_number":2}\n\n'
   };
@@ -2250,6 +2251,37 @@ test('buffered signature recovery ignores protocol-only heartbeat metadata and s
     const error = rows.find(row => row.event === 'stream-error');
     assert.equal(error.evidence.serverAction, false, name);
     assert.ok(error.frameEvents.length > 0, name);
+  }
+});
+
+test('audio.done noise never unlocks replay for audio requests or prior audio output', async t => {
+  const audioDone = 'event: response.audio.done\ndata: {"type":"response.audio.done","sequence_number":3,"item_id":"audio-1","output_index":0,"content_index":0}\n\n';
+  const audioDelta = 'event: response.audio.delta\ndata: {"type":"response.audio.delta","sequence_number":2,"delta":"AAAA"}\n\n';
+  const cases = [
+    {name: 'audio request', body: {model: 'fixture', stream: true, modalities: ['text', 'audio'], input: 'hello'}, frames: audioDone},
+    {name: 'audio output', body: {model: 'fixture', stream: true, input: 'hello'}, frames: audioDelta + audioDone}
+  ];
+  for (const item of cases) {
+    let attempts = 0;
+    const rows = [];
+    const {origin} = await fixture(t, async (req, res) => {
+      attempts++;
+      for await (const _ of req) {}
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(item.frames);
+      res.end(sse('response.failed', {response: {status: 'failed', error: {
+        code: 'thinking_signature_invalid', type: 'invalid_request_error',
+        message: 'Encrypted function output content could not be decrypted or decoded.'}}}));
+    }, (event, data) => rows.push({event, ...data}), {
+      getAgentrouterModels: () => new Set(), bufferMode: 'buffer'
+    });
+    const response = await fetch(origin + '/responses', {method: 'POST', body: JSON.stringify(item.body)});
+    const text = await response.text();
+    assert.equal(attempts, 1, item.name);
+    assert.doesNotMatch(text, /response\.completed/, item.name);
+    assert.equal(rows.filter(row => row.event === 'history-degraded').length, 0, item.name);
+    assert.equal(rows.find(row => row.event === 'stream-error').evidence.serverAction, true, item.name);
   }
 });
 

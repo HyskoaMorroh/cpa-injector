@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 49;
+const FILTER_VERSION = 50;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -495,6 +495,28 @@ function hasNonTextInput(input) {
   };
   const items = Array.isArray(input?.input) ? input.input : [];
   return items.some(item => visit(item, 0));
+}
+
+// A few relays emit an empty response.audio.done marker on text requests.
+// Only ignore that marker when the request itself is non-audio: an actual
+// audio request or a preceding audio delta still represents generated content
+// that must not be discarded by a replay.
+function requestsAudio(body) {
+  if (!body || typeof body !== 'object') return false;
+  if (/audio/i.test(String(body.model || ''))) return true;
+  if (body.audio && typeof body.audio === 'object') return true;
+  const modalities = Array.isArray(body.modalities) ? body.modalities : [];
+  const outputModalities = Array.isArray(body.output_modalities) ? body.output_modalities : [];
+  if ([...modalities, ...outputModalities].some(value => String(value).toLowerCase() === 'audio')) return true;
+  const audioTypes = new Set(['input_audio', 'audio', 'audio_url']);
+  const visit = (value, depth = 0) => {
+    if (!value || depth > 4) return false;
+    if (Array.isArray(value)) return value.some(entry => visit(entry, depth + 1));
+    if (typeof value !== 'object') return false;
+    if (audioTypes.has(value.type) || typeof value.audio_url === 'string') return true;
+    return ['content', 'input', 'output'].some(key => visit(value[key], depth + 1));
+  };
+  return visit(body.input, 0);
 }
 
 function retryErrorClass(value, httpStatus) {
@@ -2168,13 +2190,23 @@ await onStop({ifIdle, keepConfig});
             // payload values: event names are enough to tell a real action or
             // output frame from relay heartbeat metadata.
             const frameEvents = new Set();
+            const frameShapes = new Set();
             let malformedFrames = 0;
+            const audioContext = requestsAudio(input);
+            let audioOutputSeen = false;
             const pingEventName = name => /^(?:response[._:-])?(?:ping|heartbeat|keepalive)$/i
               .test(String(name || '').trim());
             const benignPingPayload = value => {
               if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
               return Object.entries(value).every(([key, entry]) =>
                 ['type', 'timestamp', 'time', 'sequence_number', 'created_at', 'id'].includes(key)
+                && (entry == null || typeof entry !== 'object'));
+            };
+            const benignAudioDonePayload = value => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+              return Object.entries(value).every(([key, entry]) =>
+                ['type', 'sequence_number', 'item_id', 'output_index', 'content_index',
+                  'response_id', 'status', 'timestamp', 'time', 'created_at', 'id'].includes(key)
                 && (entry == null || typeof entry !== 'object'));
             };
             const ignorableFrame = frame => {
@@ -2231,6 +2263,7 @@ await onStop({ifIdle, keepConfig});
                 || (typeof value.type === 'string' ? value.type : '');
               const declared = lines.filter(line=>line.startsWith('event:')).map(line=>line.slice(6).trim());
               const pingNames = [...declared, typeof value.type === 'string' ? value.type : ''].filter(Boolean);
+              const rawEventName = declared[0] || (typeof value.type === 'string' ? value.type : '');
               // Some compatible relays include sequence metadata on a ping or
               // call the same no-op `response.heartbeat`. It carries no model
               // output or action; conflating it with a server-side operation
@@ -2239,7 +2272,13 @@ await onStop({ifIdle, keepConfig});
               // protocol-only before normalizing it to the existing ping frame.
               const pingFrame = pingNames.length > 0 && pingNames.every(pingEventName)
                 && benignPingPayload(value);
-              if (pingFrame) {
+              // Empty audio.done markers appear on some text relays. Ignore
+              // only a metadata-only marker on a non-audio request with no
+              // prior audio output; real audio requests/deltas stay unsafe.
+              const audioDoneNoise = rawEventName === 'response.audio.done'
+                && !audioContext && !audioOutputSeen && benignAudioDonePayload(value);
+              const protocolNoise = pingFrame || audioDoneNoise;
+              if (protocolNoise) {
                 event = 'ping';
               } else {
               // A flat SSE error carries an error category in type, not another event.
@@ -2250,7 +2289,13 @@ await onStop({ifIdle, keepConfig});
               }
               if (['heartbeat','keepalive'].includes(event) && Object.keys(value).every(key=>key==='type')) event='ping';
               }
-              const unexpectedPing = event === 'ping' && !pingFrame && Object.keys(value).some(key=>
+              if (!protocolNoise) {
+                const audioNames = [...declared, typeof value.type === 'string' ? value.type : ''];
+                if (audioNames.some(name => /^response\.audio\./i.test(String(name || '').trim()))) {
+                  audioOutputSeen = true;
+                }
+              }
+              const unexpectedPing = event === 'ping' && !protocolNoise && Object.keys(value).some(key=>
                 !['type','timestamp','time','sequence_number','created_at','id'].includes(key) ||
                 (value[key] != null && typeof value[key] === 'object'));
               const operation = [value,value.response,value.error,value.response?.error].some(v=>v &&
@@ -2268,7 +2313,11 @@ await onStop({ifIdle, keepConfig});
               }
               evidence.frames++;
               const observedEvent = (declared[0] || (typeof value.type === 'string' ? value.type : '')).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 80);
-              if (observedEvent) frameEvents.add(observedEvent);
+              if (observedEvent) {
+                frameEvents.add(observedEvent);
+                frameShapes.add(observedEvent + ':' + Object.keys(value).filter(key => typeof key === 'string')
+                  .map(key => key.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 40)).sort().slice(0, 16).join(','));
+              }
               // Only known text and reasoning frames are disposable on an internal failure.
               const hosted = /(?:web_search|file_search|computer_call|mcp_|code_interpreter|image_generation|shell_call)/;
               // Client-executed function/custom tool arguments are only a
@@ -2470,7 +2519,7 @@ await onStop({ifIdle, keepConfig});
                     errorCode: authUnavailable(value) ? 'auth_unavailable' : internal ? code : missingDetails ? 'upstream_failed_without_details' : kind ? errorLabel(kind) : diagnostic.code || code,
                     diagnosticCode: diagnostic.code || null,
                     errorDetailsPresent: !!(value.error || value.response?.error), evidence:failureEvidence(), bufferedBytes: size,
-                    frameEvents:[...frameEvents].slice(0, 16), malformedFrames});
+                    frameEvents:[...frameEvents].slice(0, 16), frameShapes:[...frameShapes].slice(0, 16), malformedFrames});
                   if (!atEnd && !imageReplayUnsafe && !serverAction && !everForwarded && !imageWorker && size<=ERROR_LIMIT &&
                       !boundRequest() && !vetoRetry(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value)) {
                     const original = {statusCode:502,headers:{'content-type':'application/json'}};

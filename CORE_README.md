@@ -201,7 +201,7 @@ token.
   mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
   so this is documentation/policy parity rather than a new behavior.
 
-## Continuity and heartbeat recovery (filter v49, package 12.10.0)
+## Continuity and heartbeat recovery (filter v50, package 12.11.0)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
@@ -241,6 +241,10 @@ token.
   delivered output, bound requests and compaction state still block replay.
   Rejected streams log sanitized `frameEvents` names for diagnosis, never
   payload values.
+- Empty `response.audio.done` frames with only scalar metadata are ignored as
+  relay protocol noise only for non-audio requests that have emitted no audio
+  output. Audio requests, audio deltas, audio-bearing done frames and all
+  unknown action frames continue to block replay.
 - A maximum-stream-duration error may retry once only before output; after
   output it remains terminal.
 - Local window/affinity capacities can be raised with
