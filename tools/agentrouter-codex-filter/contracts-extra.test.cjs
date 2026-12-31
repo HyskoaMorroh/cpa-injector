@@ -66,6 +66,14 @@ test('Pirten counts require an actual rejection, approximate context never becom
   assert.equal(near.nearK,signals.nearK);assert.equal(near.hardContextTokens,null);
   assert.equal(errorDiagnostic({output_text:text}).hardTurnLimit,undefined);
 });
+test('Pirten signal extraction supports the 1.10 handoff without exposing local regexes',()=>{
+  const {extractSignals}=require('./pirten-adapter.cjs');
+  const signals=extractSignals('// 1.10 removes the call-limit regex constants\n', '1.10.0');
+  assert.deepEqual({calls:signals.calls,nearK:signals.nearK,fallback:signals.fallback},
+    {calls:100,nearK:250,fallback:true});
+  assert.throws(()=>extractSignals('', '1.9.0'), /missing Pirten signal/);
+  assert.throws(()=>extractSignals('const callLimitError = /x/\n', '1.10.0'), /missing Pirten signal/);
+});
 test('the running filter uses the verified budget and timers without a request to an upstream',async t=>{
   const {makeProxy,ADMIN}=require('./proxy.cjs');
   const {listenTestServer}=require('./test-loopback.cjs');

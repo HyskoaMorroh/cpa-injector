@@ -5,14 +5,25 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const NAME = 'magpie-pirten-turn-guard';
-function extractSignals(source) {
+function extractSignals(source, version = '') {
   const pattern = name => {
     const matches = [...source.matchAll(new RegExp('^const '+name+' = /(.+)/i?\\s*$','gm'))];
-    if (matches.length !== 1) throw new Error('missing Pirten signal ' + name);
-    return matches[0][1];
+    if (matches.length > 1) throw new Error('ambiguous Pirten signal ' + name);
+    return matches.length === 1 ? matches[0][1] : null;
   };
   // Read numerical literals only. Do not execute downloaded regular expressions.
   const calls = pattern('callLimitError'), context = pattern('contextLimitError');
+  if (!calls || !context) {
+    // Pirten 1.10.0 removed these constants because it now hands off on any
+    // upstream HTTP 400. Keep recognizing only the documented exact 100-call
+    // and 250K warning messages; a changed boundary fails closed (not learned).
+    const match = /^(\d+)\.(\d+)\./.exec(String(version || ''));
+    const compatibleVersion = match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 10));
+    if (calls || context || !compatibleVersion) {
+      throw new Error('missing Pirten signal ' + (!calls ? 'callLimitError' : 'contextLimitError'));
+    }
+    return {calls: 100, nearK: 250, fallback: true};
+  }
   const literal = text => {
     const values = new Set(text.match(/\d+/g));
     const value = Number([...values][0]);
@@ -49,7 +60,7 @@ function validatePirten(root) {
   const meta = JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
   if (meta.name !== NAME || meta.type !== 'module' || meta.magpie?.middleware !== './privacy.middleware.mjs') throw new Error('incompatible Pirten package');
   const handoff = fs.readFileSync(path.join(root,'handoff.mjs'),'utf8');
-  const signals = extractSignals(handoff);
+  const signals = extractSignals(handoff, meta.version);
   if (!recognizeSignal('本会话累计调用已达 '+signals.calls+' 次上限，请新开会话继续',signals) ||
       !recognizeSignal('当前会话上下文已接近 '+signals.nearK+'K 上限，请直接新开一个会话继续',signals)) throw new Error('Pirten signal mismatch');
   const marker = 'fixture-only-value';
