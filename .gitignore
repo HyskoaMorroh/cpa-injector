@@ -1,0 +1,19 @@
+# User data and credentials never belong in source control.
+/accounts.txt
+# 界面保存前留的备份（.bak）和文件在程序外被改过时另存的副本（.<时间戳>.bak）同样含密钥。
+/accounts.txt.*
+/config.yaml
+/config.yaml.*
+/custom_models.yaml
+/custom_models.yaml.*
+/.env
+/.env.*
+/out/
+/audit/
+/build/
+/dist/
+/*.exe
+/*-cache.json
+/__pycache__/
+**/__pycache__/
+*.pyc

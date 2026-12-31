@@ -1,0 +1,76 @@
+{
+  "origin": "user-provided offline package",
+  "package": "magpie-turn-window",
+  "version": "0.7.0",
+  "license": "MIT",
+  "originalFiles": [
+    {
+      "path": "adaptive-limits.mjs",
+      "sha256": "90389cf894019daf4b325cf6d00c62b94beffb226b17f02011a30c8c0bb0f4fd"
+    },
+    {
+      "path": "channel-config.js",
+      "sha256": "1a152da6a6a8a6d8948d5097a00622d1ad1da407539302ba5a02490740f810f3"
+    },
+    {
+      "path": "control-service.mjs",
+      "sha256": "a63e7940b8e4d564f3202a04ddb4caf058666b999b072eeffcb8a45e6c82b866"
+    },
+    {
+      "path": "gateway-url.mjs",
+      "sha256": "ce8faf2af99f8e04b4d92bd43a818e6cb8755ae542b50dcc5e5a213ee9e5f1b1"
+    },
+    {
+      "path": "package.json",
+      "sha256": "d44721b604b67e159e4eed54bce8d7a0f7820a2d276dec41fc3f092ff6fad5f2"
+    },
+    {
+      "path": "page/boot.js",
+      "sha256": "30612ca32bd267090a8172e6427bccd6697cefe078e6dfe5000013baac20f7b4"
+    },
+    {
+      "path": "page/icon.svg",
+      "sha256": "b549444a13bb6584ce7f1b85a187734b82898aa6fce89c9a6abb7c18b7830adb"
+    },
+    {
+      "path": "page/index.html",
+      "sha256": "b2ab1884f0118b036c5345a38df1a411d75051d46c324a07cc151983fc60b060"
+    },
+    {
+      "path": "page/ui.css",
+      "sha256": "8c3d0f4c07967292b73d638108f4ae04c97b579a07adf6c5d6f8d125be0ee815"
+    },
+    {
+      "path": "page/ui.html",
+      "sha256": "c682559c655189d576b3cbdfd26b74d5bcbaf310050084d30019748e46992a64"
+    },
+    {
+      "path": "page/ui.js",
+      "sha256": "997a8670966d9bbdac83e98e7a296fe458e66ae5f16f3851d3dcbd07348cc8d1"
+    },
+    {
+      "path": "provider-config.mjs",
+      "sha256": "aeb69090ce8c85cb927e4b4d8f83ab8b32b44368eccf70e61af9d99fa211f3aa"
+    },
+    {
+      "path": "README.md",
+      "sha256": "6ba15501c030464784a477349e7365c87d57d91d3b2814583a417de477b079de"
+    },
+    {
+      "path": "turn-window-provider.mjs",
+      "sha256": "0b93ad5f1609a9753272914c3865e9ac65e39f3a773affc564da87c0437438b6"
+    },
+    {
+      "path": "turn-window.core.js",
+      "sha256": "fc5c51628b80bfd4328e6f1982d62f22824d464ff41a381773acfe3296e57735"
+    },
+    {
+      "path": "vendor/tokenx.js",
+      "sha256": "81e679c632e3f07e1638c183ef002d7cfbc80d86decb5c18ff7c514d6f3cdc13"
+    },
+    {
+      "path": "vendor/tokenx.LICENSE",
+      "sha256": "4a57080b8ecdb3a53ec678828121849ce5df877a99b1ad8d50e165d8a2aded1b"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "enabled": true,
+  "turnLimit": 90,
+  "inputItemLimit": 800,
+  "contextWindowTokens": 1000000,
+  "autoCompactTokenLimit": 950000,
+  "agents": [
+    "codex"
+  ],
+  "protocols": [
+    "responses"
+  ],
+  "models": [],
+  "modelPolicies": {
+    "gpt-6.2-sol": {
+      "turnLimit": 89
+    },
+    "gpt-6.3-astra": {
+      "turnLimit": 85
+    },
+    "deepseek-v4.1-flash": {
+      "inputItemLimit": 800
+    }
+  },
+  "bufferAlwaysModels": [
+    "gpt-6.3-astra",
+    "gpt-6-luna",
+    "gpt-6.2-sol"
+  ],
+  "bufferMinTurns": 60,
+  "compression": {
+    "enabled": true,
+    "maxBytes": 8388608,
+    "strategies": {
+      "ccr": {
+        "enabled": false
+      }
+    }
+  }
+}

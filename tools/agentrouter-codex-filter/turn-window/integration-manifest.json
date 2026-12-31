@@ -1,0 +1,208 @@
+{
+  "manifestVersion": 1,
+  "package": "magpie-turn-window",
+  "upstreamVersion": "0.7.0",
+  "sourceManifest": "source.json",
+  "sourcePolicy": "User-authorized offline package with no verified GitHub repository; no runtime dependency on the Desktop/package path.",
+  "files": [
+    {
+      "path": "adaptive-limits.mjs",
+      "originalSha256": "90389cf894019daf4b325cf6d00c62b94beffb226b17f02011a30c8c0bb0f4fd",
+      "integratedSha256": "9cf7d3f9c5973a86ae21ae86d3ba40ea7d0b02c17b9b1f628de002c756b57291",
+      "status": "integrated-adaptation",
+      "integrationNote": "Expanded upstream turn-limit error recognition for session and model-turn wording."
+    },
+    {
+      "path": "channel-config.js",
+      "originalSha256": "1a152da6a6a8a6d8948d5097a00622d1ad1da407539302ba5a02490740f810f3",
+      "integratedSha256": "1a152da6a6a8a6d8948d5097a00622d1ad1da407539302ba5a02490740f810f3",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "control-service.mjs",
+      "originalSha256": "a63e7940b8e4d564f3202a04ddb4caf058666b999b072eeffcb8a45e6c82b866",
+      "integratedSha256": "58dc42f6f55d77adb3c83433e9db5d2aebed79ad2bfd9c7f94ae078e75cbbacb",
+      "status": "integrated-adaptation",
+      "integrationNote": "Restricted dashboard and control requests to loopback hostnames and the configured port."
+    },
+    {
+      "path": "gateway-url.mjs",
+      "originalSha256": "ce8faf2af99f8e04b4d92bd43a818e6cb8755ae542b50dcc5e5a213ee9e5f1b1",
+      "integratedSha256": "ce8faf2af99f8e04b4d92bd43a818e6cb8755ae542b50dcc5e5a213ee9e5f1b1",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "package.json",
+      "originalSha256": "d44721b604b67e159e4eed54bce8d7a0f7820a2d276dec41fc3f092ff6fad5f2",
+      "integratedSha256": "d77459b8e67daa186765acd482e10a7450de305d22ee2d3c3d2cd5bf37eb5fbf",
+      "status": "integrated-adaptation",
+      "integrationNote": "Retained module metadata while identifying the CPA-integrated source."
+    },
+    {
+      "path": "page/boot.js",
+      "originalSha256": "30612ca32bd267090a8172e6427bccd6697cefe078e6dfe5000013baac20f7b4",
+      "integratedSha256": "30612ca32bd267090a8172e6427bccd6697cefe078e6dfe5000013baac20f7b4",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "page/icon.svg",
+      "originalSha256": "b549444a13bb6584ce7f1b85a187734b82898aa6fce89c9a6abb7c18b7830adb",
+      "integratedSha256": "b549444a13bb6584ce7f1b85a187734b82898aa6fce89c9a6abb7c18b7830adb",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "page/index.html",
+      "originalSha256": "b2ab1884f0118b036c5345a38df1a411d75051d46c324a07cc151983fc60b060",
+      "integratedSha256": "b2ab1884f0118b036c5345a38df1a411d75051d46c324a07cc151983fc60b060",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "page/ui.css",
+      "originalSha256": "8c3d0f4c07967292b73d638108f4ae04c97b579a07adf6c5d6f8d125be0ee815",
+      "integratedSha256": "8c3d0f4c07967292b73d638108f4ae04c97b579a07adf6c5d6f8d125be0ee815",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "page/ui.html",
+      "originalSha256": "c682559c655189d576b3cbdfd26b74d5bcbaf310050084d30019748e46992a64",
+      "integratedSha256": "c682559c655189d576b3cbdfd26b74d5bcbaf310050084d30019748e46992a64",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "page/ui.js",
+      "originalSha256": "997a8670966d9bbdac83e98e7a296fe458e66ae5f16f3851d3dcbd07348cc8d1",
+      "integratedSha256": "c46dc62d32d8ce85ddb4a17f2600b19ee25cc1670f2b1eeb40a2b1ec184fbb36",
+      "status": "integrated-adaptation",
+      "integrationNote": "Integrated panel defaults and controls with project-specific safety behavior."
+    },
+    {
+      "path": "provider-config.mjs",
+      "originalSha256": "aeb69090ce8c85cb927e4b4d8f83ab8b32b44368eccf70e61af9d99fa211f3aa",
+      "integratedSha256": "75b5f08095a0f737cf065e473723a6989efdff261b5e61e0ec7727311bdb5701",
+      "status": "integrated-adaptation",
+      "integrationNote": "Keeps background summarization off by default to avoid unrequested model calls. Explicit enablement remains available."
+    },
+    {
+      "path": "README.md",
+      "originalSha256": "6ba15501c030464784a477349e7365c87d57d91d3b2814583a417de477b079de",
+      "integratedSha256": "20beaf474c59ecead39fbe6dd94cbd1bfd7a53d84d63a95a47e0bb339fa8d837",
+      "status": "integrated-adaptation",
+      "integrationNote": "Documents the integrated module and the local-only source exception."
+    },
+    {
+      "path": "turn-window-provider.mjs",
+      "originalSha256": "0b93ad5f1609a9753272914c3865e9ac65e39f3a773affc564da87c0437438b6",
+      "integratedSha256": "a775d4c805cce70ca2b7e1d8cf9b4acbea7a8a054ce233adf681f62c4bf9fe34",
+      "status": "integrated-adaptation",
+      "integrationNote": "Use validated turns and verbatim history, explicit compact routing, one deadline and terminal error protection."
+    },
+    {
+      "path": "turn-window.core.js",
+      "originalSha256": "fc5c51628b80bfd4328e6f1982d62f22824d464ff41a381773acfe3296e57735",
+      "integratedSha256": "ca035ca380b66d35fbeef4f6345b5cc58efb8fcfec0acc91a7297aee4162f19f",
+      "status": "integrated-adaptation",
+      "integrationNote": "Keep paired tool records in quoted history, observe excerpt loss and preserve actual assistant reply counts."
+    },
+    {
+      "path": "vendor/tokenx.js",
+      "originalSha256": "81e679c632e3f07e1638c183ef002d7cfbc80d86decb5c18ff7c514d6f3cdc13",
+      "integratedSha256": "81e679c632e3f07e1638c183ef002d7cfbc80d86decb5c18ff7c514d6f3cdc13",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    },
+    {
+      "path": "vendor/tokenx.LICENSE",
+      "originalSha256": "4a57080b8ecdb3a53ec678828121849ce5df877a99b1ad8d50e165d8a2aded1b",
+      "integratedSha256": "4a57080b8ecdb3a53ec678828121849ce5df877a99b1ad8d50e165d8a2aded1b",
+      "status": "verbatim-vendored",
+      "integrationNote": "Unmodified copy of the user-provided 0.7.0 package file."
+    }
+  ],
+  "featureCoverage": [
+    {
+      "feature": "Magpie provider registration, model discovery and native route inheritance",
+      "files": [
+        "turn-window-provider.mjs",
+        "gateway-url.mjs"
+      ],
+      "verification": [
+        "isolated import smoke test",
+        "turn-window.test.cjs"
+      ]
+    },
+    {
+      "feature": "whole-turn folding with system, tool, multimodal and stateful-request safeguards",
+      "files": [
+        "turn-window.core.js",
+        "turn-window-provider.mjs"
+      ],
+      "verification": [
+        "turn-window.test.cjs",
+        "context-guard.test.cjs"
+      ]
+    },
+    {
+      "feature": "native compact and background rolling summaries with fallback selection",
+      "files": [
+        "turn-window-provider.mjs",
+        "provider-config.mjs"
+      ],
+      "verification": [
+        "turn-window.test.cjs",
+        "context-guard.test.cjs"
+      ]
+    },
+    {
+      "feature": "learned upstream turn limits and safe before-output retry",
+      "files": [
+        "adaptive-limits.mjs",
+        "turn-window-provider.mjs"
+      ],
+      "verification": [
+        "turn-window.test.cjs",
+        "retry.test.cjs"
+      ]
+    },
+    {
+      "feature": "loopback configuration, panel and local status service",
+      "files": [
+        "control-service.mjs",
+        "provider-config.mjs",
+        "page/index.html",
+        "page/ui.js"
+      ],
+      "verification": [
+        "isolated import smoke test",
+        "turn-window panel browser regression"
+      ]
+    },
+    {
+      "feature": "optional quality protection and protocol-aware request adaptation",
+      "files": [
+        "turn-window-provider.mjs",
+        "page/ui.js"
+      ],
+      "verification": [
+        "turn-window.test.cjs"
+      ]
+    },
+    {
+      "feature": "offline dependency completeness",
+      "files": [
+        "vendor/tokenx.js",
+        "vendor/tokenx.LICENSE"
+      ],
+      "verification": [
+        "17-file manifest",
+        "import from a copied package"
+      ]
+    }
+  ]
+}

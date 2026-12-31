@@ -1,0 +1,175 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {foldRejectedItems,turnLimitError}=require('./turn-window.cjs');
+const turns=()=>[
+ {type:'message',role:'system',content:'system rules'},
+ {type:'message',role:'developer',content:'developer rules'},
+ {type:'message',role:'user',content:'u1'},
+ {type:'function_call',call_id:'call-a',name:'shell',arguments:'{}'},
+ {type:'function_call_output',call_id:'call-a',output:'real result'},
+ {type:'message',role:'assistant',content:'a1'},
+ {type:'message',role:'user',content:'u2'},
+ {type:'message',role:'assistant',content:'a2'},
+ {type:'message',role:'user',content:'u3'},
+ {type:'message',role:'assistant',content:'a3'},
+ {type:'message',role:'user',content:'u4'},
+ {type:'message',role:'assistant',content:'a4'},
+];
+test('explicit item rejection folds whole turns, retains system rules and latest turn',()=>{
+ const input=turns();const result=foldRejectedItems({model:'m',input},9);
+ assert.ok(result);assert.ok(result.input.length<=9);assert.equal(result.input[0],input[0]);assert.equal(result.input[1],input[1]);
+ assert.equal(result.input.at(-2).content,'u4');assert.equal(result.input.at(-1).content,'a4');
+ const serialized=JSON.stringify(result.input);assert.match(serialized,/real result|last tool result/);assert.match(serialized,/\[turn-window\] Earlier turns were compressed by magpie|\[turn-window\] Earlier messages/);
+ assert.ok(!result.input.some(x=>x.call_id==='call-a'));assert.ok(!serialized.includes('fakeCallResult'));
+});
+test('unsafe, opaque, multimodal and stateful bodies remain unchanged',()=>{
+ for(const body of [
+  {input:[...turns(),{type:'input_image',image_url:'data:image/png;base64,abc'}]},
+  {input:[...turns(),{type:'reasoning',encrypted_content:'opaque'}]},
+  {input:[...turns(),{type:'item_reference',id:'r'}]},
+  {input:[...turns()],previous_response_id:'r'},
+  {input:[...turns()],store:true},
+  {input:[{role:'developer',content:'keep'},{role:'user',content:'only'}]},
+ ]){const before=JSON.stringify(body);assert.equal(foldRejectedItems(body,4),null);assert.equal(JSON.stringify(body),before);}
+});
+test('turn-limit patterns keep unrelated token limits out of the learner',()=>{
+ assert.equal(turnLimitError({error:{code:'session_turn_limit_exceeded',message:'session reached 105 model turns'}}).limit,105);
+ assert.equal(turnLimitError({error:{message:'conversation has reached 93 turns'}}).limit,93);
+ assert.equal(turnLimitError({error:{message:'token rate limit reached 105'}}),null);
+ assert.equal(turnLimitError({error:{message:'model name x-105 has 99 tokens'}}),null);
+});
+
+test('quality seed mode is opt-in and preserves the original request when thresholds are met',async()=>{
+ const config=await import('./turn-window/provider-config.mjs');
+ const quality=await import('./turn-window/turn-window-provider.mjs');
+ assert.equal(config.normalizeChannelConfig({}).qualitySeedEnabled,false);
+ assert.equal(config.normalizeChannelConfig({qualitySeedEnabled:true}).qualitySeedEnabled,true);
+ const originalItem={type:'message',role:'user',content:[{type:'input_text',text:'real current request'}]};
+ const original={model:'provider/model',input:[originalItem],max_output_tokens:64};
+ const protectedRequest=quality.applyQualityProtection('responses',original,{
+  minUserTurns:2,minAssistantTurns:1,maxAssistantTurns:2,minToolCalls:1,minOutputTokens:512
+ });
+ assert.deepEqual(protectedRequest.added,['system','tools']);
+ assert.equal(protectedRequest.budgetChanged,true);
+ assert.equal(protectedRequest.body.instructions,'You are a helpful coding assistant.');
+ assert.equal(protectedRequest.body.max_output_tokens,512);
+ assert.equal(protectedRequest.seeded,true);
+ assert.equal(protectedRequest.body.input.at(-1),originalItem);
+ assert.equal(protectedRequest.after.user,2);
+ assert.equal(protectedRequest.after.assistant,1);
+ const call=protectedRequest.body.input.find(item=>item.type==='function_call');
+ assert.ok(call);
+ assert.match(call.call_id,/^quality_seed_[0-9a-f-]+_1$/);
+ const alreadyComplete={model:'provider/model',instructions:'keep',tools:[{type:'function',name:'shell',parameters:{type:'object'}}],
+  input:[{type:'message',role:'user',content:'u1'},{type:'message',role:'assistant',content:'a1'}],max_output_tokens:512};
+ const noChange=quality.applyQualityProtection('responses',alreadyComplete,{
+  minUserTurns:1,minAssistantTurns:1,maxAssistantTurns:2,minToolCalls:0,minOutputTokens:512
+ });
+ assert.equal(noChange.body,alreadyComplete);
+ assert.equal(noChange.seeded,false);
+});
+
+test('quality seed mode emits protocol-native tool history for Chat and Anthropic requests',async()=>{
+ const {applyQualityProtection}=await import('./turn-window/turn-window-provider.mjs');
+ const limits={minUserTurns:2,minAssistantTurns:1,maxAssistantTurns:2,minToolCalls:1,minOutputTokens:0};
+ const chat=applyQualityProtection('chat',{messages:[{role:'user',content:'actual'}]},limits).body;
+ assert.ok(chat.tools[0].function.name);
+ assert.ok(chat.messages.some(item=>Array.isArray(item.tool_calls)));
+ assert.ok(chat.messages.some(item=>item.role==='tool'));
+ const anthropic=applyQualityProtection('anthropic',{messages:[{role:'user',content:'actual'}]},limits).body;
+ assert.ok(Array.isArray(anthropic.system) || typeof anthropic.system==='string');
+ assert.ok(anthropic.tools[0].input_schema);
+ assert.ok(anthropic.messages.some(item=>Array.isArray(item.content) && item.content.some(part=>part.type==='tool_use')));
+ assert.ok(anthropic.messages.some(item=>Array.isArray(item.content) && item.content.some(part=>part.type==='tool_result')));
+});
+
+test('both folding paths reject incomplete, duplicate, mismatched and opaque transactions anywhere',()=>{
+ const {planLocalWindow}=require('./turn-window.cjs');
+ for(const mutate of [x=>x.splice(4,1),x=>x.splice(3,1),x=>x[4].type='custom_tool_call_output',
+   x=>x.push(x[3],x[4]),x=>x.push({...x[3],call_id:'pending'}),x=>x.at(-1).content=[{type:'input_image'}],
+   x=>x[0].content=[{type:'input_file'}],x=>x[4].output={nested:true},x=>x[2].content=[null]]){
+   const input=turns();mutate(input);const before=JSON.stringify(input);
+   assert.equal(foldRejectedItems({input},9),null);
+   assert.equal(planLocalWindow({input},{enabled:true,limit:2}),null);
+   assert.equal(JSON.stringify(input),before);
+ }
+ assert.ok(foldRejectedItems({input:turns()},9,null));
+});
+
+test('custom tools retain name, arguments and real result without invented assistant acknowledgements',()=>{
+ const input=turns(); input[3]={type:'custom_tool_call',name:'customEditor',call_id:'call-a',input:'original-arguments'};
+ input[4]={type:'custom_tool_call_output',call_id:'call-a',output:'real-custom-result'};
+ const before=JSON.stringify(input);
+ for(const result of [foldRejectedItems({input},9,{enabled:false,allowExcerpts:false}),
+   require('./turn-window.cjs').planLocalWindow({input},{enabled:true,limit:3,allowExcerpts:true})]){
+  assert.ok(result); const all=JSON.stringify(result.input);
+  assert.match(all,/customEditor/);assert.match(all,/real-custom-result/);assert.match(all,/original-arguments/);
+  assert.equal(result.mode,'verbatim');assert.doesNotMatch(all,/Understood\. I will continue/);
+ }
+ assert.equal(JSON.stringify(input),before);
+});
+test('item rejection respects disabled excerpts and counts partial excerpts when opt-in',()=>{
+ const input=turns();input[4].output='result'.repeat(2000);
+ for (const opts of [{},{enabled:false},{allowExcerpts:0},{allowExcerpts:false}]) {
+   assert.equal(foldRejectedItems({input},9,{digestBudget:700,...opts}),null);
+ }
+ const result=foldRejectedItems({input},9,{digestBudget:700,allowExcerpts:true});
+ assert.equal(result.mode,'excerpts');assert.ok(result.partial>0);assert.match(JSON.stringify(result.input),/excerpt/i);
+});
+
+async function isolatedProvider(t,respond,settings={}){
+ const fs=require('node:fs'),path=require('node:path');
+ const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cpa-window-'));
+ t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+ const baseURL='http://127.0.0.1:3425/v1';
+ fs.writeFileSync(path.join(home,'config.json'),JSON.stringify({gatewayURL:baseURL,defaults:{mergeOriginal:true,summaryOn:false,limit:3,...settings}}));
+ const posts=[];
+ const {createTurnWindowPlugin}=await import('./turn-window/turn-window-provider.mjs');
+ const plugin=await createTurnWindowPlugin({home,env:{TURN_WINDOW_GATEWAY_URL:baseURL},disableService:true,fetch:async(url,init)=>{
+   if(init?.method!=='POST')return Response.json({data:[{id:'test/m'}]});
+   posts.push({url:String(url),signal:init.signal,body:JSON.parse(init.body)});
+   return respond(posts.length,posts.at(-1));
+ }})();
+ const api=await plugin.auth.loader(async()=>({type:'api',baseURL}));
+ return {posts,send:(body,path='/responses',signal)=>api.fetch(baseURL+path,{method:'POST',body:JSON.stringify({model:'test/m',...body}),signal})};
+}
+function failureFrame(data){return new Response('event: response.failed\ndata: '+JSON.stringify({type:'response.failed',...data})+'\n\n',{headers:{'content-type':'text/event-stream'}});}
+test('standalone provider preserves referenced, incomplete, encrypted and multimodal histories and implements verbatim',async t=>{
+ const {send,posts}=await isolatedProvider(t,()=>Response.json({ok:true}));
+ const items=Array.from({length:8},(_,i)=>[{role:'user',content:'u'+i},{role:'assistant',content:'a'+i}]).flat();
+ for(const extra of [{type:'item_reference',id:'r'},{type:'function_call',call_id:'x',name:'x'},{type:'reasoning',encrypted_content:'opaque'},
+    {role:'user',content:[{type:'input_image',image_url:'test'}]}]){
+   const input=[items[0],extra,...items.slice(1)];await send({input});assert.deepEqual(posts.at(-1).body.input,input);
+ }
+ await send({input:items});const folded=posts.at(-1).body.input;
+ assert.ok(folded.length<items.length);assert.match(JSON.stringify(folded),/verbatim/);assert.deepEqual(folded.slice(-2),items.slice(-2));
+});
+test('standalone compact never falls through to ordinary POST or discards a terminal refusal',async t=>{
+ for(const data of [{error:{code:'usage_limit_reached'}},{response:{item:{type:'web_search_call'},error:{code:'server_error'}}},
+ {response:{output_text:'generated',error:{code:'server_error'}}},{error:{code:'server_error'}}]){
+   const {send,posts}=await isolatedProvider(t,()=>failureFrame(data));
+   const res=await send({input:[{type:'compaction_trigger'}],stream:true});
+   assert.equal(posts.length,1);assert.match(await res.text(),/response.failed/);
+ }
+ const fail=new Error('offline');const {send,posts}=await isolatedProvider(t,()=>{throw fail;});
+ await assert.rejects(send({input:[{type:'compaction_trigger'}]}),err=>err===fail);assert.equal(posts.length,1);
+});
+test('explicit compact respects state, quotas, authentication, aborts and prompt boundaries',async t=>{
+ const settings={summaryModel:'test/alternative',compactionPromptEnabled:true,compactionPrompt:'custom-summary'};
+ const marker='You are a context summarization agent.';
+ const input=[{role:'user',content:marker},{type:'function_call',name:'f',call_id:'x',arguments:marker},{type:'function_call_output',call_id:'x',output:marker},{type:'compaction_trigger'}];
+ for(const status of [401,403,429,503]){
+   const {send,posts}=await isolatedProvider(t,()=>Response.json({error:{code:'subscription_sharing_usage_limit_exceeded'}},{status}),settings);
+   const res=await send({input},'/responses/compact');assert.equal(res.status,status);assert.equal(posts.length,1);
+   assert.deepEqual(posts[0].body.input.slice(0,3),input.slice(0,3));assert.match(JSON.stringify(posts[0].body.input.at(-1)),/custom-summary/);
+ }
+ const {send,posts}=await isolatedProvider(t,()=>failureFrame({error:{code:'server_error'}}),settings);
+ await send({store:true,input});assert.equal(posts.length,1);assert.deepEqual(posts[0].body.input,input);
+ await assert.rejects(send({input},'/responses',AbortSignal.abort()));assert.equal(posts.length,1);
+});
+test('configured compact fallback uses one deadline and returns last true failure',async t=>{
+ const {send,posts}=await isolatedProvider(t,n=>failureFrame({error:{code:'server_error',message:'failure-'+n}}),{summaryModel:'test/alternative'});
+ const res=await send({input:[{type:'compaction_trigger'}]});
+ assert.equal(posts.length,2);assert.equal(posts[1].body.model,'test/alternative');assert.equal(posts[0].signal,posts[1].signal);assert.match(await res.text(),/failure-2/);
+});

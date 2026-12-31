@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>轮次窗口 · Turn Window</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div>
+        <h1>轮次窗口 <span id="ver" class="badge"></span></h1>
+        <p class="muted">按需添加要代理的供应商，每个供应商的轮次上限、摘要与重试策略完全独立。</p>
+      </div>
+      <div class="actions">
+        <button id="btn-refresh" class="btn">刷新目录</button>
+        <button id="btn-save" class="btn primary">保存配置</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast" hidden></div>
+
+    <section class="stats">
+      <div class="stat"><div class="label">提供商前缀</div><div id="st-provider" class="val">turn-window</div></div>
+      <div class="stat"><div class="label">已添加 / 代理模型</div><div id="st-counts" class="val">-</div></div>
+      <div class="stat"><div class="label">本机网关</div><div id="st-gw" class="val mono">-</div></div>
+      <div class="stat"><div class="label">网关鉴权</div><div id="st-key" class="val">-</div></div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="channels">已添加供应商</button>
+      <button class="tab" data-tab="activity">生效日志与上限</button>
+    </nav>
+
+    <main>
+      <section id="panel-channels" class="panel">
+        <details class="card gw-box">
+          <summary class="gw-summary">网关连接设置（默认自动读取本机 Magpie，免鉴权可不填）</summary>
+          <div class="grid2 gw-fields">
+            <label>Magpie 网关地址（留空自动读取 gateway.json）<input id="cfg-gw" placeholder="http://127.0.0.1:3425/v1"></label>
+            <label>网关调用 Key（仅网关开启鉴权时需要）<div class="row"><input id="cfg-key" type="password" placeholder="保持不变请留空"><button id="btn-clear-key" type="button" class="btn">清除</button></div></label>
+          </div>
+        </details>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>已添加供应商 <span id="ch-summary" class="muted"></span></h2>
+            <div id="add-combo" class="combo add-combo"></div>
+          </div>
+          <div id="catalog-err" class="err"></div>
+          <div id="channel-list" class="channel-list"></div>
+        </div>
+      </section>
+
+      <section id="panel-activity" class="panel" hidden>
+        <div class="card">
+          <div class="card-head">
+            <h2>已自动学习的轮数上限</h2>
+            <button id="btn-clear-limits" class="btn">全部重置</button>
+          </div>
+          <div id="limits-list" class="list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>最近生效记录（仅显示触发折叠、重试或摘要的请求）</h2>
+            <button id="btn-clear-activity" class="btn">清空记录</button>
+          </div>
+          <div id="activity-list" class="list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="ui.js"></script>
+</body>
+</html>

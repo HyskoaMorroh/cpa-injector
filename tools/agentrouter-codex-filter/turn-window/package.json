@@ -1,0 +1,50 @@
+{
+  "name": "magpie-turn-window",
+  "version": "0.7.0",
+  "description": "CPA 轮次窗口兼容模块，源自用户提供的 magpie-turn-window 0.7.0",
+  "type": "module",
+  "main": "./turn-window-provider.mjs",
+  "license": "MIT",
+  "files": [
+    "turn-window-provider.mjs",
+    "control-service.mjs",
+    "provider-config.mjs",
+    "gateway-url.mjs",
+    "turn-window.core.js",
+    "adaptive-limits.mjs",
+    "channel-config.js",
+    "vendor/",
+    "page/index.html",
+    "page/boot.js",
+    "page/ui.html",
+    "page/ui.css",
+    "page/ui.js",
+    "page/icon.svg",
+    "README.md"
+  ],
+  "magpie": {
+    "page": {
+      "title": "Turn window",
+      "titles": {
+        "zh": "轮次窗口"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3447,
+        "option": "servicePort"
+      }
+    },
+    "options": {
+      "servicePort": 3447
+    }
+  },
+  "engines": {
+    "magpie": ">=0.1.5918"
+  },
+  "scripts": {
+    "test": "node --test ../turn-window.test.cjs",
+    "build": "node --check turn-window-provider.mjs"
+  },
+  "private": true
+}

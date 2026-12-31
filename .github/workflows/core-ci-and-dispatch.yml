@@ -1,0 +1,120 @@
+name: core-ci-and-dispatch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/agentrouter-codex-filter/**"
+      - ".github/workflows/core-ci-and-dispatch.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpa-injector-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # image-recovery.py is invoked by npm run build / npm test through this
+      # interpreter; keep it independent of a bare `python` alias.
+      CPA_IMAGE_PYTHON: python3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tools/agentrouter-codex-filter/package-lock.json
+      - name: Install Python Pillow for image recovery
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3 python3-pil
+          python3 -c 'import PIL; print("Pillow " + PIL.__version__)'
+      - name: Install filter dependencies
+        working-directory: tools/agentrouter-codex-filter
+        run: npm ci --omit=dev
+      - name: Rebuild verified upstream policy from current GitHub sources
+        working-directory: tools/agentrouter-codex-filter
+        shell: bash
+        run: |
+          # The build clones the pinned upstream modules from GitHub. Retry only
+          # this command on transient network/TLS failures (first attempt + up
+          # to 3 retries with linear backoff); tests below are never retried.
+          set -uo pipefail
+          max_attempts=4
+          for attempt in 1 2 3 4; do
+            echo "cpa-injector build attempt ${attempt}/${max_attempts}"
+            npm run build
+            status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "cpa-injector build succeeded on attempt ${attempt}/${max_attempts}"
+              exit 0
+            fi
+            if [ "$attempt" -eq "$max_attempts" ]; then
+              echo "::error::cpa-injector build failed after ${max_attempts} attempts (exit ${status})"
+              exit "$status"
+            fi
+            delay=$((attempt * 10))
+            echo "cpa-injector build attempt ${attempt} failed (exit ${status}); retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
+      - name: Run filter regression suite
+        working-directory: tools/agentrouter-codex-filter
+        run: npm test
+      - name: Validate remote adapter syntax and self-check
+        working-directory: tools/agentrouter-codex-filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check remote-filter.cjs
+          state_dir="$(mktemp -d)"
+          trap 'rm -rf "$state_dir"' EXIT
+          REMOTE_FILTER_UPSTREAM=http://sub2api:8080 \
+          REMOTE_FILTER_STATE_DIR="$state_dir" \
+          REMOTE_FILTER_POLICY_PATH="$PWD/remote-context-guard.json" \
+          node remote-filter.cjs --self-check
+      - name: Record source commits
+        id: sources
+        working-directory: tools/agentrouter-codex-filter
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path(".runtime/upstream-sync.json").read_text(encoding="utf-8"))
+          refs = {row["name"]: row.get("commit", "") for row in manifest.get("references", []) if row.get("ok")}
+          for name in ("cli-proxy-api", "cpamp", "sub2api"):
+              assert len(refs.get(name, "")) >= 40, (name, refs.get(name))
+          print("verified upstream policy:", ", ".join(f"{k}={v[:12]}" for k, v in sorted(refs.items())))
+          PY
+      - name: Upload verified core for image builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpa-injector-core-${{ github.sha }}
+          path: tools/agentrouter-codex-filter
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  dispatch:
+    needs: core
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Notify cpa2sub2api to rebuild the remote filter image
+        env:
+          GH_TOKEN: ${{ secrets.CPA2SUB2API_DISPATCH_TOKEN }}
+          TARGET_REPO: HyskoaMorroh/cpa2sub2api
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::CPA2SUB2API_DISPATCH_TOKEN is not configured; cpa2sub2api scheduled/manual builds will still pick up this commit."
+            exit 0
+          fi
+          gh api --method POST "repos/${TARGET_REPO}/dispatches" \
+            -f event_type=injector-updated \
+            -f 'client_payload[injector_commit]=${{ github.sha }}' \
+            -f 'client_payload[injector_ref]=${{ github.ref_name }}'

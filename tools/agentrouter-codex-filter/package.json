@@ -1,0 +1,18 @@
+{
+  "name": "agentrouter-codex-filter",
+  "version": "12.8.0",
+  "private": true,
+  "description": "Local Codex Responses compatibility filter with bounded retries",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node upstream-sync.cjs --build",
+    "check": "node --check ccr-codex-gate.cjs && node --check config.cjs && node --check compression.cjs && node --check compression.test.cjs && node --check context-guard.cjs && node --check context-guard.test.cjs && node --check dashboard.cjs && node --check filter.cjs && node --check filter.test.cjs && node --check live-check.cjs && node --check metrics.cjs && node --check image-recovery.cjs && node --check codex-observer.cjs && node --check codex-observer.test.cjs && node --check proxy.cjs && node --check test-loopback.cjs && node --check retry.test.cjs && node --check dashboard.test.cjs && node --check diagnose.cjs && node --check diagnose.test.cjs && node --check turn-window.cjs && node --check turn-window.test.cjs && node --check turn-window-integrity.test.cjs && node --check turn-window/provider-config.mjs && node --check turn-window/turn-window-provider.mjs && node --check turn-window/page/ui.js && node --check online-policy.cjs && node --check source-contract.cjs && node --check upstream-sync.cjs && node --check upstream-sync.test.cjs && node --check retry-contract.cjs && node --check pirten-adapter.cjs && node --check contracts-extra.test.cjs && node --check remote-filter.cjs && node --check remote-filter.test.cjs",
+    "test": "node --test diagnose.test.cjs turn-window.test.cjs turn-window-integrity.test.cjs filter.test.cjs retry.test.cjs dashboard.test.cjs context-guard.test.cjs compression.test.cjs upstream-sync.test.cjs codex-observer.test.cjs contracts-extra.test.cjs remote-filter.test.cjs"
+  },
+  "dependencies": {
+    "stream-json": "^3.9.0"
+  }
+}

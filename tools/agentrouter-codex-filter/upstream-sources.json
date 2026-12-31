@@ -1,0 +1,237 @@
+{
+  "version": 2,
+  "cacheDirectory": ".runtime/upstreams",
+  "sources": [
+    {
+      "name": "magpie-pirten-turn-guard",
+      "url": "https://github.com/jliushi/magpie-pirten-turn-guard"
+    },
+    {
+      "name": "magpie-compress-core",
+      "url": "https://github.com/manjughosa/magpie-compress-core"
+    },
+    {
+      "name": "magpie-save-xingchi-100",
+      "url": "https://github.com/Moonofweisheng/magpie-save-xingchi-100"
+    }
+  ],
+  "references": [
+    {
+      "name": "cc-haha",
+      "url": "https://github.com/706412584/cc-haha",
+      "files": [
+        {
+          "path": "src/services/compact/autoCompact.ts",
+          "contains": [
+            "getRapidRefillDecision",
+            "countAssistantTurns"
+          ]
+        },
+        {
+          "path": "src/services/api/withRetry.ts",
+          "contains": ["getStreamTransientRetryBudgetMs", "CLAUDE_STREAM_TRANSIENT_RETRY_BUDGET_MS"]
+        },
+        {
+          "path": "src/services/api/streamRetry.ts",
+          "contains": [
+            "withStreamRetry",
+            "getRetryDelay"
+          ]
+        },
+        {
+          "path": "src/services/compact/promptTooLongRecovery.ts",
+          "contains": [
+            "isRecoverableContextRejection",
+            "compactAfterPromptTooLong"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "agentrouter",
+      "url": "https://github.com/alexcarterio/AgentRouter-Codex-Filter",
+      "files": [
+        {
+          "path": "ccswitch-codex-filter/proxy.cjs",
+          "contains": [
+            "retryDelayMs",
+            "retryErrorClass",
+            "MAX_RETRIES",
+            "RETRY_LIMITS",
+            "deadlineMs",
+            "idleTimeoutMs",
+            "heartbeatMs"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "headroom",
+      "url": "https://github.com/headroomlabs-ai/headroom",
+      "files": [
+        {
+          "path": "headroom/proxy/helpers.py",
+          "contains": ["RequestWriteTrace", "forbids_retry", "overload_retry_is_futile", "RETRYABLE_OVERLOAD_STATUSES"]
+        },
+        {
+          "path": "tests/test_h2_stream_reset_retry.py",
+          "contains": [
+            "test_stream_retries_h2_stream_reset_then_succeeds",
+            "test_stream_reset_exhaustion_yields_sse_error_not_crash"
+          ]
+        },
+        {
+          "path": "tests/test_proxy_retry_429.py",
+          "contains": [
+            "test_retry_request_honors_retry_after",
+            "test_retry_request_does_not_retry_other_4xx"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cli-proxy-api",
+      "url": "https://github.com/router-for-me/CLIProxyAPI",
+      "files": [
+        {
+          "path": "internal/runtime/executor/codex_executor_request.go",
+          "contains": [
+            "codexMinOutputTokens",
+            "max_output_tokens"
+          ]
+        },
+        {
+          "path": "sdk/cliproxy/auth/conductor_selection.go",
+          "contains": [
+            "ReconcilePoolCooldownTerminalError"
+          ]
+        },
+        {
+          "path": "sdk/cliproxy/auth/errors.go",
+          "contains": [
+            "PoolCooldownResetDeadline",
+            "ReconcilePoolCooldownResetDoc"
+          ]
+        },
+        {
+          "path": "sdk/api/handlers/openai/openai_responses_pool_cooldown_test.go",
+          "contains": [
+            "http_non_stream",
+            "http_stream_pre_output",
+            "Retry-After"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cpamp",
+      "url": "https://github.com/cpamp-hq/cpamp",
+      "files": [
+        {
+          "path": "apps/manager-server/internal/service/proxy/service.go",
+          "contains": [
+            "ProxyManagement",
+            "ProxyPluginResource"
+          ]
+        },
+        {
+          "path": "apps/manager-server/internal/http/controller/proxy/handler.go",
+          "contains": [
+            "IsCanonicalProxyRequest",
+            "IsCPAPluginResourcePath"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "sub2api",
+      "url": "https://github.com/Wei-Shaw/sub2api",
+      "files": [
+        {
+          "path": "backend/internal/service/openai_stream_read_error.go",
+          "contains": [
+            "OpenAIUpstreamStreamReadErrorCode",
+            "OpenAIUpstreamStreamTruncatedCode",
+            "OpenAIUpstreamHTTP2StreamErrorCode"
+          ]
+        },
+        {
+          "path": "backend/internal/handler/openai_gateway_handler.go",
+          "contains": ["inboundIsResponses(c)", "writeResponsesFailedSSE(c,"]
+        },
+        {
+          "path": "backend/internal/service/openai_stream_read_failover_test.go",
+          "contains": [
+            "TestChatStreamReadErrorBeforeOutputFailsOver",
+            "TestResponsesStreamReadErrorAfterOutputIsRecorded"
+          ]
+        },
+        {
+          "path": "backend/internal/util/responseheaders/responseheaders.go",
+          "contains": [
+            "CompileHeaderFilter",
+            "defaultAllowed",
+            "cfg.AdditionalAllowed",
+            "cfg.ForceRemove",
+            "filter.allowed[lower]",
+            "filter.forceRemove[lower]"
+          ]
+        },
+        {
+          "path": "backend/internal/config/config.go",
+          "contains": [
+            "security.response_headers.enabled",
+            "security.response_headers.additional_allowed",
+            "security.response_headers.force_remove"
+          ]
+        },
+        {
+          "path": "backend/internal/service/response_header_filter.go",
+          "contains": [
+            "CompileHeaderFilter(cfg.Security.ResponseHeaders)"
+          ]
+        },
+        {
+          "path": "backend/internal/service/openai_gateway_service.go",
+          "contains": [
+            "compileResponseHeaderFilter(cfg)"
+          ]
+        },
+        {
+          "path": "backend/internal/service/openai_gateway_passthrough.go",
+          "contains": [
+            "writeOpenAIPassthroughResponseHeaders",
+            "responseheaders.WriteFilteredHeaders",
+            "s.responseHeaderFilter"
+          ]
+        },
+        {
+          "path": "backend/internal/service/openai_gateway_response_handling.go",
+          "contains": [
+            "responseheaders.WriteFilteredHeaders",
+            "s.responseHeaderFilter"
+          ]
+        },
+        {
+          "path": "backend/internal/service/openai_models_list.go",
+          "contains": [
+            "IsOpenAIPassthroughModelFilterEnabled",
+            "openAIAPIKeySupplementImageModels"
+          ]
+        },
+        {
+          "path": "backend/internal/handler/admin/account_handler.go",
+          "contains": [
+            "IsOpenAIPassthroughModelFilterEnabled"
+          ]
+        },
+        {
+          "path": "backend/internal/service/account_test_service.go",
+          "contains": [
+            "openAIAPIKeySupplementImageModels"
+          ]
+        }
+      ]
+    }
+  ]
+}

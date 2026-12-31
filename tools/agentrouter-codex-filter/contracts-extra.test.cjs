@@ -1,0 +1,374 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const {parseReference} = require('./source-contract.cjs');
+const {readBuild} = require('./online-policy.cjs');
+const sample = [
+  ...['RESOURCE','RATE','TRANSPORT','AVAILABILITY'].map(type => 'const '+type+'_RETRY_DELAYS = [40, 90];'),
+  'const MAX_RETRIES = 14;',
+  'const RETRY_LIMITS = Object.freeze({resource: 4, rateLimit: 13, transport: 8, availability: 6});',
+  'function makeProxy({retryDelay = retryDelayMs, heartbeatMs = 101, idleTimeoutMs = 400, deadlineMs = 701}) {'
+].join('\n');
+const expected = {maxRetries:14,limits:{resource:4,rateLimit:13,transport:8,availability:6},heartbeatMs:101,idleTimeoutMs:400,deadlineMs:701};
+test('online policy follows literals from one revision and rejects executable, duplicate and incompatible fields', () => {
+  assert.deepEqual(parseReference('agentrouter',[sample]).retryPolicy,expected);
+  for (const bad of [sample.replace('= 14;', '= doNotExecute();'),sample.replace('8,','18,'),sample.replace('400,','800,'),
+    sample.replace('101,','101+1,'),sample.replace('701','2147483648'),sample.replace('4, rate','4, resource:5, rate'),
+    sample+'\nconst MAX_RETRIES = 1;', sample.replace('transport:', 'other:')]) {
+    assert.throws(()=>parseReference('agentrouter',[bad]),/retry policy/);
+  }
+});
+test('corrupt active retry metadata cannot mix tables with a prior deadline',t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'filter-policy-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const write=(suffix,row)=>fs.writeFileSync(path.join(root,'upstream-sync'+suffix+'.json'),JSON.stringify({version:2,results:[],
+    references:[{name:'agentrouter',ok:true,commit:'a'.repeat(40),...row}]}));
+  const saved=parseReference('agentrouter',[sample]);
+  write('.previous',saved);
+  write('',{...saved,retryDelays:{...saved.retryDelays,TRANSPORT:[80]},retryPolicy:{...expected,deadlineMs:0}});
+  const selected=readBuild(root);
+  assert.equal(selected.retrySource,'previous');assert.deepEqual(selected.delays.TRANSPORT,[40,90]);assert.deepEqual(selected.retryPolicy,expected);
+  write('',saved);assert.equal(readBuild(root).retrySource,'active');
+});
+
+const {loadPirten,protectHistory,recognizeSignal}=require('./pirten-adapter.cjs');
+const {errorDiagnostic}=require('./context-guard.cjs');
+test('verified Pirten privacy projects only selected historical text and preserves attachments and tool IDs',()=>{
+  const mod=loadPirten(path.join(__dirname,'.runtime'));
+  assert.ok(mod?.privacy, 'build with GitHub sources first');
+  const marker='test-only-placeholder';
+  const body={input:[{role:'user',content:'Authorization: '+marker},{role:'developer',content:marker},
+    {type:'function_call_output',call_id:'pair',output:[{type:'input_text',text:'Authorization: Bearer '+marker},
+      {type:'input_image',image_url:'data:image/png;base64,AA=='}]},
+    {role:'assistant',content:'Authorization: Bearer '+marker},
+    {type:'function_call',call_id:'pair',arguments:JSON.stringify({command:'Authorization: Bearer '+marker,other:true})}]};
+  const raw=structuredClone(body), options={providers:['relay.invalid']};
+  assert.equal(protectHistory(body,'other.invalid',options,mod),null);
+  assert.deepEqual(body,raw);
+  const result=protectHistory(body,'relay.invalid',options,mod);
+  assert.deepEqual(result,{results:1,calls:1,replies:1});
+  assert.deepEqual(body.input.slice(0,2),raw.input.slice(0,2));
+  assert.deepEqual(body.input[2].output[1],raw.input[2].output[1]);
+  assert.equal(body.input[2].call_id,body.input[4].call_id);
+  assert.equal(JSON.parse(body.input[4].arguments).other,true);
+  assert.equal(JSON.stringify(body.input.slice(2)).includes(marker),false);
+});
+test('Pirten counts require an actual rejection, approximate context never becomes a hard limit',()=>{
+  const {signals}=loadPirten(path.join(__dirname,'.runtime'));
+  const text='本会话累计调用已达 '+signals.calls+' 次上限，请新开会话继续';
+  assert.equal(errorDiagnostic({error:{message:text}}).hardTurnLimit,signals.calls);
+  assert.equal(recognizeSignal(text,{...signals,calls:signals.calls+1}),null);
+  assert.equal(errorDiagnostic({error:{message:'quota '+text}}).hardTurnLimit,undefined);
+  const near=errorDiagnostic({error:{message:'当前会话上下文已接近 '+signals.nearK+' K 上限，请直接新开一个会话继续'}});
+  assert.equal(near.nearK,signals.nearK);assert.equal(near.hardContextTokens,null);
+  assert.equal(errorDiagnostic({output_text:text}).hardTurnLimit,undefined);
+});
+test('the running filter uses the verified budget and timers without a request to an upstream',async t=>{
+  const {makeProxy,ADMIN}=require('./proxy.cjs');
+  const {listenTestServer}=require('./test-loopback.cjs');
+  const app=makeProxy({getUpstream:()=>{throw Error('no forwarding');}});
+  const origin=await listenTestServer(app);t.after(()=>app.close());
+  const result=await (await fetch(origin+ADMIN+'/health')).json();
+  const built=readBuild();assert.ok(built.retryPolicy);
+  assert.deepEqual(result.retryPolicy,{...built.retryPolicy,source:built.retrySource,commit:built.retryCommit});
+});
+
+test('time buckets, rate and subscription limits cannot teach per-window turns or trim items',()=>{
+  const {observedLimitPolicy}=require('./context-guard.cjs');
+  for (const detail of [{code:'insufficient_quota',message:'配额用尽，已回复 8 轮'},
+    {message:'Rate limit reached 15 model turns each minute'},
+    {code:'subscription_sharing_usage_limit_exceeded',message:'You reached 60 model turns per hour'},
+    {message:'每分钟最多支持 6 个输入项'}, {code:'input_item_limit_exceeded',message:'每小时最多支持 6 个输入项'},
+    {message:'maximum of 17 items allowed in input per day'}]) {
+    assert.equal(observedLimitPolicy('fixture',{error:detail}),null);
+  }
+  assert.equal(observedLimitPolicy('fixture',{error:{message:'session reached 37 model turns'}}).hardTurnLimit,37);
+});
+test('deep conflicts, issued tools and unrelated diagnostic fields never become an image plan',()=>{
+  const {candidates}=require('./image-recovery.cjs');
+  const request={input:[{role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,AA=='}]}]};
+  const error={message:'Image size limit is 16 KiB'};
+  assert.ok(candidates(request,{error}));
+  for (const code of ['too_many_requests',
+                      'content_filter',
+                      'content_policy_violation',
+                      'image_not_supported',
+                      'model_does_not_support_images',
+                      'unsupported_mime_type',
+                      'invalid_base64',
+                      'invalid_file_type',
+                      'image_parse_error',
+                      'token_limit_exceeded',
+                      'Unsupported file type',
+                      'The image cannot be decoded',
+                      'image_decode_error',
+                      'invalid_image_format',
+                      'image_too_small', 'unsupported_image', 'unsupported_image_format',
+                      'auth_token_expired',
+                      'invalid_token',
+                      'permission_denied',
+                      'unsupported_media_type',
+                      'invalid_image_format',
+                      'image_moderation_blocked']) {
+    assert.equal(candidates(request,{error:{...error,code}}),null,code);
+    assert.equal(candidates(request,{error:{...error,details:[{reason:code}]}}),null,code);
+  }
+  for(const conflict of [{status:'429'},{http_status:403},{details:{code:'insufficient_quota'}},
+    {cause:{message:'This image is corrupted'}}, {cause:{message:'图片已损坏'}},
+    {cause:{usage:{output_tokens:1}}},{type:'response.function_call_arguments.delta'},
+    {cause:{type:'upstream_stream_duration_exceeded'}},{message:'Upstream HTTP/2 stream failed'},
+    {errors:[{code:'model_not_found'}]},{detail:'Upstream response exceeded the maximum stream duration'}]) {
+    assert.equal(candidates(request,{error,response:conflict}),null);
+  }
+});
+
+// Bind the probes to the very snapshot being built. No installed desktop tree,
+// prior transaction, real conversation, or external summarizer participates.
+function contractSource(name) {
+  const {verifiedSnapshot} = require('./compression.cjs');
+  const snapshot = verifiedSnapshot(path.join(__dirname, '.runtime'), name);
+  assert.equal(snapshot?.source, 'upstream-sync.json', name);
+  return file => require(path.join(snapshot.root, file));
+}
+
+test('current core catalog dispatches each available synchronous engine independently', t => {
+  const source = contractSource('magpie-compress-core');
+  const {ENGINES, ORDER} = source('catalog.js');
+  const {PIPELINE, REGISTRY} = source('engines/index.js');
+  const {runPipeline} = source('pipeline.js');
+  assert.ok(ENGINES.length);
+  assert.equal(new Set(ORDER).size, ENGINES.length);
+  assert.deepEqual(PIPELINE.map(e => e.id), ORDER.filter(id => REGISTRY.has(id)));
+  const disabled = Object.fromEntries(ORDER.map(id => [id, false]));
+  for (const engine of ENGINES) {
+    if (engine.available === false) {
+      t.diagnostic(engine.id + ' unavailable upstream');
+      continue;
+    }
+    assert.ok(REGISTRY.has(engine.id), engine.id);
+    const body = {model:'fixture',input:[{role:'user',content:'Keep this current message intact.'}]};
+    const original = structuredClone(body.input);
+    const ctx = {protocol:'responses', agent:'codex', model:body.model, state:{}};
+    const record = runPipeline(body, ctx, {strategies:{...disabled, [engine.id]:true}});
+    const enabled = record.strategies.filter(item => item.enabled);
+    assert.deepEqual(enabled.map(item => item.id), [engine.id]);
+    assert.notEqual(enabled[0].status, 'fail_open', engine.id);
+    // Upstream may rewrite even the newest message. Check the actual adapter.
+    if (JSON.stringify(body.input) !== JSON.stringify(original)) t.diagnostic(engine.id + ' rewrites current input upstream');
+    t.diagnostic([engine.id, enabled[0].status, enabled[0].reason].join(' '));
+  }
+});
+
+test('save host strips private counter marker and restores summarized user quotes', () => {
+  const source = contractSource('magpie-save-xingchi-100');
+  const {DEFAULTS, MARKER} = source('src/policy.js');
+  const guard = source('src/guard.middleware.js');
+  const counter = source('src/counter.hooks.js');
+  assert.equal(typeof counter.reserve, 'function');
+  assert.equal(typeof counter.onRequest, 'function');
+  const options = {enabled:true, models:['fixture'], contextWindowTokens:10000, roundLimit:3};
+  const ctx = {protocol:'responses', agent:'codex', model:'fixture', path:'/v1/responses', state:{}, options};
+  const quote = DEFAULTS.summaryPreamble + ' ' + DEFAULTS.compactionPrompt;
+  const body = {model:ctx.model, input:[{role:'user',content:quote}],
+    client_metadata:{other:'keep',[MARKER]:JSON.stringify({requests:3})}};
+  guard.onRequest(body, ctx);
+  assert.deepEqual(body.client_metadata, {other:'keep'});
+  assert.deepEqual(ctx.state.contextGuard, {requests:3, trigger:true});
+  assert.ok(!body.input[0].content.includes(DEFAULTS.compactionPrompt));
+  guard.onProvider(body, ctx);
+  assert.equal(body.input[0].content, quote);
+});
+
+test('filter protects the current request against upstream ultra text rewrites', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  const source = contractSource('magpie-compress-core');
+  const strategies = Object.fromEntries(source('catalog.js').ORDER.map(id => [id, id === 'ultra']));
+  const body = {model:'fixture',input:[{role:'user',content:'Keep this current message intact. '.repeat(100)}]};
+  const original = structuredClone(body);
+  await applyCompression(body, {model:body.model, options:{enabled:true, strategies}});
+  assert.equal(JSON.stringify(body) === JSON.stringify(original), true, 'latest user message changed');
+});
+
+test('user protection covers text, multipart, tool follow-ups and a removed message', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  for (const input of ['unchanged'.repeat(200), [
+    {role:'user',content:[{type:'input_text',text:'unchanged'.repeat(200)},
+      {type:'input_image',image_url:'data:image/png;base64,AAAA'}]},
+    {type:'function_call_output',call_id:'local',output:'ok'}]]) {
+    const body = {model:'fixture', input};
+    const original = structuredClone(body);
+    const result = await applyCompression(body, {options:{enabled:true}}, async () => ({
+      onRequest(request) {
+        if (typeof request.input === 'string') request.input = 'short';
+        else request.input.shift();
+      }
+    }));
+    assert.equal(result.reason, 'protected-user-input-changed');
+    assert.deepEqual(body, original);
+  }
+});
+
+test('current turn retains a consecutive user group, files and pending tool exchanges', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  for (const index of [0, 2, 3, 4]) {
+    const body = {input:[{role:'user', content:[{type:'input_file',file_id:'fixture'}]},
+      {role:'user',content:'also check this'},
+      {type:'function_call',call_id:'a',arguments:'{}'},
+      {type:'function_call_output',call_id:'a',output:'ok'},
+      {type:'custom_tool_call_output',call_id:'b',output:'x'.repeat(2000)}]};
+    const original = structuredClone(body);
+    const result = await applyCompression(body, {options:{enabled:true}}, async () => ({
+      onRequest(request) { request.input.splice(index,1); }
+    }));
+    assert.equal(result.reason, 'protected-user-input-changed');
+    assert.deepEqual(body, original);
+  }
+});
+
+test('a completed previous turn remains eligible for useful compression', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  const body = {input:[{role:'user',content:'old '.repeat(2000)},
+    {role:'assistant',content:'done'}, {role:'user',content:'continue'}]};
+  const result = await applyCompression(body, {options:{enabled:true}}, async () => ({
+    onRequest(request) { request.input[0].content = 'old'; }
+  }));
+  assert.equal(result.changed, true);
+  assert.equal(body.input.at(-1).content, 'continue');
+});
+
+test('verified save counter agrees on concurrent reservations, reload and a new window', async t => {
+  const source = contractSource('magpie-save-xingchi-100');
+  const {reserve} = source('src/counter.hooks.js');
+  const {historyReplies} = source('src/policy.js');
+  const {ContextWindowStore} = require('./context-guard.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'save-counter-'));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const ctx = {model:'fixture',agent:'codex',protocol:'responses'};
+  const options = {roundLimit:4};
+  const body = {client_metadata:{thread_id:'fixture','x-codex-window-id':'first'},
+    input:[{role:'user',content:'local dummy'}, {type:'reasoning'},
+      {type:'function_call',call_id:'id'}, {type:'function_call_output',call_id:'id',output:'ok'}]};
+  const own = path.join(root,'local.json');
+  const upstream = path.join(root,'remote-fixture.json');
+  let store = new ContextWindowStore(own);
+  async function compare(n) {
+    const expected = await Promise.all(Array.from({length:n}, () => reserve(body,ctx,options,upstream)));
+    for (const mark of expected) {
+      const local = store.reserve(body,ctx.model);
+      assert.equal(local.historyReplies,historyReplies(body));
+      assert.deepEqual({requests:local.requests,trigger:local.requests >= options.roundLimit}, mark);
+    }
+  }
+  await compare(4);
+  store = new ContextWindowStore(own);
+  await compare(1);
+  body.client_metadata['x-codex-window-id'] = 'next';
+  body.input = [];
+  await compare(1);
+  assert.equal(store.entries.size,2);
+  assert.doesNotMatch(fs.readFileSync(own,'utf8'), /local dummy|fixture/);
+});
+
+test('tool-only continuation retains results and metadata on rollback', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  for (const input of [[{type:'function_call_output',call_id:'a',output:'x'.repeat(2048)}],
+    [{type:'custom_tool_call_output',call_id:'b',output:[{type:'input_text',text:'y'.repeat(2048)}]},
+      {type:'function_call_output',call_id:'c',output:'ok'}]]) {
+    const body = {model:'fixture', previous_response_id:'prior', input};
+    const original = structuredClone(body);
+    const result = await applyCompression(body, {options:{enabled:true}}, async () => ({
+      onRequest(request) { request.input[0].output = 'short'; delete request.previous_response_id; }
+    }));
+    assert.equal(result.reason, 'protected-user-input-changed');
+    assert.deepEqual(body, original);
+  }
+});
+
+test('compression cannot silently detach tool results or change response controls', async () => {
+  const {applyCompression} = require('./compression.cjs');
+  for (const [key,value] of Object.entries({previous_response_id:'p',conversation:{id:'c'},store:false,
+      background:false,max_output_tokens:4096,model:'fixture',stream:true})) {
+    const body = {[key]:value, input:[{role:'assistant',content:'old'.repeat(2000)},
+      {role:'user',content:'continue'}, {type:'function_call_output',call_id:'a',output:'ok'}]};
+    const original = structuredClone(body);
+    const result = await applyCompression(body,{options:{enabled:true}},async()=>({
+      onRequest(request) { request.input[0].content = 'short'; delete request[key]; }
+    }));
+    assert.equal(result.changed,false,key);assert.deepEqual(body,original,key);
+  }
+});
+
+test('verified async core preserves fenced code and recovers from a failing local backend', async t => {
+ const source=contractSource('magpie-compress-core');
+ const {runPipelineAsync}=source('pipeline.js');
+ const {ORDER}=source('catalog.js');
+ const engine=source('engines/llm.js');
+ const previous=engine.getLlmCompressorBackend();
+ t.after(()=>engine.setLlmCompressorBackend(previous));
+ const options={strategies:{...Object.fromEntries(ORDER.map(id=>[id,false])),llm:true}};
+ const fence=String.fromCharCode(96).repeat(3);
+ const code=fence+'js\nconst keep = true;\n'+fence;
+ for (const mode of ['off','fail','short']) {
+  const input=[{role:'assistant',content:'Synthetic history sentence. '.repeat(600)+'\n'+code+'\n'},{role:'user',content:'current'}];
+  const body={input:structuredClone(input)};const calls=[];
+  engine.setLlmCompressorBackend(mode==='off'?null:async text=>{calls.push(text);if(mode==='fail')throw Error('fixture');return 'summary';});
+  const result=await runPipelineAsync(body,{protocol:'responses',agent:'codex',state:{}},options);
+  assert.equal(result.strategies.find(s=>s.id==='llm').status,mode==='short'?'hit':'skipped');
+  assert.equal(calls.length>0,mode!=='off');assert.ok(!calls.some(text=>text.includes('const keep')));
+  assert.deepEqual(body.input.at(-1),input.at(-1));assert.ok(body.input[0].content.includes(code));
+  if(mode!=='short')assert.deepEqual(body.input,input);
+ }
+});
+
+test('image fallback ignores upload permissions and preserves PNG color keys', () => {
+  const check = require('node:child_process').spawnSync(process.env.CPA_IMAGE_PYTHON || 'python',
+    ['-I','-B','-c',String.raw`
+import io, random, runpy, sys
+from PIL import Image
+codec = runpy.run_path(sys.argv[1])
+limit = codec['_image_limit_from_error']
+for text in ('Images larger than 16384 bytes are supported', 'Image exceeds 16384 bytes, but accepted',
+             '支持图片大于 16384 字节', '单张图片大小超过 16384 字节，但可以上传'):
+    assert limit(text.encode()) is None
+assert limit(b'Image file is larger than 16384 bytes') == 16384
+for reason in ('Maximum image size is 10 KB per user',
+               'Maximum image size is 10 KB per organization',
+               'Maximum image size is 10 KB per key',
+               'Maximum image size is 10 KB for each API key',
+               'Maximum image size is 10 KB per project',
+               'Maximum image size is 10 KB per workspace',
+               'Maximum image size is 10 KB per team',
+               'Maximum image size is 10 KB per-user',
+               'Maximum image size is 10 KB /user',
+               'Maximum image size is 10 KB per tenant',
+               'Maximum image size is 10 KB per month',
+               'Maximum image size is 10 KB per minute',
+               'Maximum image size is 10 KB per API key',
+               'Maximum image size is 10 KB per organisation',
+               'Maximum image size is 10 KB per device',
+               'Maximum image size is 10 KB per IP',
+               'Maximum image size is 10 KB per file batch',
+               'Maximum image size is 10 KB (no longer enforced)',
+               '单张图片限制为 10 KB，但限制已移除',
+               '每个用户图片上限为10 KB',
+               '单张图片限制为 10 KB，但已失效',
+               '单张图片限制为 10 KB，已取消该限制',
+               '单张图片限制为 10 KB，但仅为历史值',
+               '图片最大 10 KB，模型不支持图片'):
+    assert limit(reason.encode()) is None, reason
+assert limit(b'Maximum image size is 10 KB per image') == 10000
+assert limit('单张图片限制为 10 KB'.encode()) == 10000
+for mode, key in [('L', 0), ('RGB', (0,0,0))]:
+    pic = Image.frombytes(mode,(160,160),random.Random(7).randbytes(160*160*len(mode)))
+    pic.paste(key,(0,0,52,52))
+    raw = io.BytesIO()
+    pic.save(raw,format='PNG',transparency=key)
+    data, fmt = codec['_shrink'](raw.getvalue(),16384)
+    assert fmt == 'PNG' and len(data) <= 16384
+    assert Image.open(io.BytesIO(data)).convert('RGBA').getpixel((2,2))[3] == 0
+`,path.join(__dirname,'image-recovery.py')],{windowsHide:true,encoding:'utf8',timeout:15000});
+  assert.equal(check.status,0,check.stderr);
+});
