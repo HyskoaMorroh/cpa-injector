@@ -17,6 +17,7 @@ const {once} = require('node:events');
 const {createHash} = require('node:crypto');
 const remote = require('./remote-filter.cjs');
 const {normalizeContextGuardOptions} = require('./context-guard.cjs');
+const {Recorder} = require('./metrics.cjs');
 const {isProxyLoopTarget} = require('./proxy.cjs');
 const {listenTestServer} = require('./test-loopback.cjs');
 
@@ -161,9 +162,91 @@ function startSseStub(t, {usage = {input_tokens: 7, output_tokens: 3, total_toke
   }).then(stub => Object.assign(stub, {completedSentAt: () => completedSentAt}));
 }
 
-async function startRemote(t, {upstream, policy = null, env = {}} = {}) {
+// A compact Sub2API stand-in: real password/2FA login endpoints, paginated
+// admin user/API-key listing, and the Responses SSE path. No production data
+// or credentials are involved.
+async function startObservatoryStub(t, {adminKey = 'admin-key-for-tests-123456', twoFactor = [], totpCode = '123456'} = {}) {
+  const accounts = [
+    {id: 1, email: 'root@example.test', username: 'root', role: 'admin', password: 'root-pass-test-123'},
+    {id: 2, email: 'alice@example.test', username: 'alice', role: 'user', password: 'alice-pass-test-123'}
+  ];
+  const keysByUser = {
+    1: [{id: 101, key: 'sk-root-test-key-0001', name: 'root-key'}],
+    2: [{id: 201, key: 'sk-alice-test-key-0001', name: 'alice-key'}]
+  };
+  const require2fa = new Set(twoFactor.map(value => String(value).toLowerCase()));
+  const tempTokens = new Map();
+  let tempCounter = 0;
+  const publicUser = account => ({id: account.id, email: account.email, username: account.username,
+    role: account.role, status: 'active'});
+  const stub = await startStub(t, async (request, response, record) => {
+    const url = new URL(request.url, 'http://stub.invalid');
+    const send = (status, payload) => {
+      response.writeHead(status, {'content-type': 'application/json'});
+      response.end(JSON.stringify(payload));
+    };
+    if (request.method === 'POST' && url.pathname === '/api/v1/auth/login') {
+      const email = String(record.body?.email || '').toLowerCase();
+      const account = accounts.find(entry => entry.email === email);
+      if (!account || account.password !== record.body?.password) {
+        return send(401, {code: 401, message: 'invalid email or password', reason: 'INVALID_CREDENTIALS'});
+      }
+      if (require2fa.has(email) || require2fa.has('*')) {
+        const temp = 'temp-token-' + (++tempCounter);
+        tempTokens.set(temp, email);
+        return send(200, {code: 0, message: 'success', data: {requires_2fa: true, temp_token: temp,
+          user_email_masked: '***'}});
+      }
+      return send(200, {code: 0, message: 'success', data: {access_token: 'ACCESS-TOKEN-SECRET',
+        refresh_token: 'REFRESH-TOKEN-SECRET', expires_in: 86400, token_type: 'Bearer', user: publicUser(account)}});
+    }
+    if (request.method === 'POST' && url.pathname === '/api/v1/auth/login/2fa') {
+      const email = tempTokens.get(record.body?.temp_token);
+      if (!email) return send(400, {code: 400, message: 'Invalid or expired 2FA session'});
+      if (record.body?.totp_code !== totpCode) return send(400, {code: 400, message: 'invalid code'});
+      tempTokens.delete(record.body.temp_token);
+      const account = accounts.find(entry => entry.email === email);
+      return send(200, {code: 0, message: 'success', data: {access_token: 'ACCESS-TOKEN-SECRET',
+        refresh_token: 'REFRESH-TOKEN-SECRET', user: publicUser(account)}});
+    }
+    if (url.pathname === '/api/v1/admin/users') {
+      if (request.headers['x-api-key'] !== adminKey) return send(401, {code: 401, message: 'invalid admin key'});
+      const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
+      const pageSize = Math.min(1000, Math.max(1, Number(url.searchParams.get('page_size')) || 20));
+      const items = accounts.map(publicUser);
+      const start = (page - 1) * pageSize;
+      return send(200, {code: 0, message: 'success', data: {items: items.slice(start, start + pageSize),
+        total: items.length, page, page_size: pageSize, pages: Math.max(1, Math.ceil(items.length / pageSize))}});
+    }
+    const keyMatch = /^\/api\/v1\/admin\/users\/(\d+)\/api-keys$/.exec(url.pathname);
+    if (keyMatch) {
+      if (request.headers['x-api-key'] !== adminKey) return send(401, {code: 401, message: 'invalid admin key'});
+      const userId = Number(keyMatch[1]);
+      const keys = keysByUser[userId] || [];
+      return send(200, {code: 0, message: 'success', data: {items: keys.map(key => ({...key, user_id: userId,
+        status: 'active'})), total: keys.length, page: 1, page_size: 1000, pages: 1}});
+    }
+    if (url.pathname === '/v1/responses' && request.method === 'GET') {
+      response.writeHead(200, {'content-type': 'application/json'});
+      response.end(JSON.stringify({ok: true, method: 'GET', url: request.url}));
+      return;
+    }
+    if (url.pathname === '/v1/responses' && request.method === 'POST') {
+      response.writeHead(200, {'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache'});
+      for (const frame of completedSse()) response.write(frame);
+      response.end();
+      return;
+    }
+    send(404, {error: 'not_found'});
+  });
+  return Object.assign(stub, {adminKey, accounts, keysByUser, require2fa, totpCode,
+    userByEmail: email => publicUser(accounts.find(entry => entry.email === email))});
+}
+
+async function startRemote(t, {upstream, policy = null, env = {}, beforeStart = null} = {}) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-remote-state-'));
   const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-remote-policy-'));
+  if (typeof beforeStart === 'function') await beforeStart(stateDir);
   let policyPath = null;
   if (policy) {
     policyPath = path.join(policyDir, 'remote-context-guard.json');
@@ -290,6 +373,54 @@ async function waitFor(predicate, {timeoutMs = 5000, intervalMs = 20} = {}) {
     await delay(intervalMs);
   }
   throw new Error('condition was not met before timeout');
+}
+
+function setCookieLines(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
+  const value = typeof headers.get === 'function' ? headers.get('set-cookie') : headers['set-cookie'];
+  if (Array.isArray(value)) return value;
+  return value ? [value] : [];
+}
+
+function cookiesByName(headers) {
+  const values = {};
+  for (const line of setCookieLines(headers)) {
+    const first = String(line).split(';')[0];
+    const at = first.indexOf('=');
+    if (at > 0) values[first.slice(0, at).trim()] = first.slice(at + 1);
+  }
+  return values;
+}
+
+function cookiePair(headers, name = 'cpa_remote_dashboard') {
+  const value = cookiesByName(headers)[name];
+  return value ? name + '=' + value : '';
+}
+
+function formEncode(fields) {
+  return new URLSearchParams(fields).toString();
+}
+
+function loginHeaders(origin, extra = {}) {
+  return {origin, 'sec-fetch-site': 'same-origin', 'x-forwarded-proto': 'https',
+    'x-real-ip': '203.0.113.50', ...extra};
+}
+
+async function loginJson(service, identifier, password, {scope, headers = {}} = {}) {
+  const pathname = '/__remote_filter__/ui/login' + (scope ? '?scope=' + encodeURIComponent(scope) : '');
+  return requestRaw(service.origin, pathname, {
+    method: 'POST',
+    headers: {'content-type': 'application/json', ...loginHeaders(service.origin), ...headers},
+    body: {identifier, password}
+  });
+}
+
+async function waitForMapping(service) {
+  await waitFor(async () => {
+    const health = await requestRaw(service.origin, '/__remote_filter__/health', {method: 'GET'});
+    return health.json?.auth?.mapping?.ready === true;
+  });
 }
 
 function runCli(args, env, {timeoutMs = 30000} = {}) {
@@ -560,15 +691,34 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
     ['GET', '/__codex_filter__/health'], ['POST', '/__codex_filter__/stop'], ['GET', '/__codex_filter__/ui'],
     ['GET', '/__codex_filter__/observer'], ['GET', '/__codex_filter__/ui/stream'],
     ['GET', '/__remote_filter__/'], ['GET', '/__remote_filter__/stop'], ['GET', '/__remote_filter__/dashboard'],
-    ['GET', '/__remote_filter__/ui'], ['GET', '/__remote_filter__/ui/stream'], ['GET', '/__remote_filter__/ui/snapshot'],
-    ['GET', '/__remote_filter__/ui/login'], ['POST', '/__remote_filter__/ui/login'], ['POST', '/__remote_filter__/ui/logout'],
-    ['GET', '/__remote_filter__/ui/session'], ['GET', '/__remote_filter__/ui/token']
+    ['GET', '/__remote_filter__/ui/token']
   ];
   for (const [method, route] of notFound) {
     const denied = await requestRaw(service.origin, route, {method, headers: {'x-filter-token': 'guess', authorization: 'Bearer browser-secret-key'}});
     assert.equal(denied.status, 404, method + ' ' + route + ' should be 404');
     assert.equal(denied.json.error.code, 'not_found');
   }
+  // The observatory HTML is available without configuration, but all data
+  // endpoints still require a real session or the operator bearer token.
+  const ui = await requestRaw(service.origin, '/__remote_filter__/ui', {method: 'GET'});
+  assert.equal(ui.status, 200);
+  assert.match(ui.text, /id="loginForm"/);
+  assert.match(ui.text, /name="identifier"/);
+  const anonymousSession = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET'});
+  assert.equal(anonymousSession.status, 200);
+  assert.deepEqual(anonymousSession.json, {authenticated: false});
+  for (const suffix of ['snapshot', 'stream']) {
+    const denied = await requestRaw(service.origin, '/__remote_filter__/ui/' + suffix, {method: 'GET'});
+    assert.equal(denied.status, 401, suffix);
+    assert.equal(denied.json.error.code, 'authentication_required');
+  }
+  const loginGet = await requestRaw(service.origin, '/__remote_filter__/ui/login', {method: 'GET'});
+  assert.equal(loginGet.status, 405);
+  assert.equal(loginGet.headers.allow, 'POST');
+  const logout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {origin: service.origin, 'sec-fetch-site': 'same-origin'}
+  });
+  assert.equal(logout.status, 200);
   const methodDenied = await requestRaw(service.origin, '/v1/responses', {method: 'DELETE'});
   assert.equal(methodDenied.status, 405);
   assert.equal(methodDenied.json.error.code, 'method_not_allowed');
@@ -579,7 +729,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(stub.requests.filter(record => record.url !== '/v1/responses' && !record.url.startsWith('/v1/responses?') && !record.url.startsWith('/v1/responses/compact?')).length, 0);
 });
 
-test('remote observatory uses an HttpOnly login session, protects live data and reports real learned evidence', {timeout: 30000}, async t => {
+test('remote observatory serves the Sub2API login page, protects live data and reports real learned evidence', {timeout: 30000}, async t => {
   const token = 'dashboard-test-token-0123456789abcdef';
   const stub = await startSseStub(t);
   const service = await startRemote(t, {upstream: stub.origin,
@@ -595,19 +745,32 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
   assert.match(String(ui.headers['content-type']), /^text\/html/);
   assert.match(ui.text, /Codex 远程过滤观测台/);
   assert.match(ui.text, /var ADMIN = '\/__remote_filter__';/);
-  assert.match(ui.text, /new EventSource\(ADMIN \+ '\/ui\/stream'\)/);
-  assert.match(ui.text, /remoteLogin/);
+  assert.match(ui.text, /new EventSource\(ADMIN \+ '\/ui\/stream\?scope=' \+ encodeURIComponent\(currentScope\)\)/);
+  assert.match(ui.text, /id="loginForm"/);
+  assert.match(ui.text, /name="identifier"/);
+  assert.match(ui.text, /autocomplete="username"/);
+  assert.match(ui.text, /autocomplete="current-password"/);
+  assert.match(ui.text, /action="\/__remote_filter__\/ui\/login"/);
+  assert.match(ui.text, /id="totpForm"/);
+  assert.match(ui.text, /action="\/__remote_filter__\/ui\/login\/2fa"/);
   assert.match(ui.text, /\/ui\/login/);
   assert.match(ui.text, /\/ui\/logout/);
   assert.match(ui.text, /\/ui\/session/);
   assert.match(ui.text, /id="loginMessage"/);
   assert.match(ui.text, /id="remoteLogout"/);
+  assert.match(ui.text, /id="viewerChip"/);
+  assert.match(ui.text, /id="scopeSwitch"/);
+  assert.match(ui.text, /id="scopeNotice"/);
+  assert.match(ui.text, /<th>调用者<\/th>/);
   for (const forbidden of ['/__codex_filter__', '/ui/token', '?token=', 'localStorage', '127.0.0.1',
     'renderLocalTurns', 'updateTurnWindowPanel', 'node filter.cjs', '本页数据仅限本机访问', '本机访问令牌',
-    '今日事件总览（本机日期）', '__remote_filter__/turn-window', 'id="turnWindowCard"', 'turnWindowStatus']) {
+    '今日事件总览（本机日期）', '__remote_filter__/turn-window', 'id="turnWindowCard"', 'turnWindowStatus',
+    'remoteLogin', 'hashToken', 'manualLogin', 'sessionValid']) {
     assert.equal(ui.text.includes(forbidden), false, 'remote dashboard must not contain ' + forbidden);
   }
-  assert.match(ui.text, /远程过滤器观测台。请输入访问令牌/);
+  assert.match(ui.text, /Sub2API 邮箱或用户名 \+ 密码/);
+  assert.match(ui.text, /普通用户只能查看自己的调用数据/);
+  assert.match(ui.text, /浏览器可按提示保存密码/);
   assert.match(ui.text, /证据来自 Sub2API 响应头与持久学习文件/);
   assert.match(ui.text, /远程学习 · 响应头与持久证据 → 渠道能力与限额/);
   assert.match(ui.text, /本机 Codex 与 CC Switch 日志不在远程采集范围内/);
@@ -616,6 +779,7 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
   assert.equal(ui.text.includes(token), false);
   const csp = String(ui.headers['content-security-policy'] || '');
   assert.match(csp, /connect-src 'self'/);
+  assert.match(csp, /form-action 'self'/);
   assert.match(csp, /frame-ancestors 'none'/);
   assert.equal(ui.headers['x-frame-options'], 'DENY');
   assert.equal(ui.headers['referrer-policy'], 'no-referrer');
@@ -623,64 +787,47 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
   const loginGet = await requestRaw(service.origin, '/__remote_filter__/ui/login', {method: 'GET'});
   assert.equal(loginGet.status, 405);
   assert.equal(loginGet.headers.allow, 'POST');
-  const loginWrong = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
-    method: 'POST', headers: {'content-type': 'application/json'}, body: {token: 'wrong-token-0123456789'}
-  });
-  assert.equal(loginWrong.status, 401);
-  assert.equal(loginWrong.json.error.code, 'invalid_dashboard_token');
-  assert.equal(loginWrong.headers['set-cookie'], undefined);
   const loginForm = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
-    method: 'POST', headers: {'content-type': 'text/plain'}, body: {token}
+    method: 'POST', headers: {'content-type': 'text/plain'}, body: 'identifier=root&password=x'
   });
   assert.equal(loginForm.status, 415);
   assert.equal(loginForm.json.error.code, 'unsupported_media_type');
   const oversizedLogin = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
-    method: 'POST', headers: {'content-type': 'application/json'}, body: {token, padding: 'x'.repeat(4500)}
+    method: 'POST', headers: {'content-type': 'application/json'},
+    body: {identifier: 'root@example.test', password: 'x', padding: 'y'.repeat(9000)}
   });
   assert.equal(oversizedLogin.status, 413);
   assert.equal(oversizedLogin.json.error.code, 'body_too_large');
   const crossLogin = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
     method: 'POST', headers: {'content-type': 'application/json', origin: 'https://evil.example',
-      'sec-fetch-site': 'cross-site', host: 'api.example.test'}, body: {token}
+      'sec-fetch-site': 'cross-site', host: 'api.example.test'}, body: {identifier: 'root@example.test', password: 'x'}
   });
   assert.equal(crossLogin.status, 403);
   assert.equal(crossLogin.json.error.code, 'cross_origin_dashboard_request');
   assert.equal(crossLogin.headers['set-cookie'], undefined);
-  const login = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
-    method: 'POST', headers: {'content-type': 'application/json', 'x-forwarded-proto': 'https',
-      origin: service.origin, 'sec-fetch-site': 'same-origin'}, body: {token}
-  });
-  assert.equal(login.status, 200);
-  assert.equal(login.json.ok, true);
-  assert.equal(login.text.includes(token), false);
-  const setCookieHeader = login.headers['set-cookie'];
-  const setCookie = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
-  assert.match(String(setCookie), /^cpa_remote_dashboard=/);
-  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/', 'Max-Age=43200', 'Secure']) {
-    assert.equal(String(setCookie).includes(attribute), true, 'login cookie should include ' + attribute);
-  }
-  const cookie = String(setCookie).split(';')[0];
 
-  const session = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET', headers: {cookie}});
-  assert.equal(session.status, 200);
-  assert.deepEqual(session.json, {authenticated: true});
-  assert.equal(session.text.includes(token), false);
+  // Query-string tokens are never accepted. The optional operator bearer token
+  // remains available for automation and always maps to the all-users scope.
+  const sessionNone = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET'});
+  assert.equal(sessionNone.status, 200);
+  assert.deepEqual(sessionNone.json, {authenticated: false});
   const sessionBearer = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
     method: 'GET', headers: {authorization: 'Bearer ' + token}
   });
   assert.equal(sessionBearer.status, 200);
-  const sessionNone = await requestRaw(service.origin, '/__remote_filter__/ui/session', {method: 'GET'});
-  assert.equal(sessionNone.status, 401);
-  assert.match(sessionNone.json.error.code, /dashboard_token/);
+  assert.equal(sessionBearer.json.authenticated, true);
+  assert.equal(sessionBearer.json.scope, 'all');
+  assert.equal(sessionBearer.json.viewer.kind, 'operator');
+  assert.equal(sessionBearer.text.includes(token), false);
   const queryEncoded = encodeURIComponent(token);
   const sessionQuery = await requestRaw(service.origin, '/__remote_filter__/ui/session?token=' + queryEncoded, {method: 'GET'});
-  assert.equal(sessionQuery.status, 401, 'query-string tokens must not authenticate');
+  assert.deepEqual(sessionQuery.json, {authenticated: false}, 'query-string tokens must not authenticate');
   const snapshotQuery = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?token=' + queryEncoded, {method: 'GET'});
   assert.equal(snapshotQuery.status, 401, 'query-string tokens must not authenticate');
   for (const suffix of ['snapshot', 'stream']) {
     const denied = await requestRaw(service.origin, '/__remote_filter__/ui/' + suffix, {method: 'GET'});
     assert.equal(denied.status, 401, suffix);
-    assert.match(denied.json.error.code, /dashboard_token/);
+    assert.equal(denied.json.error.code, 'authentication_required');
   }
   const tokenRoute = await requestRaw(service.origin, '/__remote_filter__/ui/token', {
     method: 'GET', headers: {authorization: 'Bearer ' + token}
@@ -706,11 +853,6 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
   assert.equal(JSON.stringify(snapshot.json).includes(token), false);
   assert.equal(JSON.stringify(snapshot.json).includes('secret-dashboard-client'), false);
 
-  const cookieSnapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
-    method: 'GET', headers: {cookie}
-  });
-  assert.equal(cookieSnapshot.status, 200);
-  assert.equal(cookieSnapshot.json.state.filterVersion, 48);
   const crossLogout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
     method: 'POST', headers: {origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', host: 'api.example.test'}
   });
@@ -729,7 +871,7 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
 
   const controller = new AbortController();
   const live = await fetch(service.origin + '/__remote_filter__/ui/stream', {
-    headers: {cookie}, signal: controller.signal
+    headers: {authorization: 'Bearer ' + token}, signal: controller.signal
   });
   assert.equal(live.status, 200);
   assert.match(String(live.headers.get('content-type')), /^text\/event-stream/);
@@ -841,12 +983,13 @@ test('remote observatory uses an HttpOnly login session, protects live data and 
 
 test('remote dashboard production login requires HTTPS and caps concurrent streams', {timeout: 30000}, async t => {
   const token = 'dashboard-test-token-0123456789abcdef';
-  const stub = await startSseStub(t);
+  const stub = await startObservatoryStub(t);
   const production = await startRemote(t, {upstream: stub.origin,
-    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token, NODE_ENV: 'production'}});
+    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token, REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey,
+      NODE_ENV: 'production'}});
   const httpLogin = await requestRaw(production.origin, '/__remote_filter__/ui/login', {
     method: 'POST', headers: {'content-type': 'application/json', origin: production.origin, 'sec-fetch-site': 'same-origin'},
-    body: {token}
+    body: {identifier: 'root', password: 'root-pass-test-123'}
   });
   assert.equal(httpLogin.status, 400);
   assert.equal(httpLogin.json.error.code, 'https_required');
@@ -854,13 +997,18 @@ test('remote dashboard production login requires HTTPS and caps concurrent strea
   const httpsLogin = await requestRaw(production.origin, '/__remote_filter__/ui/login', {
     method: 'POST', headers: {'content-type': 'application/json', 'x-forwarded-proto': 'https',
       origin: production.origin, 'sec-fetch-site': 'same-origin'},
-    body: {token}
+    body: {identifier: 'root', password: 'root-pass-test-123'}
   });
   assert.equal(httpsLogin.status, 200);
+  assert.equal(httpsLogin.json.authenticated, true);
+  assert.equal(httpsLogin.json.scope, 'all');
+  assert.equal(httpsLogin.text.includes('root-pass-test-123'), false);
+  assert.equal(httpsLogin.text.includes('ACCESS-TOKEN-SECRET'), false);
   assert.match(String(httpsLogin.headers['set-cookie']), /; Secure/);
+  assert.match(String(httpsLogin.headers['set-cookie']), /HttpOnly/);
 
   const service = await startRemote(t, {upstream: stub.origin,
-    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token}});
+    env: {REMOTE_FILTER_DASHBOARD_TOKEN: token, REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey}});
   const streams = [];
   try {
     for (let index = 0; index < 8; index++) {
@@ -899,19 +1047,21 @@ test('remote dashboard production login requires HTTPS and caps concurrent strea
   assert.equal(after?.status, 200, 'closed streams should release their slots');
 });
 
-test('remote dashboard browser auth never stores tokens and returns to login instead of looping', async () => {
+test('remote dashboard browser auth uses Sub2API sessions, exposes scope switching and never stores credentials', async () => {
   const html = remote.remoteDashboardHtml();
   const start = html.indexOf('<script>');
   const end = html.lastIndexOf('</script>');
   assert.ok(start > 0 && end > start);
   const script = html.slice(start + '<script>'.length, end);
 
-  function runBrowser({hash = '', fetchImpl}) {
+  function runBrowser({pathname = '/__remote_filter__/ui', search = '', fetchImpl}) {
     const elements = new Map();
     const element = id => {
       if (!elements.has(id)) {
         elements.set(id, {id, style: {}, value: '', disabled: false, hidden: false, textContent: '',
-          className: '', innerHTML: '', dataset: {}, addEventListener() {}, focus() {}, scrollIntoView() {}});
+          className: '', innerHTML: '', dataset: {}, listeners: {}, focused: false,
+          addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); },
+          focus() { this.focused = true; }, scrollIntoView() {}});
       }
       return elements.get(id);
     };
@@ -935,12 +1085,14 @@ test('remote dashboard browser auth never stores tokens and returns to login ins
       set() { storageAccess++; return true; }
     });
     const timeouts = [];
-    const location = {hash, pathname: '/__remote_filter__/ui', search: '', protocol: 'https:', origin: 'https://remote.example'};
-    const historyCalls = [];
+    const assignments = [];
+    const location = {pathname, search, protocol: 'https:', origin: 'https://remote.example',
+      href: 'https://remote.example' + pathname + search,
+      assign(target) { assignments.push(String(target)); }};
+    const body = {className: ''};
     const sandbox = {
-      document: {getElementById: element, createElement() { return {style: {}, appendChild() {}}; }},
+      document: {getElementById: element, body, createElement() { return {style: {}, appendChild() {}}; }},
       location,
-      history: {replaceState(...args) { historyCalls.push(args); }},
       localStorage,
       fetch: fetchImpl,
       EventSource: FakeEventSource,
@@ -952,71 +1104,685 @@ test('remote dashboard browser auth never stores tokens and returns to login ins
       parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URLSearchParams
     };
     vm.runInNewContext(script, sandbox, {filename: 'remote-dashboard-inline.js'});
-    return {elements, eventSources, timeouts, historyCalls, get storageAccess() { return storageAccess; }};
+    return {elements, eventSources, timeouts, assignments, body, location, get storageAccess() { return storageAccess; }};
   }
 
-  function makeFetch({loginStatuses = [200], sessionStatuses = [401]} = {}) {
+  function makeSessionFetch(responses) {
     const calls = [];
-    let loginIndex = 0;
     let sessionIndex = 0;
     const fetchImpl = async (url, options = {}) => {
-      calls.push({url, options});
-      let status;
-      if (String(url).endsWith('/ui/login')) status = loginStatuses[Math.min(loginIndex++, loginStatuses.length - 1)];
-      else if (String(url).endsWith('/ui/session')) status = sessionStatuses[Math.min(sessionIndex++, sessionStatuses.length - 1)];
-      else if (String(url).endsWith('/ui/logout')) status = 200;
-      else throw new Error('unexpected dashboard fetch: ' + url);
-      return {ok: status >= 200 && status < 300, status};
+      const target = String(url);
+      calls.push({url: target, options});
+      if (target.startsWith('/__remote_filter__/ui/session')) {
+        const next = responses[Math.min(sessionIndex++, responses.length - 1)];
+        return {ok: next.status >= 200 && next.status < 300, status: next.status,
+          json: async () => next.body};
+      }
+      if (target.endsWith('/ui/logout')) return {ok: true, status: 200, json: async () => ({ok: true})};
+      throw new Error('unexpected dashboard fetch: ' + target);
     };
     return {fetchImpl, calls};
   }
 
-  // A stale fragment token is rejected, never persisted, and never opens SSE.
-  const stale = makeFetch({loginStatuses: [401]});
-  let run = runBrowser({hash: '#stale-token', fetchImpl: stale.fetchImpl});
+  const alice = {
+    authenticated: true, scope: 'own', availableScopes: ['own'],
+    viewer: {kind: 'user', isAdmin: false, displayName: 'alice (alice@example.test)'},
+    mapping: {status: 'ready', ready: true, keyCount: 1}
+  };
+  const adminOwn = {
+    authenticated: true, scope: 'own', availableScopes: ['own', 'all'],
+    viewer: {kind: 'user', isAdmin: true, displayName: 'root (root@example.test)'},
+    mapping: {status: 'ready', ready: true, keyCount: 1}
+  };
+  const adminAll = {...adminOwn, scope: 'all'};
+
+  // Unauthenticated at the aci root: show the native login form, preserve the
+  // next path and display the server-provided error code without exposing it.
+  let fetchSpec = makeSessionFetch([{status: 200, body: {authenticated: false}}]);
+  let run = runBrowser({pathname: '/', search: '?login_error=invalid_credentials', fetchImpl: fetchSpec.fetchImpl});
   await delay(20);
   assert.equal(run.storageAccess, 0);
   assert.equal(run.eventSources.length, 0);
-  assert.equal(run.timeouts.length, 0, 'rejected credentials must not schedule an auth retry loop');
+  assert.equal(run.timeouts.length, 0, 'the login screen must not schedule an auth retry loop');
   assert.equal(run.elements.get('login').style.display, 'block');
   assert.equal(run.elements.get('app').style.display, 'none');
-  assert.match(run.elements.get('loginMessage').textContent, /访问令牌无效/);
-  assert.equal(stale.calls.length, 1);
-  assert.match(stale.calls[0].url, /\/ui\/login$/);
-  assert.match(stale.calls[0].options.body, /stale-token/);
+  assert.equal(run.elements.get('loginForm').style.display, 'block');
+  assert.equal(run.elements.get('totpForm').style.display, 'none');
+  assert.match(run.elements.get('loginMessage').textContent, /邮箱\/用户名或密码不正确/);
+  assert.equal(run.elements.get('loginNext').value, '/');
+  assert.equal(run.elements.get('totpNext').value, '/');
+  assert.equal(fetchSpec.calls.length, 1);
+  assert.match(fetchSpec.calls[0].url, /^\/__remote_filter__\/ui\/session$/);
 
-  // The operator can correct the token on the login screen; success opens SSE
-  // without putting the token in the URL, browser storage, or cookies set by JS.
-  const wrongThenRight = makeFetch({loginStatuses: [401, 200]});
-  run = runBrowser({hash: '#stale-token', fetchImpl: wrongThenRight.fetchImpl});
+  // A pending 2FA challenge switches to the TOTP form and keeps the error text.
+  fetchSpec = makeSessionFetch([{status: 200, body: {authenticated: false, requires2fa: true}}]);
+  run = runBrowser({search: '?login_error=invalid_2fa', fetchImpl: fetchSpec.fetchImpl});
   await delay(20);
-  run.elements.get('token').value = 'good-token-0123456789';
-  run.elements.get('go').onclick();
+  assert.equal(run.elements.get('loginForm').style.display, 'none');
+  assert.equal(run.elements.get('totpForm').style.display, 'block');
+  assert.match(run.elements.get('loginMessage').textContent, /两步验证码不正确/);
+  assert.equal(run.elements.get('totp_code').focused, true);
+  assert.equal(run.elements.get('loginNext').value, '/__remote_filter__/ui');
+  assert.equal(run.timeouts.length, 0);
+
+  // An ordinary user only sees the own scope and opens a scoped EventSource.
+  fetchSpec = makeSessionFetch([{status: 200, body: alice}]);
+  run = runBrowser({fetchImpl: fetchSpec.fetchImpl});
   await delay(20);
   assert.equal(run.storageAccess, 0);
   assert.equal(run.elements.get('login').style.display, 'none');
   assert.equal(run.elements.get('app').style.display, 'block');
+  assert.equal(run.body.className, 'remote-own-scope');
+  assert.equal(run.elements.get('viewerName').textContent, 'alice (alice@example.test)');
+  assert.equal(run.elements.get('viewerChip').style.display, 'inline-flex');
+  assert.equal(run.elements.get('scopeSwitch').style.display, 'none');
+  assert.equal(run.elements.get('scopeNotice').style.display, 'block');
+  assert.match(run.elements.get('scopeNoticeText').textContent, /仅显示你自己的调用数据/);
+  assert.equal(run.elements.get('scopeNoticeText').textContent.includes('未找到属于你的 API Key'), false);
   assert.equal(run.eventSources.length, 1);
-  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream');
+  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream?scope=own');
   assert.equal(run.eventSources[0].url.includes('token'), false);
-  assert.equal(wrongThenRight.calls.length, 2);
   assert.equal(run.timeouts.length, 0);
 
-  // A valid session whose SSE connection later receives 401 must return to the
-  // login screen instead of retrying forever with a dead cookie.
-  const expired = makeFetch({sessionStatuses: [200, 401]});
-  run = runBrowser({fetchImpl: expired.fetchImpl});
+  // Logout calls the server, clears via the response cookie and returns to the
+  // current page without retaining any client-side credential.
+  run.elements.get('remoteLogout').listeners.click[0]();
+  await delay(20);
+  assert.equal(run.storageAccess, 0);
+  assert.equal(fetchSpec.calls.at(-1).url, '/__remote_filter__/ui/logout');
+  assert.equal(run.location.href, '/__remote_filter__/ui');
+
+  // Admin can view own; the scope switch navigates with ?scope=all. The all
+  // scope hides the personal notice and opens a new scoped stream.
+  fetchSpec = makeSessionFetch([{status: 200, body: adminOwn}]);
+  run = runBrowser({search: '?scope=own', fetchImpl: fetchSpec.fetchImpl});
+  await delay(20);
+  assert.equal(run.elements.get('scopeSwitch').style.display, 'inline-flex');
+  assert.equal(run.elements.get('scopeOwn').className, 'scope-btn active');
+  assert.equal(run.elements.get('scopeAll').className, 'scope-btn');
+  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream?scope=own');
+  run.elements.get('scopeAll').listeners.click[0]();
+  assert.deepEqual(run.assignments, ['/__remote_filter__/ui?scope=all']);
+
+  fetchSpec = makeSessionFetch([{status: 200, body: adminAll}]);
+  run = runBrowser({search: '?scope=all', fetchImpl: fetchSpec.fetchImpl});
+  await delay(20);
+  assert.equal(run.body.className, '');
+  assert.equal(run.elements.get('scopeNotice').style.display, 'none');
+  assert.equal(run.elements.get('scopeAll').className, 'scope-btn active');
+  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream?scope=all');
+
+  // A tampered ?scope=all from a non-admin falls back to the server's own scope
+  // instead of looping or showing an error.
+  fetchSpec = makeSessionFetch([
+    {status: 403, body: {error: {code: 'scope_forbidden'}}},
+    {status: 200, body: alice}
+  ]);
+  run = runBrowser({search: '?scope=all', fetchImpl: fetchSpec.fetchImpl});
+  await delay(20);
+  assert.equal(fetchSpec.calls.length, 2);
+  assert.equal(fetchSpec.calls[0].url, '/__remote_filter__/ui/session?scope=all');
+  assert.equal(fetchSpec.calls[1].url, '/__remote_filter__/ui/session');
+  assert.equal(run.eventSources[0].url, '/__remote_filter__/ui/stream?scope=own');
+  assert.equal(run.body.className, 'remote-own-scope');
+
+  // If an admin loses all-scope while the stream is open, the next session
+  // check falls back to the server's own scope and reconnects there instead of
+  // retrying the forbidden scope forever.
+  fetchSpec = makeSessionFetch([
+    {status: 200, body: adminAll},
+    {status: 403, body: {error: {code: 'scope_forbidden'}}},
+    {status: 200, body: alice}
+  ]);
+  run = runBrowser({search: '?scope=all', fetchImpl: fetchSpec.fetchImpl});
   await delay(20);
   assert.equal(run.eventSources.length, 1);
-  assert.equal(run.elements.get('login').style.display, 'none');
+  run.eventSources[0].errorHandler();
+  await delay(30);
+  assert.equal(fetchSpec.calls.length, 3);
+  assert.equal(fetchSpec.calls[1].url, '/__remote_filter__/ui/session?scope=all');
+  assert.equal(fetchSpec.calls[2].url, '/__remote_filter__/ui/session');
+  assert.equal(run.eventSources.length, 2);
+  assert.equal(run.eventSources[1].url, '/__remote_filter__/ui/stream?scope=own');
+  assert.equal(run.body.className, 'remote-own-scope');
+  assert.equal(run.elements.get('viewerName').textContent, 'alice (alice@example.test)');
+  assert.equal(run.elements.get('scopeSwitch').style.display, 'none');
+  assert.equal(run.timeouts.length, 0);
+
+  // A valid session whose SSE connection is closed must re-check the session
+  // and return to login when it is no longer valid, without opening another
+  // EventSource or scheduling a retry loop.
+  fetchSpec = makeSessionFetch([
+    {status: 200, body: alice},
+    {status: 200, body: {authenticated: false}}
+  ]);
+  run = runBrowser({fetchImpl: fetchSpec.fetchImpl});
+  await delay(20);
+  assert.equal(run.eventSources.length, 1);
   assert.equal(typeof run.eventSources[0].errorHandler, 'function');
   run.eventSources[0].errorHandler();
   await delay(20);
-  assert.equal(run.storageAccess, 0);
   assert.equal(run.elements.get('login').style.display, 'block');
+  assert.equal(run.elements.get('loginForm').style.display, 'block');
   assert.match(run.elements.get('loginMessage').textContent, /会话已失效/);
   assert.equal(run.eventSources.length, 1, 'expired sessions must not create another EventSource');
   assert.equal(run.timeouts.length, 0, 'expired sessions must not schedule retries');
+});
+
+test('Sub2API users only see their own requests and admins can choose own or all', {timeout: 60000}, async t => {
+  const stub = await startObservatoryStub(t);
+  const operatorToken = 'operator-token-isolation-0123456789abcdef';
+  const historical = new Recorder();
+  historical.observe('request-started', {requestId: 900001, model: 'gpt-historical', streaming: false});
+  historical.observe('request-finished', {requestId: 900001, outcome: 'success', durationMs: 12});
+  const historicalDoc = historical.toJSON();
+  const service = await startRemote(t, {
+    upstream: stub.origin,
+    beforeStart: stateDir => {
+      fs.writeFileSync(path.join(stateDir, 'metrics.json'), JSON.stringify(historicalDoc) + '\n');
+    },
+    env: {
+      REMOTE_FILTER_DASHBOARD_TOKEN: operatorToken,
+      REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey,
+      REMOTE_FILTER_LOGIN_PER_MINUTE: '100',
+      REMOTE_FILTER_GLOBAL_LOGIN_PER_MINUTE: '500'
+    }
+  });
+  await waitForMapping(service);
+
+  const aliceKey = stub.keysByUser[2][0].key;
+  const rootKey = stub.keysByUser[1][0].key;
+  const unknownKey = 'sk-unknown-test-key-0001';
+  const send = (authorization, model) => requestRaw(service.origin, '/v1/responses', {
+    headers: {...(authorization ? {authorization: 'Bearer ' + authorization} : {}), 'content-type': 'application/json'},
+    body: {model, stream: true, input: [{role: 'user', content: 'isolation test'}]}
+  });
+
+  const badLogin = await loginJson(service, 'alice@example.test', 'wrong-password');
+  assert.equal(badLogin.status, 401);
+  assert.equal(badLogin.json.error.code, 'invalid_credentials');
+  assert.equal(badLogin.headers['set-cookie'], undefined);
+  assert.equal(badLogin.text.includes('alice-pass-test-123'), false);
+
+  const aliceLogin = await loginJson(service, 'ALICE', 'alice-pass-test-123');
+  assert.equal(aliceLogin.status, 200);
+  assert.equal(aliceLogin.json.authenticated, true);
+  assert.equal(aliceLogin.json.scope, 'own');
+  assert.deepEqual(aliceLogin.json.availableScopes, ['own']);
+  assert.equal(aliceLogin.json.viewer.displayName, 'alice (alice@example.test)');
+  assert.equal(aliceLogin.json.mapping.keyCount, 1);
+  assert.equal(aliceLogin.text.includes('alice-pass-test-123'), false);
+  assert.equal(aliceLogin.text.includes('ACCESS-TOKEN-SECRET'), false);
+  const aliceCookie = cookiePair(aliceLogin.headers);
+  assert.ok(aliceCookie, 'alice session cookie');
+  const aliceSetCookies = setCookieLines(aliceLogin.headers);
+  const aliceSessionLine = aliceSetCookies.find(line => line.startsWith('cpa_remote_dashboard='));
+  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/', 'Max-Age=43200', 'Secure']) {
+    assert.equal(aliceSessionLine.includes(attribute), true, 'session cookie should include ' + attribute);
+  }
+  assert.ok(aliceSetCookies.some(line => line.startsWith('cpa_remote_login=') && line.includes('Max-Age=0')),
+    'successful password login clears any stale 2FA challenge');
+
+  const rootLogin = await loginJson(service, 'root@example.test', 'root-pass-test-123');
+  assert.equal(rootLogin.status, 200);
+  assert.equal(rootLogin.json.authenticated, true);
+  assert.equal(rootLogin.json.scope, 'all');
+  assert.deepEqual(rootLogin.json.availableScopes, ['own', 'all']);
+  assert.equal(rootLogin.json.viewer.isAdmin, true);
+  assert.equal(rootLogin.json.mapping.userCount, 2);
+  assert.equal(rootLogin.json.mapping.keyCount, 2);
+  assert.equal(rootLogin.text.includes('root-pass-test-123'), false);
+  const rootCookie = cookiePair(rootLogin.headers);
+  assert.ok(rootCookie, 'root session cookie');
+
+  for (const [key, model] of [[rootKey, 'gpt-root-1'], [aliceKey, 'gpt-alice-1'], [aliceKey, 'gpt-alice-2'],
+    [null, 'gpt-anon-1'], [unknownKey, 'gpt-unknown-1']]) {
+    const response = await send(key, model);
+    assert.equal(response.status, 200, model);
+  }
+  const aliceGet = await requestRaw(service.origin, '/v1/responses?probe=alice', {
+    method: 'GET', headers: {authorization: 'Bearer ' + aliceKey}
+  });
+  assert.equal(aliceGet.status, 200);
+  await waitFor(async () => {
+    const snapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?scope=own', {
+      method: 'GET', headers: {cookie: aliceCookie}
+    });
+    return snapshot.status === 200 && snapshot.json.snapshot.totals.requests === 3;
+  }, {timeoutMs: 10000});
+
+  const aliceSnapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceSnapshot.status, 200);
+  assert.equal(aliceSnapshot.json.snapshot.totals.requests, 3);
+  assert.deepEqual(aliceSnapshot.json.snapshot.recent.map(row => row.model).filter(Boolean).sort(),
+    ['gpt-alice-1', 'gpt-alice-2']);
+  for (const row of aliceSnapshot.json.snapshot.recent) {
+    assert.equal(row.caller.label, 'alice (alice@example.test)');
+    assert.equal(row.caller.keyName, '', 'own rows are labeled from the verified session, not a mutable request-id map');
+  }
+  assert.equal(aliceSnapshot.json.state.scope, 'own');
+  assert.equal(aliceSnapshot.json.state.stats, null);
+  assert.equal(aliceSnapshot.json.state.observer, null);
+  assert.equal(aliceSnapshot.json.state.contextGuard, null);
+  assert.equal(aliceSnapshot.json.state.upstream, undefined);
+  assert.equal(aliceSnapshot.json.state.mapping.keyCount, 1);
+  assert.equal(aliceSnapshot.json.state.viewer.user.email, 'alice@example.test');
+  for (const forbidden of ['root@example.test', 'gpt-root-1', 'gpt-anon-1', 'gpt-unknown-1', 'gpt-historical',
+    rootKey, aliceKey, unknownKey, 'alice-pass-test-123', 'root-pass-test-123', operatorToken]) {
+    assert.equal(aliceSnapshot.text.includes(forbidden), false, 'alice snapshot leaked ' + forbidden);
+  }
+
+  const aliceAllScope = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?scope=all', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceAllScope.status, 403);
+  assert.equal(aliceAllScope.json.error.code, 'scope_forbidden');
+  assert.equal(aliceAllScope.text.includes('gpt-root-1'), false);
+  const aliceAllSession = await requestRaw(service.origin, '/__remote_filter__/ui/session?scope=all', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceAllSession.status, 403);
+  const aliceAllStream = await requestRaw(service.origin, '/__remote_filter__/ui/stream?scope=all', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceAllStream.status, 403);
+  const aliceTamper = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?scope=all&userId=1&user=root', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceTamper.status, 403);
+
+  const rootAll = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {cookie: rootCookie}
+  });
+  assert.equal(rootAll.status, 200);
+  assert.equal(rootAll.json.state.scope, 'all');
+  assert.equal(rootAll.json.snapshot.totals.requests, 7);
+  const allRows = rootAll.json.snapshot.recent;
+  const labels = allRows.map(row => row.caller.label);
+  assert.equal(labels.filter(label => label === 'alice (alice@example.test)').length, 3);
+  assert.equal(labels.filter(label => label === 'root (root@example.test)').length, 1);
+  assert.equal(labels.includes('匿名调用（未携带 API Key）'), true);
+  assert.equal(labels.includes('未识别调用者（Key 未映射）'), true);
+  const historicalRow = allRows.find(row => row.model === 'gpt-historical');
+  assert.ok(historicalRow, 'historical record remains visible to admin-all');
+  assert.equal(historicalRow.caller.label, '未归属（历史或未知）');
+  const newIds = allRows.filter(row => row.model !== 'gpt-historical').map(row => row.id);
+  assert.equal(newIds.every(id => id > 900001), true,
+    'new request ids continue after hydrated historical ids instead of colliding');
+  assert.equal(rootAll.json.state.observer.status, 'ready');
+  assert.equal(typeof rootAll.json.state.stats, 'object');
+  assert.equal(rootAll.json.state.contextGuard.enabled, true);
+  assert.equal(rootAll.json.state.mapping.userCount, 2);
+  assert.equal(rootAll.json.state.viewer.displayName, 'root (root@example.test)');
+  for (const forbidden of [rootKey, aliceKey, unknownKey, 'alice-pass-test-123', 'root-pass-test-123',
+    'ACCESS-TOKEN-SECRET', operatorToken]) {
+    assert.equal(rootAll.text.includes(forbidden), false, 'admin snapshot leaked ' + forbidden);
+  }
+
+  const rootOwn = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?scope=own', {
+    method: 'GET', headers: {cookie: rootCookie}
+  });
+  assert.equal(rootOwn.status, 200);
+  assert.equal(rootOwn.json.state.scope, 'own');
+  assert.equal(rootOwn.json.state.stats, null);
+  assert.equal(rootOwn.json.state.observer, null);
+  assert.equal(rootOwn.json.snapshot.totals.requests, 1);
+  assert.equal(rootOwn.json.snapshot.recent[0].model, 'gpt-root-1');
+  assert.equal(rootOwn.json.snapshot.recent[0].caller.label, 'root (root@example.test)');
+  for (const forbidden of ['alice@example.test', 'gpt-alice-1', 'gpt-anon-1', 'gpt-unknown-1', 'gpt-historical',
+    aliceKey, unknownKey]) {
+    assert.equal(rootOwn.text.includes(forbidden), false, 'admin own snapshot leaked ' + forbidden);
+  }
+
+  const operatorSession = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {authorization: 'Bearer ' + operatorToken}
+  });
+  assert.equal(operatorSession.status, 200);
+  assert.equal(operatorSession.json.viewer.kind, 'operator');
+  assert.equal(operatorSession.json.scope, 'all');
+  const operatorOwn = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot?scope=own', {
+    method: 'GET', headers: {authorization: 'Bearer ' + operatorToken}
+  });
+  assert.equal(operatorOwn.status, 403);
+  const operatorAll = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {authorization: 'Bearer ' + operatorToken}
+  });
+  assert.equal(operatorAll.status, 200);
+  assert.equal(operatorAll.json.snapshot.totals.requests, 7);
+
+  // Per-tenant metrics persist only opaque hashes and safe fields. Raw keys,
+  // passwords, tokens and e-mail addresses must never reach disk or logs.
+  const tenantMetricsPath = path.join(service.stateDir, 'tenant-metrics.json');
+  assert.equal(fs.existsSync(tenantMetricsPath), true);
+  const rootTenant = remote.deriveTenantId({authorization: 'Bearer ' + rootKey});
+  const aliceTenant = remote.deriveTenantId({authorization: 'Bearer ' + aliceKey});
+  let tenantMetrics = null;
+  await waitFor(async () => {
+    const saved = readJsonFile(tenantMetricsPath);
+    if (saved?.tenants?.[aliceTenant]?.totals?.requests === 3
+        && saved?.tenants?.[rootTenant]?.totals?.requests === 1) {
+      tenantMetrics = saved;
+      return true;
+    }
+    return false;
+  }, {timeoutMs: 5000});
+  assert.ok(tenantMetrics.tenants[rootTenant], 'root tenant metrics persisted');
+  assert.ok(tenantMetrics.tenants[aliceTenant], 'alice tenant metrics persisted');
+  assert.equal(tenantMetrics.tenants[aliceTenant].totals.requests, 3);
+  const stateDump = stateFiles(service.stateDir);
+  assertNoSecrets(stateDump, [rootKey, aliceKey, unknownKey, 'alice-pass-test-123', 'root-pass-test-123',
+    'ACCESS-TOKEN-SECRET', 'root@example.test', 'alice@example.test'], 'user isolation state');
+  assertNoSecrets({'stdout.log': service.rawStdout.join('\n')}, [rootKey, aliceKey, unknownKey,
+    'alice-pass-test-123', 'root-pass-test-123', 'ACCESS-TOKEN-SECRET', 'root@example.test', 'alice@example.test'], 'user isolation logs');
+  const health = await requestRaw(service.origin, '/__remote_filter__/health', {method: 'GET'});
+  assert.equal(health.json.auth.mapping.ready, true);
+  assert.equal(health.json.auth.mapping.userCount, 2);
+  assert.equal(health.json.auth.sessions.sessions >= 2, true);
+  assert.equal(health.json.auth.tenantRecorders, 2,
+    'only the two directory-known keys allocate tenant recorders; unknown keys stay global-only');
+  assert.equal(health.text.includes('alice@example.test'), false);
+  assert.equal(health.text.includes(aliceKey), false);
+  // The admin API is queried with the server-side key only; callers' keys are
+  // forwarded to the Responses path and never used for directory mapping.
+  const adminListCall = stub.requests.find(record => record.url.startsWith('/api/v1/admin/users?'));
+  assert.ok(adminListCall);
+  assert.equal(adminListCall.headers['x-api-key'], stub.adminKey);
+  assert.equal(adminListCall.url.includes('include_subscriptions=false'), true);
+  const mappingCalls = stub.requests.filter(record => record.url.startsWith('/api/v1/admin/'));
+  assert.equal(mappingCalls.every(record => record.headers['x-api-key'] === stub.adminKey), true);
+});
+
+test('native form login supports password managers, safe redirects and two-factor challenges', {timeout: 60000}, async t => {
+  const stub = await startObservatoryStub(t, {twoFactor: ['root@example.test'], totpCode: '654321'});
+  const service = await startRemote(t, {
+    upstream: stub.origin,
+    env: {
+      REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey,
+      REMOTE_FILTER_LOGIN_PER_MINUTE: '100',
+      REMOTE_FILTER_GLOBAL_LOGIN_PER_MINUTE: '500'
+    }
+  });
+  await waitForMapping(service);
+  const formHeaders = extra => ({'content-type': 'application/x-www-form-urlencoded',
+    ...loginHeaders(service.origin), ...extra});
+
+  const ui = await requestRaw(service.origin, '/__remote_filter__/ui', {method: 'GET'});
+  assert.match(ui.text, /<form id="loginForm" method="post" action="\/__remote_filter__\/ui\/login" autocomplete="on">/);
+  assert.match(ui.text, /<input id="identifier" name="identifier" type="text" autocomplete="username"/);
+  assert.match(ui.text, /<input id="password" name="password" type="password" autocomplete="current-password"/);
+  assert.match(ui.text, /<button id="go" type="submit">登录<\/button>/);
+  assert.match(String(ui.headers['content-security-policy']), /form-action 'self'/);
+
+  // A failed native form login redirects back with an error code, never the
+  // submitted address or password.
+  const failed = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: formHeaders(),
+    body: formEncode({identifier: 'alice@example.test', password: 'wrong-password', next: '/'})
+  });
+  assert.equal(failed.status, 303);
+  assert.equal(failed.headers.location, '/?login_error=invalid_credentials');
+  assert.equal(cookiesByName(failed.headers).cpa_remote_dashboard, undefined);
+  assert.equal(failed.text.includes('wrong-password'), false);
+  assert.equal(failed.headers.location.includes('alice'), false);
+
+  // Username + password from a native form logs in and returns to the aci root.
+  const aliceForm = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: formHeaders(),
+    body: formEncode({identifier: 'alice', password: 'alice-pass-test-123', next: '/'})
+  });
+  assert.equal(aliceForm.status, 303);
+  assert.equal(aliceForm.headers.location, '/');
+  const aliceCookie = cookiePair(aliceForm.headers);
+  assert.ok(aliceCookie);
+  const aliceSessionLine = setCookieLines(aliceForm.headers).find(line => line.startsWith('cpa_remote_dashboard='));
+  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/', 'Secure']) {
+    assert.equal(aliceSessionLine.includes(attribute), true, attribute);
+  }
+  const aliceSession = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie: aliceCookie}
+  });
+  assert.equal(aliceSession.status, 200);
+  assert.equal(aliceSession.json.authenticated, true);
+  assert.equal(aliceSession.json.viewer.user.email, 'alice@example.test');
+  assert.equal(aliceSession.json.scope, 'own');
+
+  // Open redirect attempts fall back to the observatory UI.
+  const redirectAttempt = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: formHeaders(),
+    body: formEncode({identifier: 'alice@example.test', password: 'alice-pass-test-123',
+      next: 'https://evil.example/phish'})
+  });
+  assert.equal(redirectAttempt.status, 303);
+  assert.equal(redirectAttempt.headers.location, '/__remote_filter__/ui');
+
+  // Root has TOTP enabled: the password step only yields an opaque HttpOnly
+  // challenge cookie; Sub2API's temp token stays on the server.
+  const rootPassword = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: formHeaders(),
+    body: formEncode({identifier: 'root', password: 'root-pass-test-123', next: '/__remote_filter__/ui'})
+  });
+  assert.equal(rootPassword.status, 303);
+  assert.equal(rootPassword.headers.location, '/__remote_filter__/ui');
+  const rootPasswordCookies = cookiesByName(rootPassword.headers);
+  assert.equal(rootPasswordCookies.cpa_remote_dashboard, undefined);
+  assert.ok(rootPasswordCookies.cpa_remote_login);
+  const challengeLine = setCookieLines(rootPassword.headers).find(line => line.startsWith('cpa_remote_login='));
+  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/', 'Max-Age=300', 'Secure']) {
+    assert.equal(challengeLine.includes(attribute), true, '2FA challenge cookie should include ' + attribute);
+  }
+  for (const forbidden of ['temp-token-', 'root-pass-test-123', 'ACCESS-TOKEN-SECRET']) {
+    assert.equal(rootPassword.text.includes(forbidden), false);
+    assert.equal(JSON.stringify(rootPassword.headers).includes(forbidden), false);
+  }
+  const challengeCookie = cookiePair(rootPassword.headers, 'cpa_remote_login');
+  const pendingSession = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie: challengeCookie}
+  });
+  assert.equal(pendingSession.status, 200);
+  assert.deepEqual(pendingSession.json, {authenticated: false, requires2fa: true});
+  const challengeSnapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {cookie: challengeCookie}
+  });
+  assert.equal(challengeSnapshot.status, 401);
+
+  // Wrong or malformed codes keep the challenge (unless attempts run out) and
+  // redirect back to the TOTP form with a generic error code.
+  for (const badCode of ['000000', '12345']) {
+    const failed2fa = await requestRaw(service.origin, '/__remote_filter__/ui/login/2fa', {
+      method: 'POST', headers: formHeaders({cookie: challengeCookie}),
+      body: formEncode({totp_code: badCode, next: '/__remote_filter__/ui'})
+    });
+    assert.equal(failed2fa.status, 303);
+    assert.equal(failed2fa.headers.location, '/__remote_filter__/ui?login_error=invalid_2fa');
+    assert.equal(cookiesByName(failed2fa.headers).cpa_remote_dashboard, undefined);
+    assert.equal(cookiesByName(failed2fa.headers).cpa_remote_login, undefined,
+      'a retryable bad TOTP code must leave the existing challenge cookie in place');
+  }
+
+  const rootTwoFactor = await requestRaw(service.origin, '/__remote_filter__/ui/login/2fa', {
+    method: 'POST', headers: formHeaders({cookie: challengeCookie}),
+    body: formEncode({totp_code: '654321', next: '/__remote_filter__/ui?scope=all'})
+  });
+  assert.equal(rootTwoFactor.status, 303);
+  assert.equal(rootTwoFactor.headers.location, '/__remote_filter__/ui?scope=all');
+  assert.match(String(rootTwoFactor.headers['set-cookie']), /cpa_remote_dashboard=/);
+  assert.match(String(rootTwoFactor.headers['set-cookie']), /cpa_remote_login=;/);
+  assert.match(String(rootTwoFactor.headers['set-cookie']), /Max-Age=0/);
+  assert.equal(rootTwoFactor.text.includes('654321'), false);
+  const rootCookie = cookiePair(rootTwoFactor.headers);
+  const rootSession = await requestRaw(service.origin, '/__remote_filter__/ui/session?scope=all', {
+    method: 'GET', headers: {cookie: rootCookie}
+  });
+  assert.equal(rootSession.status, 200);
+  assert.equal(rootSession.json.scope, 'all');
+  assert.equal(rootSession.json.viewer.isAdmin, true);
+  const replayChallenge = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie: challengeCookie}
+  });
+  assert.deepEqual(replayChallenge.json, {authenticated: false});
+  const replay2fa = await requestRaw(service.origin, '/__remote_filter__/ui/login/2fa', {
+    method: 'POST', headers: formHeaders({cookie: challengeCookie}),
+    body: formEncode({totp_code: '654321', next: '/__remote_filter__/ui'})
+  });
+  assert.equal(replay2fa.status, 303);
+  assert.equal(replay2fa.headers.location, '/__remote_filter__/ui?login_error=challenge_expired');
+  assert.match(String(replay2fa.headers['set-cookie']), /cpa_remote_login=;/);
+
+  // JSON clients can use the same server-side challenge flow; the temp token
+  // and passwords never appear in response bodies or the final session cookie.
+  const jsonPassword = await requestRaw(service.origin, '/__remote_filter__/ui/login', {
+    method: 'POST', headers: {'content-type': 'application/json', ...loginHeaders(service.origin)},
+    body: {identifier: 'root@example.test', password: 'root-pass-test-123'}
+  });
+  assert.equal(jsonPassword.status, 200);
+  assert.deepEqual(jsonPassword.json, {ok: true, requires2fa: true});
+  const jsonChallenge = cookiePair(jsonPassword.headers, 'cpa_remote_login');
+  assert.ok(jsonChallenge);
+  assert.equal(jsonPassword.text.includes('temp-token-'), false);
+  const jsonTwoFactor = await requestRaw(service.origin, '/__remote_filter__/ui/login/2fa', {
+    method: 'POST', headers: {'content-type': 'application/json', ...loginHeaders(service.origin),
+      cookie: jsonChallenge},
+    body: {totp_code: '654321'}
+  });
+  assert.equal(jsonTwoFactor.status, 200);
+  assert.equal(jsonTwoFactor.json.authenticated, true);
+  assert.equal(jsonTwoFactor.json.scope, 'all');
+  assert.equal(jsonTwoFactor.text.includes('temp-token-'), false);
+  assert.equal(jsonTwoFactor.text.includes('ACCESS-TOKEN-SECRET'), false);
+  const jsonCookie = cookiePair(jsonTwoFactor.headers);
+  assert.ok(jsonCookie);
+  assert.equal((await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie: jsonCookie}
+  })).json.authenticated, true);
+});
+
+test('logout revokes the server session, clears cookies and closes live SSE streams', {timeout: 30000}, async t => {
+  const stub = await startObservatoryStub(t);
+  const service = await startRemote(t, {
+    upstream: stub.origin,
+    env: {REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey, REMOTE_FILTER_LOGIN_PER_MINUTE: '100',
+      REMOTE_FILTER_GLOBAL_LOGIN_PER_MINUTE: '500'}
+  });
+  await waitForMapping(service);
+  const login = await loginJson(service, 'alice', 'alice-pass-test-123');
+  assert.equal(login.status, 200);
+  const cookie = cookiePair(login.headers);
+  assert.ok(cookie);
+
+  const controller = new AbortController();
+  const live = await fetch(service.origin + '/__remote_filter__/ui/stream?scope=own', {
+    headers: {cookie}, signal: controller.signal
+  });
+  assert.equal(live.status, 200);
+  assert.match(String(live.headers.get('content-type')), /^text\/event-stream/);
+  const reader = live.body.getReader();
+  const firstChunk = await reader.read();
+  assert.equal(firstChunk.done, false);
+  const firstText = Buffer.from(firstChunk.value).toString('utf8');
+  assert.match(firstText, /event: snapshot/);
+  assert.match(firstText, /"scope":"own"/);
+
+  const crossLogout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {cookie, origin: 'https://evil.example', 'sec-fetch-site': 'cross-site',
+      host: 'api.example.test'}
+  });
+  assert.equal(crossLogout.status, 403);
+  assert.equal(crossLogout.headers['set-cookie'], undefined);
+  const stillValid = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie}
+  });
+  assert.equal(stillValid.json.authenticated, true, 'cross-origin logout must not revoke the session');
+
+  const logout = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {cookie, ...loginHeaders(service.origin)}
+  });
+  assert.equal(logout.status, 200);
+  assert.equal(logout.json.ok, true);
+  assert.equal(logout.text.includes(cookie.split('=')[1]), false);
+  const logoutCookies = setCookieLines(logout.headers);
+  const clearedSession = logoutCookies.find(line => line.startsWith('cpa_remote_dashboard='));
+  assert.match(clearedSession, /Max-Age=0/);
+  for (const attribute of ['HttpOnly', 'SameSite=Strict', 'Path=/__remote_filter__/']) {
+    assert.equal(clearedSession.includes(attribute), true, 'cleared cookie should include ' + attribute);
+  }
+  assert.ok(logoutCookies.some(line => line.startsWith('cpa_remote_login=') && line.includes('Max-Age=0')));
+
+  // The live stream is terminated by the server, not left to expire on its own.
+  let streamEnded = false;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const result = await Promise.race([
+      reader.read().catch(() => ({done: true})),
+      delay(100).then(() => ({timeout: true}))
+    ]);
+    if (result.done === true) { streamEnded = true; break; }
+  }
+  assert.equal(streamEnded, true, 'logout must close the session SSE stream');
+  controller.abort();
+  await reader.cancel().catch(() => {});
+
+  const afterLogoutSession = await requestRaw(service.origin, '/__remote_filter__/ui/session', {
+    method: 'GET', headers: {cookie}
+  });
+  assert.equal(afterLogoutSession.status, 200);
+  assert.deepEqual(afterLogoutSession.json, {authenticated: false});
+  for (const suffix of ['snapshot', 'stream']) {
+    const denied = await requestRaw(service.origin, '/__remote_filter__/ui/' + suffix, {
+      method: 'GET', headers: {cookie}
+    });
+    assert.equal(denied.status, 401, suffix);
+    assert.equal(denied.json.error.code, 'authentication_required');
+  }
+  const idempotent = await requestRaw(service.origin, '/__remote_filter__/ui/logout', {
+    method: 'POST', headers: {cookie, ...loginHeaders(service.origin)}
+  });
+  assert.equal(idempotent.status, 200);
+});
+
+test('unknown API keys cannot allocate tenant recorders or evict a real user at capacity', {timeout: 30000}, async t => {
+  const stub = await startObservatoryStub(t);
+  const service = await startRemote(t, {
+    upstream: stub.origin,
+    env: {REMOTE_FILTER_SUB2API_ADMIN_KEY: stub.adminKey, REMOTE_FILTER_MAX_TENANT_RECORDERS: '1',
+      REMOTE_FILTER_LOGIN_PER_MINUTE: '100', REMOTE_FILTER_GLOBAL_LOGIN_PER_MINUTE: '500'}
+  });
+  await waitForMapping(service);
+  const aliceKey = stub.keysByUser[2][0].key;
+  const login = await loginJson(service, 'alice', 'alice-pass-test-123');
+  const cookie = cookiePair(login.headers);
+  assert.ok(cookie);
+  const send = authorization => requestRaw(service.origin, '/v1/responses', {
+    headers: {authorization: 'Bearer ' + authorization, 'content-type': 'application/json'},
+    body: {model: 'gpt-tenant-capacity', stream: true, input: [{role: 'user', content: 'capacity'}]}
+  });
+  assert.equal((await send(aliceKey)).status, 200);
+  await waitFor(async () => {
+    const snapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+      method: 'GET', headers: {cookie}
+    });
+    return snapshot.json?.snapshot?.totals?.requests === 1;
+  });
+
+  for (let index = 0; index < 20; index++) {
+    const fake = await send('sk-fake-key-' + String(index).padStart(4, '0'));
+    assert.equal(fake.status, 200);
+  }
+  await waitFor(async () => {
+    const health = await requestRaw(service.origin, '/__remote_filter__/health', {method: 'GET'});
+    return health.json?.recorder?.totals?.requests === 21;
+  });
+  const snapshot = await requestRaw(service.origin, '/__remote_filter__/ui/snapshot', {
+    method: 'GET', headers: {cookie}
+  });
+  assert.equal(snapshot.status, 200);
+  assert.equal(snapshot.json.snapshot.totals.requests, 1, 'alice recorder must survive the fake-key flood');
+  assert.equal(snapshot.json.snapshot.recent[0].caller.label, 'alice (alice@example.test)');
+  assert.equal(snapshot.text.includes('sk-fake-key'), false);
+  const health = await requestRaw(service.origin, '/__remote_filter__/health', {method: 'GET'});
+  assert.equal(health.json.auth.tenantRecorders, 1);
+  assert.equal(health.json.recorder.totals.requests, 21);
+  assert.equal(health.text.includes('sk-fake-key'), false);
 });
 
 test('stateful previous_response_id/conversation/encrypted-compaction requests bypass history filtering and reach upstream unchanged', {timeout: 30000}, async t => {

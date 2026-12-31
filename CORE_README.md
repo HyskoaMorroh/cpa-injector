@@ -99,37 +99,82 @@ Key remote properties:
 
 ### Remote observatory
 
-Setting `REMOTE_FILTER_DASHBOARD_TOKEN` (16-256 URL-safe characters) enables a
-read-only remote observatory at `/__remote_filter__/ui`. When the variable is
-empty, every UI path remains 404. The Nginx entry point should expose only
-`/__remote_filter__/ui`, `/__remote_filter__/ui/login`,
+The read-only remote observatory at `/__remote_filter__/ui` is always served so
+users can sign in; it no longer requires `REMOTE_FILTER_DASHBOARD_TOKEN` to
+exist. The Nginx entry point should expose only `/__remote_filter__/ui`,
+`/__remote_filter__/ui/login`, `/__remote_filter__/ui/login/2fa`,
 `/__remote_filter__/ui/logout`, `/__remote_filter__/ui/session`,
 `/__remote_filter__/ui/stream` and `/__remote_filter__/ui/snapshot`; health,
 metrics and all other `/__remote_filter__/*` paths stay loopback/private.
+`aci.chiangma.com` uses the same login flow and must not inject an operator
+token.
 
-- Authentication: `POST /ui/login` with `Content-Type: application/json` and
-  `{"token":"..."}` compares the token in constant time and sets an `HttpOnly`,
-  `SameSite=Strict`, path-scoped cookie (browser `Max-Age` 12 hours; `Secure`
-  when the request is HTTPS directly or `X-Forwarded-Proto: https`). When
-  `NODE_ENV=production`, login over non-HTTPS is rejected with
-  `https_required`; Nginx must forward `X-Forwarded-Proto`. The token is never
-  returned to JavaScript or persisted in browser storage. A URL fragment
-  (`#token`) is consumed once, validated and removed from browser history.
-  `Authorization: Bearer <token>` is supported for read-only automation.
-  Query-string tokens are intentionally rejected. Browser login/logout with
-  foreign `Origin`/`Sec-Fetch-Site` metadata are rejected. `POST /ui/logout`
-  clears the browser cookie.
-- Expiry/revocation boundary: the 12-hour period and logout are enforced by the
-  browser cookie, not by a server-side session registry. A copied cookie can
-  be replayed until it is replaced, and an already-open SSE stream is not
-  revalidated per tick. To revoke dashboard access (and all existing streams),
-  rotate `REMOTE_FILTER_DASHBOARD_TOKEN` and restart the container. Login
-  bodies are limited to 4 KiB by the filter (8 KiB by the provided Nginx
-  entry); login itself is not rate-limited beyond the high-entropy token.
-- Data access: `/ui/session` checks the session; `/ui/snapshot` and `/ui/stream`
-  require it. The HTML page itself contains no runtime data and sends
-  `Content-Security-Policy` (`connect-src 'self'`, `frame-ancestors 'none'`),
-  `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+- Authentication: the native login form asks for a Sub2API **email or username
+  plus password**. Usernames are resolved case-insensitively to the canonical
+  e-mail through the server-side admin directory; Sub2API's
+  `POST /api/v1/auth/login` verifies the password. Accounts with TOTP enabled
+  continue to a server-side six-digit challenge (`/ui/login/2fa`). The browser
+  receives only an opaque `HttpOnly`, `SameSite=Strict`, path-scoped session
+  cookie (`Max-Age` 12 hours by default; `Secure` with HTTPS). Sessions live in
+  a server-side registry, expire, and are revoked by `POST /ui/logout`, which
+  also closes that session's SSE streams. Passwords, Sub2API access/refresh
+  tokens, TOTP temp tokens and raw API keys are never returned to the browser,
+  logged or written to disk. Login uses a native form (with
+  `autocomplete="username"` / `current-password`) so browsers can save the
+  password; JSON clients are also accepted. Browser login/logout with foreign
+  `Origin`/`Sec-Fetch-Site` metadata are rejected. Login attempts are limited
+  per real client IP (forwarded from trusted Nginx `X-Real-IP`) and globally;
+  when `NODE_ENV=production`, non-HTTPS login is rejected with
+  `https_required`. Login bodies are limited to 8 KiB. This adapter does not
+  solve a Sub2API login CAPTCHA; both current sites have CAPTCHA disabled, and
+  it must stay disabled for this password flow.
+- Environment and mapping: `REMOTE_FILTER_SUB2API_ADMIN_KEY` is the server-side
+  Sub2API admin key used to list users and their API keys. Each raw key is
+  immediately hashed into the same opaque tenant ID used by the proxy and is
+  never stored; the admin key itself is never sent to browsers or logged. The
+  mapping refreshes periodically (`REMOTE_FILTER_DIRECTORY_REFRESH_MS`, 60s)
+  and retains the previous complete mapping if a refresh fails. Duplicate keys
+  across different users are treated as ambiguous and excluded from every own
+  view. Without the admin key, email/password login still works through
+  Sub2API, but username resolution and personal views are unavailable.
+  `REMOTE_FILTER_DASHBOARD_TOKEN` remains only as an optional operator/automation
+  `Authorization: Bearer` credential; it is not accepted as a browser password
+  or cookie, and query-string tokens are rejected.
+- Data isolation and scopes: every proxied request is attributed to its opaque
+  tenant ID and recorded both globally and in that tenant's own recorder.
+  `/ui/snapshot` and `/ui/stream` require a session (or operator bearer) and
+  accept `?scope=own|all`. Ordinary users are restricted to `own`; requesting
+  `all` is rejected with `scope_forbidden`, and `userId`/user query parameters
+  are ignored. An own payload is a strict merge of only that user's tenant
+  recorders and contains no global `stats`, guard configuration, observer
+  evidence, upstream address or other users' rows. Administrators default to
+  `all` and may switch to `own`; `all` returns the global recorder, observer and
+  guard data, with each recent/active row labeled by Sub2API username/e-mail and
+  key name. Anonymous calls and unknown keys are visible only in `all`.
+  Historical requests recorded before this feature carry no tenant attribution;
+  they remain in `all` labeled as unassigned and are never included in an own
+  view. Per-tenant recorders are persisted in `tenant-metrics.json` using only
+  opaque tenant hashes, owner user IDs, request IDs and the Recorder's safe
+  fields (never e-mails, raw keys or bodies).
+- Revocation and ownership hardening: browser sessions are revalidated against
+  the current directory on every request and on each SSE tick. A demoted,
+  disabled or deleted account loses `all`, is logged out when it disappears,
+  and loses its streams; admin-all requires a fresh successful mapping and a
+  currently active admin account. If the directory is unconfigured or stale,
+  browser sessions fall back to `own` only (the operator bearer token still has
+  all). Only keys currently mapped by the directory allocate tenant recorders,
+  so unknown/fake API keys cannot evict real users' recorders. When a mapped
+  key changes owner, its old tenant recorder and request labels are purged (and
+  persisted owner metadata prevents inheriting old history after a restart);
+  key-ownership changes take effect on the next successful directory refresh
+  (normally within 60 seconds). Request IDs continue after the highest hydrated
+  recent ID, so a restart never reuses an ID that an older caller label points
+  to. Per-challenge TOTP attempts are atomically capped at five.
+- Data access: the HTML page itself contains no runtime data and sends
+  `Content-Security-Policy` (`connect-src 'self'`, `form-action 'self'`,
+  `frame-ancestors 'none'`), `X-Frame-Options: DENY` and
+  `Cache-Control: no-store`. The login page no longer reads URL fragments,
+  `localStorage` or query-string tokens.
 - The page is read-only: no stop, restart, state-edit or local control-plane
   actions exist. Runtime totals/guard configuration come from the in-memory
   recorder and live guard; learned evidence comes from the persistent

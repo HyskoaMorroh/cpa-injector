@@ -351,6 +351,9 @@ module.exports = `<!doctype html>
     var d = new Date(minute * 60000);
     return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
   }
+  // The remote observatory enables this and supplies a caller label on each
+  // request row; the local dashboard keeps its historical table layout.
+  var SHOW_CALLER = false;
 
   function render(snapshot, state) {
     var t = snapshot.totals;
@@ -795,7 +798,8 @@ module.exports = `<!doctype html>
     var query = (el('reqSearch')?.value || '').trim().toLowerCase();
     var outcome = el('reqOutcome')?.value || '';
     var filtered = recent.filter(function (r) {
-      var matchesQuery = !query || [r.id, r.model, r.filterRoute].concat(r.codes || []).join(' ').toLowerCase().includes(query);
+      var matchesQuery = !query || [r.id, r.model, r.filterRoute, r.caller && r.caller.label, r.caller && r.caller.keyName]
+        .concat(r.codes || []).join(' ').toLowerCase().includes(query);
       return matchesQuery && (!outcome || r.outcome === outcome);
     });
     var rows = filtered.slice().reverse().map(function (r) {
@@ -859,10 +863,17 @@ module.exports = `<!doctype html>
       if (r.recovered) notes.push('重试后成功');
       function note(value) { return value ? '<span class="req-note">' + esc(value) + '</span>' : ''; }
       var windowNote = ctx.turns != null || ctx.inputItems != null ? num(ctx.turns) + ' 轮 · ' + num(ctx.inputItems) + ' 项' : '';
+      var callerCell = '';
+      if (SHOW_CALLER) {
+        var caller = r.caller || {};
+        callerCell = '<td data-name="调用者">' + esc(caller.label || '—') +
+          note(caller.keyName || '') + '</td>';
+      }
       var detail = '阶段: ' + (r.phase || (r.outcome ? 'done' : 'unknown')) + '\\n状态: ' + (r.status || '-') + '\\n错误: ' + (errors || '-') + '\\n重试: ' + retryNote;
       if (ctx.originalBytes != null) detail += '\\n原始输入 ' + num(ctx.originalBytes) + ' B · 首发 ' + num(r.requestBytes) + ' B · 实发输入项 ' + num(ctx.sentItems);
       detail += '\\n窗口请求 ' + num(ctx.windowRequests) + ' · 轮次预警 ' + num(ctx.turnLimit) + ' · 输入预警 ' + num(ctx.inputItemLimit);
       return '<tr title="' + esc(detail) + '"><td data-name="#" class="mono">' + esc(r.id) + '</td><td data-name="时间">' + fmtClock(new Date(r.startTs).toISOString()) + '</td>' +
+        callerCell +
         '<td data-name="模型" class="mono">' + esc(r.model || '-') + note(route + (ctx.channelObserved ? ' · 已识别渠道' : '')) + '</td>' +
         '<td data-name="结果"><span class="badge ' + badge[1] + '">' + esc(badge[0]) + '</span></td>' +
         '<td data-name="耗时" class="num">' + fmtSec(r.durationMs) + '</td><td data-name="首包" class="num">' + fmtSec(r.ttfbMs) + '</td>' +
@@ -870,7 +881,7 @@ module.exports = `<!doctype html>
         '<td data-name="预算" class="num">' + esc(budget) + '</td><td data-name="用量（入 / 出）" class="num usage">' +
         (usage ? num(usage.input) + ' / ' + num(usage.output) : '—') + note(reason != null ? '含推理 ' + num(reason) : '') + note(windowNote) + '</td></tr>';
     });
-    el('reqRows').innerHTML = rows.join('') || '<tr><td colspan="10" class="empty">没有匹配的请求</td></tr>';
+    el('reqRows').innerHTML = rows.join('') || '<tr><td colspan="' + (SHOW_CALLER ? 11 : 10) + '" class="empty">没有匹配的请求</td></tr>';
   }
 
   var authRecoveryAttempts = 0;

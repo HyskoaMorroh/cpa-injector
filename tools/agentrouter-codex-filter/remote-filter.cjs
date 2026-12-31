@@ -18,12 +18,19 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const {createHash, randomBytes, timingSafeEqual} = require('node:crypto');
+const net = require('node:net');
+const {randomBytes} = require('node:crypto');
 const {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, makeProxy} = require('./proxy.cjs');
 const {loadCompression, loadSummaryPromptDefaults} = require('./compression.cjs');
 const {SessionAffinityStore, ContextWindowStore, normalizeContextGuardOptions} = require('./context-guard.cjs');
 const {mergeLearnedContextGuardConfig} = require('./filter.cjs');
 const {Recorder} = require('./metrics.cjs');
+const {
+  DashboardAuth, CHALLENGE_COOKIE, DEFAULT_SESSION_SECONDS,
+  buildSessionCookie, buildChallengeCookie, readCookie
+} = require('./dashboard-auth.cjs');
+const {Sub2apiDirectory, tenantIdForKey} = require('./sub2api-directory.cjs');
+const {TenantRecorderRouter} = require('./tenant-metrics.cjs');
 const DASHBOARD_HTML = require('./dashboard.cjs');
 const {atomicWrite} = require('./config.cjs');
 
@@ -33,24 +40,23 @@ const HEALTH_ROUTE = REMOTE_PREFIX + '/health';
 const METRICS_ROUTE = REMOTE_PREFIX + '/metrics';
 const UI_ROUTE = REMOTE_PREFIX + '/ui';
 const UI_LOGIN_ROUTE = UI_ROUTE + '/login';
+const UI_LOGIN_2FA_ROUTE = UI_ROUTE + '/login/2fa';
 const UI_LOGOUT_ROUTE = UI_ROUTE + '/logout';
 const UI_SESSION_ROUTE = UI_ROUTE + '/session';
 const UI_STREAM_ROUTE = UI_ROUTE + '/stream';
 const UI_SNAPSHOT_ROUTE = UI_ROUTE + '/snapshot';
-const DASHBOARD_COOKIE = 'cpa_remote_dashboard';
-const DASHBOARD_COOKIE_PATH = REMOTE_PREFIX + '/';
-const DASHBOARD_SESSION_SECONDS = 12 * 60 * 60;
+const DASHBOARD_SESSION_SECONDS = DEFAULT_SESSION_SECONDS;
 const MAX_UI_STREAMS = 8;
 const UI_STREAM_DRAIN_TIMEOUT_MS = 20000;
 const MAX_UI_OBSERVER_CHANNELS = 50;
-const TENANT_SALT = 'cpa-remote-tenant-v1';
+const MAX_LOGIN_BODY_BYTES = 8192;
 const UI_HTML_HEADERS = {
   'content-type': 'text/html; charset=utf-8',
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'no-referrer',
-  'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 };
 
 const DEFAULT_PORT = 8080;
@@ -177,30 +183,6 @@ function validateRemoteUpstream(value) {
   return url.origin;
 }
 
-function dashboardTokenMatches(given, expected) {
-  if (typeof given !== 'string' || typeof expected !== 'string' || !given || !expected) return false;
-  const left = createHash('sha256').update(given).digest();
-  const right = createHash('sha256').update(expected).digest();
-  return timingSafeEqual(left, right);
-}
-
-function requestDashboardToken(req) {
-  const headers = req?.headers || {};
-  const cookie = String(headers.cookie || '');
-  for (const part of cookie.split(';')) {
-    const at = part.indexOf('=');
-    if (at < 0 || part.slice(0, at).trim() !== DASHBOARD_COOKIE) continue;
-    let value = part.slice(at + 1).trim();
-    try { value = decodeURIComponent(value); } catch {}
-    if (value) return value;
-  }
-  const bearer = /^Bearer[ \t]+(.+)$/i.exec(String(headers.authorization || '').trim());
-  if (bearer && bearer[1].trim()) return bearer[1].trim();
-  // Query-string tokens are intentionally not accepted for the remote
-  // dashboard: they leak through history, referrers and access logs.
-  return '';
-}
-
 function isHttpsDashboardRequest(req) {
   const forwarded = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   return forwarded === 'https' || req?.socket?.encrypted === true;
@@ -218,18 +200,15 @@ function isSameOriginDashboardRequest(req) {
   }
 }
 
-function dashboardCookie(req, token, {clear = false} = {}) {
-  const attributes = ['Path=' + DASHBOARD_COOKIE_PATH, 'HttpOnly', 'SameSite=Strict',
-    'Max-Age=' + (clear ? 0 : DASHBOARD_SESSION_SECONDS)];
-  if (isHttpsDashboardRequest(req)) attributes.push('Secure');
-  return DASHBOARD_COOKIE + '=' + (clear ? '' : encodeURIComponent(token)) + '; ' + attributes.join('; ');
-}
-
-function readDashboardJson(req, limit = 4096) {
+// Accept both a native HTML form (so password managers can save credentials)
+// and JSON (for scripted clients). Only the small login payloads use this.
+function readDashboardBody(req, limit = MAX_LOGIN_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    const contentType = String(req?.headers?.['content-type'] || '').toLowerCase();
-    if (!contentType.startsWith('application/json')) {
-      reject(Object.assign(new Error('Use application/json for the dashboard login request.'),
+    const contentType = String(req?.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const isJson = contentType === 'application/json';
+    const isForm = contentType === 'application/x-www-form-urlencoded';
+    if (!isJson && !isForm) {
+      reject(Object.assign(new Error('Use application/json or application/x-www-form-urlencoded for the dashboard login request.'),
         {status: 415, code: 'unsupported_media_type'}));
       return;
     }
@@ -257,10 +236,29 @@ function readDashboardJson(req, limit = 4096) {
       if (settled) return;
       try {
         const text = Buffer.concat(chunks).toString('utf8');
+        let data = {};
+        if (isJson) {
+          const parsed = text ? JSON.parse(text) : {};
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            fail(400, 'invalid_json', 'Dashboard login body must be a JSON object.');
+            return;
+          }
+          data = parsed;
+        } else {
+          const params = new URLSearchParams(text);
+          let fields = 0;
+          for (const [key, value] of params) {
+            if (++fields > 32) {
+              fail(400, 'invalid_form', 'Dashboard login form has too many fields.');
+              return;
+            }
+            if (!Object.hasOwn(data, key)) data[key] = value;
+          }
+        }
         settled = true;
-        resolve(text ? JSON.parse(text) : {});
+        resolve({data, format: isForm ? 'form' : 'json'});
       } catch {
-        fail(400, 'invalid_json', 'Dashboard login body is not valid JSON.');
+        fail(400, isJson ? 'invalid_json' : 'invalid_form', 'Dashboard login body could not be parsed.');
       }
     });
     req.on('error', error => {
@@ -300,132 +298,248 @@ function remoteDashboardHtml() {
   if (!html.includes(localRenderCall)) fail('renderLocalTurns call');
   html = html.replace(localRenderCall, '');
 
+  const loginMarkup = `  <div id="login" style="display:none">
+  <h1>Codex 远程过滤观测台</h1>
+  <p class="hint">使用 <b>Sub2API 邮箱或用户名 + 密码</b> 登录。普通用户只能查看自己的调用数据；管理员可切换“仅自己 / 全部”。</p>
+  <p class="hint" id="loginMessage" style="min-height:20px"></p>
+  <form id="loginForm" method="post" action="/__remote_filter__/ui/login" autocomplete="on">
+    <input type="hidden" id="loginNext" name="next" value="/__remote_filter__/ui">
+    <label class="login-label" for="identifier">Sub2API 邮箱或用户名</label>
+    <input id="identifier" name="identifier" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="邮箱或用户名" autofocus required>
+    <label class="login-label" for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Sub2API 密码" required>
+    <button id="go" type="submit">登录</button>
+  </form>
+  <form id="totpForm" method="post" action="/__remote_filter__/ui/login/2fa" autocomplete="off" style="display:none">
+    <input type="hidden" id="totpNext" name="next" value="/__remote_filter__/ui">
+    <p class="hint" id="totpMessage">该账号已启用两步验证，请输入验证器中的 6 位动态码。</p>
+    <label class="login-label" for="totp_code">两步验证码</label>
+    <input id="totp_code" name="totp_code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="6 位验证码" required>
+    <button id="totpGo" type="submit">验证并登录</button>
+  </form>
+  <p class="hint">密码只用于向同源的 Sub2API 验证，观测台不保存密码；浏览器可按提示保存密码。</p>
+  </div>
+`;
+  cut('<div id="login" style="display:none">', '<div id="app" style="display:none">', loginMarkup);
+
   const earlyAuth = `  var latestRecent = [];
-  var hashToken = '';
-  // Token is never persisted in browser storage. The URL fragment is consumed
-  // once, validated by the server, then removed from browser history.
-  if (location.hash.length > 1) {
-    try { hashToken = decodeURIComponent(location.hash.slice(1)); } catch (_) { hashToken = ''; }
+  var LOGIN_ERRORS = {
+    invalid_credentials: '邮箱/用户名或密码不正确。',
+    invalid_request: '请输入完整的邮箱/用户名和密码。',
+    auth_unavailable: '登录服务暂时不可用，请稍后重试。',
+    rate_limited: '尝试过于频繁，请稍后再试。',
+    invalid_2fa: '两步验证码不正确，请重新输入。',
+    challenge_expired: '两步验证已过期，请重新输入密码登录。',
+    directory_unavailable: '暂时无法确定账号，请稍后重试或改用邮箱登录。'
+  };
+  var currentScope = 'own';
+  var sessionPayload = null;
+  function byId(id) { return document.getElementById(id); }
+  function queryParam(name) {
+    try { return new URLSearchParams(location.search || '').get(name) || ''; } catch (e) { return ''; }
   }
-  if (hashToken && typeof history !== 'undefined') history.replaceState(null, '', location.pathname + location.search);
+  function loginNextPath() {
+    var path = location.pathname || ADMIN + '/ui';
+    if (path !== '/' && path !== ADMIN + '/ui' && path !== ADMIN + '/ui/') path = ADMIN + '/ui';
+    var scope = queryParam('scope');
+    return path + (scope === 'own' || scope === 'all' ? '?scope=' + encodeURIComponent(scope) : '');
+  }
+  function setNextFields() {
+    var next = loginNextPath();
+    var loginNext = byId('loginNext'), totpNext = byId('totpNext');
+    if (loginNext) loginNext.value = next;
+    if (totpNext) totpNext.value = next;
+  }
   function showApp() {
-    document.getElementById('login').style.display = 'none';
-    document.getElementById('app').style.display = 'block';
+    byId('login').style.display = 'none';
+    byId('app').style.display = 'block';
   }
-  function showLogin(message) {
-    document.getElementById('login').style.display = 'block';
-    document.getElementById('app').style.display = 'none';
-    var note = document.getElementById('loginMessage');
+  function showLogin(message, twoFactor) {
+    byId('login').style.display = 'block';
+    byId('app').style.display = 'none';
+    var passwordForm = byId('loginForm'), totpForm = byId('totpForm');
+    if (passwordForm) passwordForm.style.display = twoFactor ? 'none' : 'block';
+    if (totpForm) totpForm.style.display = twoFactor ? 'block' : 'none';
+    var note = byId('loginMessage');
     if (note) note.textContent = message || '';
+    setNextFields();
+    try { (twoFactor ? byId('totp_code') : byId('identifier')).focus(); } catch (e) {}
   }
-  function sessionValid() {
-    return fetch(ADMIN + '/ui/session', {cache:'no-store',mode:'same-origin',credentials:'same-origin'}).then(function (response) {
-      if (response.status === 401 || response.status === 403) return false;
-      if (!response.ok) throw new Error('session check failed');
-      return true;
-    });
-  }
-  function remoteLogin(value) {
-    return fetch(ADMIN + '/ui/login', {
-      method:'POST', cache:'no-store', mode:'same-origin', credentials:'same-origin',
-      headers:{'content-type':'application/json'}, body: JSON.stringify({token:value})
-    }).then(function (response) {
-      if (response.status === 401 || response.status === 403) throw new Error('访问令牌无效。');
-      if (response.status === 429) throw new Error('尝试过于频繁，请稍后再试。');
-      if (!response.ok) throw new Error('登录失败（HTTP ' + response.status + '）。');
-      return true;
-    }, function () { throw new Error('无法连接远程过滤器。'); });
-  }
-  function manualLogin(message) {
-    showLogin(message || '请输入访问令牌；令牌不会保存在浏览器本地存储中。');
-    var input = document.getElementById('token');
-    var button = document.getElementById('go');
-    input.value = '';
-    button.disabled = false;
-    button.onclick = function () {
-      var value = input.value.trim();
-      if (!value) return;
-      button.disabled = true;
-      remoteLogin(value).then(function () {
-        input.value = '';
-        showApp();
-        authRecoveryAttempts = 0;
-        connect();
-      }).catch(function (error) {
-        button.disabled = false;
-        showLogin(error && error.message || '访问令牌无效。');
+  function loadSession(requestedScope) {
+    var scope = requestedScope === undefined ? queryParam('scope') : requestedScope;
+    var suffix = scope ? '?scope=' + encodeURIComponent(scope) : '';
+    return fetch(ADMIN + '/ui/session' + suffix, {cache:'no-store',mode:'same-origin',credentials:'same-origin'})
+      .then(function (response) {
+        if ((response.status === 400 || response.status === 403) && scope) return loadSession('');
+        if (!response.ok) throw new Error('session check failed');
+        return response.json();
       });
-    };
-    try { input.focus(); } catch (e) {}
   }
 `;
   cut("  var token = '';", '  var el = function (id) { return document.getElementById(id); };', earlyAuth);
 
   const lateAuth = `  var authRecoveryAttempts = 0;
   var remoteSource = null;
+  function markScopeButtons() {
+    [['scopeOwn','own'], ['scopeAll','all']].forEach(function (pair) {
+      var button = byId(pair[0]);
+      if (button) button.className = 'scope-btn' + (pair[1] === currentScope ? ' active' : '');
+    });
+  }
+  function switchScope(scope) {
+    var params = new URLSearchParams(location.search || '');
+    params.delete('login_error');
+    params.delete('login_challenge');
+    params.set('scope', scope);
+    var target = (location.pathname || ADMIN + '/ui') + '?' + params.toString();
+    if (typeof location.assign === 'function') location.assign(target);
+    else location.href = target;
+  }
+  function start(session) {
+    sessionPayload = session;
+    var scopes = Array.isArray(session.availableScopes) && session.availableScopes.length ? session.availableScopes : ['own'];
+    currentScope = scopes.indexOf(session.scope) >= 0 ? session.scope : scopes[0];
+    if (document.body) document.body.className = currentScope === 'own' ? 'remote-own-scope' : '';
+    var viewer = session.viewer || {};
+    var viewerChip = byId('viewerChip'), viewerName = byId('viewerName');
+    if (viewerName) viewerName.textContent = viewer.displayName || viewer.email || '已登录';
+    if (viewerChip) viewerChip.style.display = 'inline-flex';
+    var switcher = byId('scopeSwitch');
+    if (switcher) switcher.style.display = scopes.length > 1 ? 'inline-flex' : 'none';
+    markScopeButtons();
+    var notice = byId('scopeNotice'), noticeText = byId('scopeNoticeText');
+    if (currentScope === 'own') {
+      var mapping = session.mapping || {};
+      var text = '当前仅显示你自己的调用数据（按 Sub2API 账号名下 API Key 归属）。';
+      if (mapping.keyCount === 0) {
+        text += ' 未找到属于你的 API Key：请确认调用时使用的是本账号创建的 Key。';
+      } else if (mapping.ready === false || mapping.status === 'syncing' || mapping.status === 'degraded') {
+        text += ' 用户与 Key 映射正在同步，稍后会自动更新。';
+      }
+      text += ' 功能上线前的历史请求无法按用户拆分，不计入个人视图。';
+      if (noticeText) noticeText.textContent = text;
+      if (notice) notice.style.display = 'block';
+    } else if (notice) {
+      notice.style.display = 'none';
+    }
+    showApp();
+    authRecoveryAttempts = 0;
+    connect();
+  }
   function connect() {
     if (remoteSource) { try { remoteSource.close(); } catch (e) {} }
-    var source = new EventSource(ADMIN + '/ui/stream');
+    var source = new EventSource(ADMIN + '/ui/stream?scope=' + encodeURIComponent(currentScope));
     remoteSource = source;
     source.addEventListener('snapshot', function (event) {
+      if (remoteSource !== source) return;
       authRecoveryAttempts = 0;
       var payload = JSON.parse(event.data);
-      el('connDot').className = 'dot live';
-      el('connText').textContent = '实时';
+      byId('connDot').className = 'dot live';
+      byId('connText').textContent = '实时';
       render(payload.snapshot, payload.state);
     });
     source.onerror = function () {
       if (remoteSource !== source) return;
-      el('connDot').className = 'dot down';
-      el('connText').textContent = '检查会话…';
+      byId('connDot').className = 'dot down';
+      byId('connText').textContent = '检查会话…';
       source.close();
       remoteSource = null;
       authRecoveryAttempts++;
-      sessionValid().then(function (valid) {
-        if (!valid) { manualLogin('会话已失效，请重新输入访问令牌。'); return; }
+      loadSession().then(function (session) {
+        if (!session.authenticated) {
+          showLogin(session.requires2fa ? '请输入两步验证码。' : '会话已失效，请重新登录。', !!session.requires2fa);
+          return;
+        }
+        var scopes = Array.isArray(session.availableScopes) ? session.availableScopes : ['own'];
+        if (session.scope !== currentScope || scopes.indexOf(currentScope) < 0) {
+          // Role demotion or a tampered scope can shrink the allowed view while
+          // the stream is open. Re-enter the app with the server's scope rather
+          // than reconnecting forever with a forbidden scope.
+          start(session);
+          return;
+        }
         retryConnection();
       }).catch(function () { retryConnection(); });
     };
   }
   function retryConnection() {
     var wait = Math.min(30000, 1000 * Math.pow(2, Math.min(5, Math.max(0, authRecoveryAttempts - 1))));
-    el('connText').textContent = '连接断开，' + (wait / 1000) + ' 秒后重试';
-    setTimeout(connect, wait);
+    byId('connText').textContent = '连接断开，' + (wait / 1000) + ' 秒后重试';
+    setTimeout(function () { if (sessionPayload) connect(); }, wait);
   }
-  var logoutButton = el('remoteLogout');
+  var logoutButton = byId('remoteLogout');
   if (logoutButton) logoutButton.addEventListener('click', function () {
+    logoutButton.disabled = true;
     fetch(ADMIN + '/ui/logout', {method:'POST', mode:'same-origin', credentials:'same-origin', cache:'no-store'})
-      .catch(function () {}).then(function () { location.reload(); });
+      .catch(function () {}).then(function () { location.href = location.pathname || ADMIN + '/ui'; });
   });
-  if (hashToken) {
-    remoteLogin(hashToken).then(function () {
-      hashToken = '';
-      showApp();
-      connect();
-    }).catch(function (error) {
-      hashToken = '';
-      manualLogin((error && error.message) || '访问令牌无效。');
+  [['scopeOwn','own'], ['scopeAll','all']].forEach(function (pair) {
+    var button = byId(pair[0]);
+    if (button) button.addEventListener('click', function () {
+      if (pair[1] !== currentScope) switchScope(pair[1]);
     });
-  } else if (typeof fetch === 'function') {
-    sessionValid().then(function (valid) {
-      if (valid) { showApp(); connect(); }
-      else manualLogin('');
-    }).catch(function () { manualLogin('无法连接远程过滤器，请稍后重试。'); });
+  });
+  setNextFields();
+  var loginErrorCode = queryParam('login_error');
+  var loginErrorMessage = loginErrorCode ? (LOGIN_ERRORS[loginErrorCode] || '登录失败，请重试。') : '';
+  if (typeof fetch === 'function') {
+    loadSession().then(function (session) {
+      if (session.authenticated) { start(session); return; }
+      if (session.requires2fa) {
+        showLogin(loginErrorMessage || '该账号已启用两步验证，请输入验证器中的 6 位动态码。', true);
+        return;
+      }
+      showLogin(loginErrorMessage || '请使用 Sub2API 邮箱或用户名和密码登录。', false);
+    }).catch(function () {
+      showLogin(loginErrorMessage || '无法连接远程过滤器，请稍后重试。', false);
+    });
   } else {
-    manualLogin('当前浏览器无法检查会话，请重新登录。');
+    showLogin(loginErrorMessage || '当前浏览器无法检查会话，请重新登录。', false);
   }
 `;
   cut('  var authRecoveryAttempts = 0;', "  ['reqSearch', 'reqOutcome'].forEach(function (id) {", lateAuth);
 
+  const remoteCss = `  #login { text-align:left; max-width:460px; }
+  #login h1 { text-align:center; }
+  #login > .hint { text-align:center; }
+  #login form { margin-top: 14px; text-align: left; }
+  #login .login-label { display:block; font-size:12px; color:var(--muted); margin: 10px 0 0; }
+  #login input { margin: 6px 0 10px; }
+  #login button { width: 100%; margin-top: 4px; }
+  #login button:disabled { opacity: .6; cursor: default; }
+  #login #totpMessage { margin-bottom: 4px; }
+  .scope-btn { border:1px solid var(--border); background:transparent; color:var(--muted); border-radius:999px; padding:1px 9px; font-size:12px; cursor:pointer; }
+  .scope-btn.active { background:var(--accent); color:#08101f; border-color:var(--accent); font-weight:600; }
+  #scopeNotice { border-color: rgba(110,168,254,.35); background: rgba(110,168,254,.06); display:none; }
+  #scopeNotice h2 { color: var(--accent); }
+  body.remote-own-scope #guardCard, body.remote-own-scope #observerCard,
+  body.remote-own-scope #guardChip, body.remote-own-scope #upstreamChip { display:none!important; }
+`;
+  const headerExtra = `<span class="chip" id="viewerChip" style="display:none">用户 <b id="viewerName">-</b></span>
+  <span class="chip" id="scopeSwitch" style="display:none">范围
+    <button id="scopeOwn" type="button" class="scope-btn">仅自己</button>
+    <button id="scopeAll" type="button" class="scope-btn">全部</button>
+  </span>
+  <button id="remoteLogout" type="button" style="border:1px solid var(--border);background:var(--card);color:var(--muted);padding:3px 10px;border-radius:999px;font-size:12px;cursor:pointer">退出登录</button>
+</header>`;
+  const scopeNotice = `  <div class="card" id="scopeNotice">
+    <h2>数据范围</h2>
+    <div class="hint" id="scopeNoticeText"></div>
+  </div>
+  <div class="card">
+    <h2>今日事件总览（服务器日期）</h2>`;
   return html
     .split('/__codex_filter__').join('/__remote_filter__')
     .split('Codex 过滤观测台').join('Codex 远程过滤观测台')
-    .split('本页数据仅限本机访问。观测台会优先自动读取本机认证信息；自动连接失败时，检查过滤器服务状态并重新运行 <b>node filter.cjs ui</b>。')
-    .join('远程过滤器观测台。请输入访问令牌；在 URL 末尾加上 #令牌 可自动登录本页。')
+    .replace('</style>', remoteCss + '</style>')
     .split('今日事件总览（本机日期）').join('今日事件总览（服务器日期）')
-    .replace('placeholder="本机访问令牌"', 'placeholder="访问令牌"')
-    .replace('<input id="token"', '<p class="hint" id="loginMessage" style="min-height:20px"></p>\n  <input id="token"')
-    .replace('</header>', '<button id="remoteLogout" type="button" style="border:1px solid var(--border);background:var(--card);color:var(--muted);padding:3px 10px;border-radius:999px;font-size:12px;cursor:pointer">退出登录</button>\n</header>')
+    .replace('<main>\n  <div class="card">\n    <h2>今日事件总览（服务器日期）</h2>', '<main>\n' + scopeNotice)
+    .replace('<span class="chip">上下文守卫 <b id="guardHead">-</b></span>', '<span class="chip" id="guardChip">上下文守卫 <b id="guardHead">-</b></span>')
+    .replace('<span class="chip">上游 <b id="upstream" class="mono">-</b></span>', '<span class="chip" id="upstreamChip">上游 <b id="upstream" class="mono">-</b></span>')
+    .replace('</header>', headerExtra)
+    .replace('var SHOW_CALLER = false;', 'var SHOW_CALLER = true;')
+    .replace('<th>开始时间</th>', '<th>开始时间</th><th>调用者</th>')
+    .replace('placeholder="搜索编号、模型、路径或错误码"', 'placeholder="搜索编号、模型、调用者、路径或错误码"')
     .split('实时学习 · 本机 Codex 日志 → 渠道能力与限额').join('远程学习 · 响应头与持久证据 → 渠道能力与限额')
     .split('只读本机 Codex 会话、CC Switch 日志、过滤器日志与本机已配置的只读 Sub2API 运维接口；不保存提示词、图片、密钥或完整上游正文。')
     .join('只读远程过滤器的持久学习文件与 Sub2API 证据头；不读取本机 Codex/CC Switch 日志，不保存提示词、图片、密钥或完整上游正文。')
@@ -490,7 +604,7 @@ function deriveTenantId(headers = {}) {
   // Requests without a key share one explicitly anonymous scope rather than
   // mixing into keyed tenants (or local unsalted keys).
   if (!key) return 'anonymous';
-  return createHash('sha256').update(TENANT_SALT).update('\0').update(key).digest('hex');
+  return tenantIdForKey(key);
 }
 
 // ---------------------------------------------------------------------------
@@ -707,9 +821,23 @@ function resolveConfig(env = process.env) {
       || !/^[A-Za-z0-9._~-]+$/.test(dashboardToken))) {
     throw new Error('REMOTE_FILTER_DASHBOARD_TOKEN must be 16-256 URL-safe characters when set.');
   }
+  const sub2apiAdminKey = envString(env, 'REMOTE_FILTER_SUB2API_ADMIN_KEY');
+  if (sub2apiAdminKey && (sub2apiAdminKey.length < 8 || sub2apiAdminKey.length > 1024
+      || /[\u0000-\u001f\u007f]/.test(sub2apiAdminKey))) {
+    throw new Error('REMOTE_FILTER_SUB2API_ADMIN_KEY must be 8-1024 characters without control characters when set.');
+  }
+  const directoryRefreshMs = envInteger(env, 'REMOTE_FILTER_DIRECTORY_REFRESH_MS', 60000, {min: 100, max: 3600000});
+  const directoryTimeoutMs = envInteger(env, 'REMOTE_FILTER_DIRECTORY_TIMEOUT_MS', 5000, {min: 100, max: 60000});
+  const maxTenantRecorders = envInteger(env, 'REMOTE_FILTER_MAX_TENANT_RECORDERS', 512, {min: 1, max: 4096});
+  const maxRequestOwners = envInteger(env, 'REMOTE_FILTER_MAX_REQUEST_OWNERS', 4096, {min: 16, max: 100000});
+  const loginPerMinute = envInteger(env, 'REMOTE_FILTER_LOGIN_PER_MINUTE', 12, {min: 1, max: 1000});
+  const globalLoginPerMinute = envInteger(env, 'REMOTE_FILTER_GLOBAL_LOGIN_PER_MINUTE', 120, {min: 1, max: 10000});
+  const sessionSeconds = envInteger(env, 'REMOTE_FILTER_SESSION_SECONDS', DASHBOARD_SESSION_SECONDS, {min: 300, max: 30 * 24 * 60 * 60});
   return {port, host, stateDir, policyPath, upstream, maxBodyBytes, maxActive, spoolThreshold,
     maxSessionEntries, maxWindowEntries, shutdownDrainMs, metricsFlushMs, healthcheckTimeoutMs,
-    overrides, agentrouterModels, dashboardToken};
+    overrides, agentrouterModels, dashboardToken, sub2apiAdminKey, directoryRefreshMs,
+    directoryTimeoutMs, maxTenantRecorders, maxRequestOwners, loginPerMinute,
+    globalLoginPerMinute, sessionSeconds};
 }
 
 function ensureStateDir(stateDir) {
@@ -733,13 +861,15 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     affinity: path.join(config.stateDir, 'session-affinity.json'),
     windows: path.join(config.stateDir, 'context-guard-windows.json'),
     learned: path.join(config.stateDir, 'context-guard-learned.json'),
-    metrics: path.join(config.stateDir, 'metrics.json')
+    metrics: path.join(config.stateDir, 'metrics.json'),
+    tenantMetrics: path.join(config.stateDir, 'tenant-metrics.json')
   };
   const state = {stopping: false, startedAtMs: Date.now()};
   const activeUiStreams = new Set();
+  const sessionStreams = new Map();
   let metricsTimer = null;
-  const recorder = new Recorder();
-  try { recorder.hydrate(JSON.parse(fs.readFileSync(files.metrics, 'utf8'))); } catch {}
+  const globalRecorder = new Recorder();
+  try { globalRecorder.hydrate(JSON.parse(fs.readFileSync(files.metrics, 'utf8'))); } catch {}
 
   // Structured, redacted stdout logging only. No local log files, no bodies,
   // no Authorization/API keys, and no raw tenant identifiers.
@@ -756,6 +886,19 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
       metricsTimer.unref?.();
     }
   };
+  const recorder = new TenantRecorderRouter({
+    globalRecorder,
+    maxTenantRecorders: config.maxTenantRecorders,
+    maxRequestOwners: config.maxRequestOwners,
+    // Only keys the directory currently maps to a Sub2API user get a tenant
+    // recorder. Unknown/fake keys remain visible in admin-all but cannot evict
+    // or poison any real user's recorder.
+    isKnownTenant: tenantId => {
+      try { return directory.lookupTenant(tenantId) !== null; } catch { return false; }
+    },
+    log
+  });
+  try { recorder.hydrate(JSON.parse(fs.readFileSync(files.tenantMetrics, 'utf8'))); } catch {}
   const policyLoader = createRemotePolicyLoader({policyPath: config.policyPath, learnedPath: files.learned, log});
   // Fail fast at startup: invalid or disabled policy must not start a listener.
   policyLoader.loadBase();
@@ -763,9 +906,43 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
   const sessionAffinity = new SessionAffinityStore(files.affinity, {maxEntries: config.maxSessionEntries});
   const contextWindowStore = new ContextWindowStore(files.windows, {maxEntries: config.maxWindowEntries});
   const buildInfo = readBuildInfo(runtimeRoot, env);
+  const directory = new Sub2apiDirectory({
+    upstream: config.upstream,
+    adminKey: config.sub2apiAdminKey,
+    timeoutMs: config.directoryTimeoutMs,
+    refreshIntervalMs: config.directoryRefreshMs,
+    log
+  });
+  const auth = new DashboardAuth({
+    directory,
+    dashboardToken: config.dashboardToken,
+    upstream: config.upstream,
+    sessionSeconds: config.sessionSeconds,
+    loginPerMinute: config.loginPerMinute,
+    globalLoginPerMinute: config.globalLoginPerMinute,
+    log
+  });
+  directory.start();
+  const syncTenantDirectory = () => {
+    let status = null;
+    try { status = directory.describe(); } catch {}
+    if (!status?.ready) return false;
+    let tenantIds = [];
+    let owners = {};
+    try {
+      tenantIds = directory.tenantIds();
+      owners = directory.tenantOwners();
+    } catch {}
+    recorder.markKnownTenants(tenantIds, owners);
+    return true;
+  };
   flushMetrics = () => {
-    try { atomicWrite(files.metrics, JSON.stringify(recorder.toJSON())); }
+    try { atomicWrite(files.metrics, JSON.stringify(globalRecorder.toJSON())); }
     catch (error) { log('metrics-flush-error', {code: error?.code || 'failed'}); }
+    try {
+      syncTenantDirectory();
+      atomicWrite(files.tenantMetrics, JSON.stringify(recorder.serialize()));
+    } catch (error) { log('tenant-metrics-flush-error', {code: error?.code || 'failed'}); }
   };
   // Make sure the promised state file set exists from the start. All writes are
   // atomic renames; stores persist synchronously on every reservation/learning.
@@ -948,12 +1125,62 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     bufferMinTurns: guard.bufferMinTurns, compactionPausedModels: guard.compactionPausedModels,
     compression: guard.compression, turnWindow: guard.turnWindow
   } : null;
-  const dashboardState = stats => {
+  const publicViewer = principal => {
+    if (!principal) return null;
+    if (principal.kind === 'operator') {
+      return {kind: 'operator', isAdmin: true, displayName: '运维令牌', user: null};
+    }
+    return {
+      kind: 'user',
+      isAdmin: principal.isAdmin === true,
+      displayName: principal.displayName,
+      user: {
+        id: principal.user.id,
+        email: principal.user.email,
+        username: principal.user.username,
+        role: principal.user.role
+      }
+    };
+  };
+  const safeDirectoryStatus = () => {
+    try { return directory.describe(); } catch { return null; }
+  };
+  const mappingForScope = (principal, scope) => {
+    const status = safeDirectoryStatus();
+    if (scope === 'all') {
+      return status || {configured: false, status: 'unavailable', ready: false, updatedAt: null,
+        userCount: 0, keyCount: 0, mappedTenantCount: 0, ambiguousTenantCount: 0, error: 'unavailable'};
+    }
+    let keyCount = 0;
+    if (principal?.kind === 'user') {
+      try { keyCount = directory.tenantIdsForUser(principal.user.id).length; } catch {}
+    }
+    return {
+      status: status?.status || 'unavailable',
+      ready: status?.ready === true,
+      updatedAt: status?.updatedAt || null,
+      keyCount,
+      error: status?.error || null
+    };
+  };
+  const dashboardState = (stats, scope, principal) => {
+    if (scope !== 'all') {
+      // The personal view is a strict subset of recorder data. Global core
+      // statistics, learned evidence and guard/observer state are not included
+      // at all, so no other caller's traffic can be inferred from the payload.
+      return {
+        state: state.stopping ? 'stopping' : 'filtering', filterVersion: FILTER_VERSION,
+        startedAt: new Date(state.startedAtMs).toISOString(), scope: 'own',
+        viewer: publicViewer(principal), mapping: mappingForScope(principal, 'own'),
+        contextGuard: null, stats: null, observer: null
+      };
+    }
     let guard = null;
     try { guard = getContextGuardConfig(); } catch {}
     return {
       state: state.stopping ? 'stopping' : 'filtering', filterVersion: FILTER_VERSION,
       upstream: config.upstream, startedAt: new Date(state.startedAtMs).toISOString(),
+      scope: 'all', viewer: publicViewer(principal), mapping: mappingForScope(principal, 'all'),
       contextGuard: dashboardGuard(guard), stats: stats ? {...stats} : null,
       contextGuardWindows: contextWindowStore.entries.size,
       contextGuardWindowLimit: contextWindowStore.maxEntries,
@@ -962,12 +1189,152 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
       observer: remoteObserverState()
     };
   };
-  const dashboardPayload = stats => ({snapshot: recorder.snapshot(), state: dashboardState(stats)});
+  const decorateSnapshot = (snapshot, principal, scope) => {
+    if (scope !== 'all') {
+      // Own rows come only from the logged-in user's tenant recorders. Label
+      // them from the verified session identity instead of the mutable global
+      // request-id map, so a reused/reassigned id can never name another user.
+      const caller = {label: principal?.displayName || '当前用户', keyName: ''};
+      const ownRow = row => ({...row, caller: {...caller}});
+      return {
+        ...snapshot,
+        active: Array.isArray(snapshot.active) ? snapshot.active.map(ownRow) : [],
+        recent: Array.isArray(snapshot.recent) ? snapshot.recent.map(ownRow) : []
+      };
+    }
+    const decorateRow = row => {
+      const tenantId = recorder.requestTenant(row.id);
+      let caller;
+      if (!tenantId) {
+        caller = {label: '未归属（历史或未知）', keyName: ''};
+      } else if (tenantId === 'anonymous') {
+        caller = {label: '匿名调用（未携带 API Key）', keyName: ''};
+      } else {
+        let owner = null;
+        try { owner = directory.lookupTenant(tenantId); } catch {}
+        if (owner) {
+          const label = owner.username ? owner.username + ' (' + owner.email + ')' : owner.email;
+          const keyName = owner.keyName || (owner.keyId != null ? 'Key #' + owner.keyId : '');
+          caller = {label, keyName};
+        } else {
+          caller = {label: '未识别调用者（Key 未映射）', keyName: ''};
+        }
+      }
+      return {...row, caller};
+    };
+    return {
+      ...snapshot,
+      active: Array.isArray(snapshot.active) ? snapshot.active.map(decorateRow) : [],
+      recent: Array.isArray(snapshot.recent) ? snapshot.recent.map(decorateRow) : []
+    };
+  };
+  const ownTenantIds = principal => {
+    if (!principal || principal.kind !== 'user') return [];
+    try { return directory.tenantIdsForUser(principal.user.id); } catch { return []; }
+  };
+  const dashboardPayload = (stats, principal, scope) => {
+    syncTenantDirectory();
+    const snapshot = scope === 'all'
+      ? recorder.snapshotAll()
+      : recorder.snapshotOwn(ownTenantIds(principal));
+    return {snapshot: decorateSnapshot(snapshot, principal, scope),
+      state: dashboardState(stats, scope, principal)};
+  };
+  const resolveScope = (principal, requestedRaw) => {
+    const requested = typeof requestedRaw === 'string' ? requestedRaw.trim().toLowerCase() : '';
+    const scope = requested || principal.defaultScope;
+    if (scope !== 'own' && scope !== 'all') {
+      return {error: {status: 400, code: 'invalid_scope', message: 'scope must be own or all.'}};
+    }
+    if (!principal.availableScopes.includes(scope)) {
+      return {error: {status: 403, code: 'scope_forbidden', message: 'This account cannot view the requested scope.'}};
+    }
+    return {scope};
+  };
+  const publicPrincipal = principal => ({
+    kind: principal.kind, isAdmin: principal.isAdmin === true,
+    displayName: principal.displayName || '',
+    user: principal.user ? {
+      id: principal.user.id, email: principal.user.email,
+      username: principal.user.username, role: principal.user.role
+    } : null,
+    availableScopes: [...principal.availableScopes], defaultScope: principal.defaultScope
+  });
+  const sessionPayload = (principal, scope) => ({
+    authenticated: true,
+    scope,
+    availableScopes: [...principal.availableScopes],
+    viewer: publicViewer(principal),
+    mapping: mappingForScope(principal, scope)
+  });
+  const requestScopeQuery = req => {
+    try { return new URL(req.url, 'http://127.0.0.1').searchParams.get('scope') || ''; } catch { return ''; }
+  };
+  const loginClientIp = req => {
+    const socketIp = String(req.socket?.remoteAddress || '').trim();
+    const headerIp = String(req.headers?.['x-real-ip'] || '').trim();
+    if (isAdminSourceAddress(socketIp) && net.isIP(headerIp)) return headerIp;
+    return socketIp || 'unknown';
+  };
+  const safeNextPath = value => {
+    const fallback = UI_ROUTE;
+    if (typeof value !== 'string' || !value || value.length > 512 || /[\r\n]/.test(value)) return fallback;
+    if (!value.startsWith('/') || value.startsWith('//')) return fallback;
+    let parsed;
+    try { parsed = new URL(value, 'https://remote.invalid'); } catch { return fallback; }
+    if (parsed.origin !== 'https://remote.invalid') return fallback;
+    if (!['/', '/observatory', UI_ROUTE, UI_ROUTE + '/'].includes(parsed.pathname)) return fallback;
+    return parsed.pathname + parsed.search;
+  };
+  const nextWithLoginError = (next, code) => {
+    const parsed = new URL(next, 'https://remote.invalid');
+    parsed.searchParams.delete('login_error');
+    parsed.searchParams.delete('login_challenge');
+    parsed.searchParams.set('login_error', code);
+    return parsed.pathname + '?' + parsed.searchParams.toString();
+  };
+  const loginErrorStatus = code => {
+    if (code === 'invalid_request' || code === 'invalid_scope') return 400;
+    if (code === 'invalid_credentials' || code === 'invalid_2fa') return 401;
+    if (code === 'challenge_expired') return 400;
+    if (code === 'rate_limited') return 429;
+    if (code === 'auth_unavailable') return 503;
+    return 400;
+  };
+  const loginErrorBody = code => ({
+    error: {
+      type: code === 'rate_limited' ? 'rate_limit_error' : code === 'auth_unavailable' ? 'server_error' : 'authentication_error',
+      code,
+      message: code === 'invalid_credentials' ? 'Email/username or password is incorrect.'
+        : code === 'rate_limited' ? 'Too many login attempts. Try again shortly.'
+          : code === 'invalid_2fa' ? 'The two-factor code is incorrect.'
+            : code === 'challenge_expired' ? 'The two-factor login session has expired. Sign in again.'
+              : code === 'invalid_request' ? 'Enter your email/username and password.'
+                : code === 'scope_forbidden' ? 'This account cannot view the requested scope.'
+                  : code === 'invalid_scope' ? 'scope must be own or all.'
+                    : 'Login is temporarily unavailable.'
+    }
+  });
+  const clearSessionStreams = sessionKey => {
+    const streams = sessionKey ? sessionStreams.get(sessionKey) : null;
+    if (!streams) return;
+    for (const stop of [...streams]) {
+      try { stop(); } catch {}
+    }
+    sessionStreams.delete(sessionKey);
+  };
 
   const sendJson = (res, status, payload, extraHeaders = {}) => {
     if (res.writableEnded || res.destroyed) return;
     res.writeHead(status, {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders});
     res.end(JSON.stringify(payload));
+  };
+  const sendRedirect = (res, location, cookies = []) => {
+    if (res.writableEnded || res.destroyed) return;
+    const headers = {location, 'cache-control': 'no-store'};
+    if (cookies.length) headers['set-cookie'] = cookies;
+    res.writeHead(303, headers);
+    res.end();
   };
   const notFound = () => ({error: {type: 'invalid_request_error', code: 'not_found', message: 'Not found.'}});
   const sessionsPayload = () => ({
@@ -993,7 +1360,14 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
       guard: guardSummary(guard || {}),
       policy: policyLoader.describe(),
       sessions: sessionsPayload(),
-      recorder: recorder.snapshot(),
+      recorder: globalRecorder.snapshot(),
+      auth: {
+        operatorTokenConfigured: Boolean(config.dashboardToken),
+        sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+        mapping: safeDirectoryStatus(),
+        sessions: auth.stats(),
+        tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
+      },
       stats: stats ? {...stats} : null
     };
   };
@@ -1003,7 +1377,14 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     filterVersion: FILTER_VERSION,
     generatedAt: new Date().toISOString(),
     sessions: sessionsPayload(),
-    metrics: recorder.snapshot(),
+    metrics: globalRecorder.snapshot(),
+    auth: {
+      operatorTokenConfigured: Boolean(config.dashboardToken),
+      sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+      mapping: safeDirectoryStatus(),
+      sessions: auth.stats(),
+      tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
+    },
     stats: stats ? {...stats} : null
   });
 
@@ -1020,12 +1401,8 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
           message: 'Remote filter observability endpoints are restricted to loopback or private network sources.'}});
         return true;
       }
-      const uiRoutes = [UI_ROUTE, UI_LOGIN_ROUTE, UI_LOGOUT_ROUTE, UI_SESSION_ROUTE, UI_STREAM_ROUTE, UI_SNAPSHOT_ROUTE];
+      const uiRoutes = [UI_ROUTE, UI_LOGIN_ROUTE, UI_LOGIN_2FA_ROUTE, UI_LOGOUT_ROUTE, UI_SESSION_ROUTE, UI_STREAM_ROUTE, UI_SNAPSHOT_ROUTE];
       if (uiRoutes.includes(route)) {
-        if (!config.dashboardToken) {
-          sendJson(res, 404, notFound());
-          return true;
-        }
         if (route === UI_ROUTE) {
           if (method !== 'GET') {
             sendJson(res, 405, {error: {type: 'invalid_request_error', code: 'method_not_allowed',
@@ -1043,7 +1420,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
           }
           return true;
         }
-        if (route === UI_LOGIN_ROUTE) {
+        if (route === UI_LOGIN_ROUTE || route === UI_LOGIN_2FA_ROUTE) {
           if (method !== 'POST') {
             sendJson(res, 405, {error: {type: 'invalid_request_error', code: 'method_not_allowed',
               message: 'Use POST for remote dashboard login.'}}, {allow: 'POST'});
@@ -1064,19 +1441,69 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
               message: 'Remote dashboard login requires HTTPS when NODE_ENV=production.'}});
             return true;
           }
+          let parsed;
           try {
-            const body = await readDashboardJson(req);
-            const given = typeof body?.token === 'string' ? body.token.trim() : '';
-            if (!dashboardTokenMatches(given, config.dashboardToken)) {
-              sendJson(res, 401, {error: {type: 'authentication_error', code: 'invalid_dashboard_token',
-                message: 'Remote dashboard token is missing or invalid.'}}, {'www-authenticate': 'Bearer'});
-              return true;
-            }
-            sendJson(res, 200, {ok: true}, {'set-cookie': dashboardCookie(req, config.dashboardToken)});
+            parsed = await readDashboardBody(req);
           } catch (error) {
             const status = Number.isInteger(error?.status) ? error.status : 400;
             sendJson(res, status, {error: {type: 'invalid_request_error',
               code: error?.code || 'invalid_login_request', message: error?.message || 'Invalid login request.'}});
+            return true;
+          }
+          const body = parsed.data || {};
+          const isForm = parsed.format === 'form';
+          const next = safeNextPath(body.next);
+          const clientIp = loginClientIp(req);
+          let result;
+          try {
+            if (route === UI_LOGIN_2FA_ROUTE) {
+              const challengeToken = readCookie(req, CHALLENGE_COOKIE);
+              const code = typeof body.totp_code === 'string' ? body.totp_code.trim() : '';
+              result = await auth.verifyTwoFactor({challengeToken, code, clientIp});
+              if (result.ok) {
+                const cookies = [
+                  buildSessionCookie(req, result.sessionToken, {sessionSeconds: config.sessionSeconds}),
+                  buildChallengeCookie(req, '', {clear: true})
+                ];
+                if (isForm) sendRedirect(res, next, cookies);
+                else sendJson(res, 200, {ok: true, authenticated: true, requires2fa: false,
+                  ...sessionPayload(result.principal, result.principal.defaultScope)}, {'set-cookie': cookies});
+              } else {
+                const cookies = result.clearChallenge ? [buildChallengeCookie(req, '', {clear: true})] : [];
+                if (isForm) {
+                  sendRedirect(res, nextWithLoginError(next, result.code), cookies);
+                } else {
+                  sendJson(res, loginErrorStatus(result.code), loginErrorBody(result.code),
+                    cookies.length ? {'set-cookie': cookies} : {});
+                }
+              }
+            } else {
+              const identifier = typeof body.identifier === 'string' ? body.identifier
+                : typeof body.email === 'string' ? body.email
+                  : typeof body.username === 'string' ? body.username : '';
+              const password = typeof body.password === 'string' ? body.password : '';
+              result = await auth.loginPassword({identifier, password, clientIp});
+              if (result.ok && result.requires2fa) {
+                const cookies = [buildChallengeCookie(req, result.challengeToken)];
+                if (isForm) sendRedirect(res, next, cookies);
+                else sendJson(res, 200, {ok: true, requires2fa: true}, {'set-cookie': cookies});
+              } else if (result.ok) {
+                const cookies = [
+                  buildSessionCookie(req, result.sessionToken, {sessionSeconds: config.sessionSeconds}),
+                  buildChallengeCookie(req, '', {clear: true})
+                ];
+                if (isForm) sendRedirect(res, next, cookies);
+                else sendJson(res, 200, {ok: true, authenticated: true, requires2fa: false,
+                  ...sessionPayload(result.principal, result.principal.defaultScope)}, {'set-cookie': cookies});
+              } else {
+                if (isForm) sendRedirect(res, nextWithLoginError(next, result.code));
+                else sendJson(res, loginErrorStatus(result.code), loginErrorBody(result.code));
+              }
+            }
+          } catch (error) {
+            log('dashboard-auth-error', {code: error?.code || 'failed', route: route === UI_LOGIN_2FA_ROUTE ? '2fa' : 'password'});
+            if (isForm) sendRedirect(res, nextWithLoginError(next, 'auth_unavailable'));
+            else sendJson(res, 503, loginErrorBody('auth_unavailable'));
           }
           return true;
         }
@@ -1091,7 +1518,13 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
               message: 'Dashboard logout must be same-origin.'}});
             return true;
           }
-          sendJson(res, 200, {ok: true}, {'set-cookie': dashboardCookie(req, '', {clear: true})});
+          const {sessionKey} = auth.logout(req);
+          clearSessionStreams(sessionKey);
+          const cookies = [
+            buildSessionCookie(req, '', {clear: true}),
+            buildChallengeCookie(req, '', {clear: true})
+          ];
+          sendJson(res, 200, {ok: true}, {'set-cookie': cookies});
           return true;
         }
         if (method !== 'GET') {
@@ -1099,17 +1532,32 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
             message: 'Use GET for the remote dashboard.'}}, {allow: 'GET'});
           return true;
         }
-        if (!dashboardTokenMatches(requestDashboardToken(req), config.dashboardToken)) {
-          sendJson(res, 401, {error: {type: 'authentication_error', code: 'invalid_dashboard_token',
-            message: 'Remote dashboard token is missing or invalid.'}}, {'www-authenticate': 'Bearer'});
+        const principal = auth.authenticate(req);
+        if (!principal) {
+          if (route === UI_SESSION_ROUTE) {
+            sendJson(res, 200, auth.hasPendingChallenge(req)
+              ? {authenticated: false, requires2fa: true}
+              : {authenticated: false});
+            return true;
+          }
+          sendJson(res, 401, {error: {type: 'authentication_error', code: 'authentication_required',
+            message: 'Sign in with your Sub2API account.'}});
           return true;
         }
+        const scopeResult = resolveScope(principal, requestScopeQuery(req));
+        if (scopeResult.error) {
+          sendJson(res, scopeResult.error.status, {error: {
+            type: scopeResult.error.status === 400 ? 'invalid_request_error' : 'permission_error',
+            code: scopeResult.error.code, message: scopeResult.error.message}});
+          return true;
+        }
+        const scope = scopeResult.scope;
         if (route === UI_SESSION_ROUTE) {
-          sendJson(res, 200, {authenticated: true});
+          sendJson(res, 200, sessionPayload(principal, scope));
           return true;
         }
         if (route === UI_SNAPSHOT_ROUTE) {
-          sendJson(res, state.stopping ? 503 : 200, dashboardPayload(stats));
+          sendJson(res, state.stopping ? 503 : 200, dashboardPayload(stats, principal, scope));
           return true;
         }
         if (state.stopping) {
@@ -1152,6 +1600,13 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
           }
           res.removeListener('drain', onDrain);
           activeUiStreams.delete(stopStream);
+          if (principal.sessionKey) {
+            const streams = sessionStreams.get(principal.sessionKey);
+            if (streams) {
+              streams.delete(stopStream);
+              if (!streams.size) sessionStreams.delete(principal.sessionKey);
+            }
+          }
         };
         stopStream = () => {
           cleanup();
@@ -1160,9 +1615,21 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
           }
         };
         activeUiStreams.add(stopStream);
+        if (principal.sessionKey) {
+          let streams = sessionStreams.get(principal.sessionKey);
+          if (!streams) {
+            streams = new Set();
+            sessionStreams.set(principal.sessionKey, streams);
+          }
+          streams.add(stopStream);
+        }
         push = () => {
           if (closed || res.writableEnded || res.destroyed) return;
           if (state.stopping) {
+            stopStream();
+            return;
+          }
+          if (!auth.sessionStillValid(principal, scope)) {
             stopStream();
             return;
           }
@@ -1174,7 +1641,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
             return;
           }
           let frame;
-          try { frame = 'event: snapshot\ndata: ' + JSON.stringify(dashboardPayload(stats)) + '\n\n'; }
+          try { frame = 'event: snapshot\ndata: ' + JSON.stringify(dashboardPayload(stats, principal, scope)) + '\n\n'; }
           catch { stopStream(); return; }
           let accepted;
           try { accepted = res.write(frame); }
@@ -1240,6 +1707,9 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     return false;
   };
 
+  const highestRequestId = typeof recorder.maxRequestId === 'function' ? recorder.maxRequestId() : 0;
+  const requestIdStart = Number.isSafeInteger(highestRequestId) && highestRequestId >= 0
+    && highestRequestId < Number.MAX_SAFE_INTEGER ? highestRequestId + 1 : 1;
   const proxyOptions = {
     getUpstream: () => config.upstream,
     upstreamValidator: validateRemoteUpstream,
@@ -1257,6 +1727,8 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     contextWindowStore,
     contextGuardLearnedPath: files.learned,
     getTenantId: ({headers}) => deriveTenantId(headers),
+    onTenantResolved: ({requestId, tenantId}) => recorder.resolve({requestId, tenantId}),
+    requestIdStart,
     limit: config.maxBodyBytes,
     maxActive: config.maxActive,
     spoolThreshold: config.spoolThreshold,
@@ -1274,6 +1746,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
       server.listen(config.port, config.host);
     });
   } catch (error) {
+    try { directory.stop(); } catch {}
     throw new Error('Remote filter could not listen on ' + config.host + ':' + config.port + ' (' + (error?.code || error?.message || 'error') + ').');
   }
   const actualPort = server.address().port;
@@ -1294,6 +1767,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     if (forceTimer) clearTimeout(forceTimer);
     process.removeListener('SIGTERM', onSigterm);
     process.removeListener('SIGINT', onSigint);
+    try { directory.stop(); } catch {}
     flushMetrics();
     log('remote-filter-stopped', {source, uptimeMs: Date.now() - state.startedAtMs});
     resolveStopped();
@@ -1341,14 +1815,20 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     maxActive: config.maxActive,
     maxSessionEntries: config.maxSessionEntries,
     maxWindowEntries: config.maxWindowEntries,
+    auth: {
+      operatorTokenConfigured: Boolean(config.dashboardToken),
+      sub2apiAdminKeyConfigured: Boolean(config.sub2apiAdminKey),
+      mapping: safeDirectoryStatus(),
+      tenantRecorders: typeof recorder.tenantCount === 'function' ? recorder.tenantCount() : null
+    },
     agentrouterModels: config.agentrouterModels.size,
     storeLimits: {sessionAffinity: sessionAffinity.maxEntries, contextGuardWindows: contextWindowStore.maxEntries},
     buildCommit: buildInfo.injectorCommit,
     commitSource: buildInfo.commitSource
   });
 
-  return {server, config, port: actualPort, shutdown, stopped, log, files, recorder, sessionAffinity, contextWindowStore,
-    policyLoader, buildInfo};
+  return {server, config, port: actualPort, shutdown, stopped, log, files, recorder, globalRecorder,
+    directory, auth, sessionAffinity, contextWindowStore, policyLoader, buildInfo};
 }
 
 // ---------------------------------------------------------------------------

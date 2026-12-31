@@ -660,7 +660,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     contextGuardLearnedPath = null, getObserverState = null,
     // Optional remote-adapter features. Every default preserves the local
     // loopback filter behavior byte-for-byte.
-    getTenantId = null, preserveHost = false, allowBrowserOrigin = false, adminEnabled = true,
+    getTenantId = null, onTenantResolved = null, requestIdStart = 1, preserveHost = false, allowBrowserOrigin = false, adminEnabled = true,
     allowCompactGet = false, upstreamValidator = null, requestGate = null,
     maxActive: configuredMaxActiveOption = undefined,
     frameLimit = Number(process.env.CPA_FILTER_SSE_FRAME_CHARS) || RESPONSE_SPOOL_THRESHOLD || ERROR_LIMIT,
@@ -706,7 +706,10 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
   // Only pending extensions are held. A recovered origin releases them
   // without polling a provider or sharing any request data between clients.
   const waitingForOrigin = new Map();
-  let nextRequestId = 0;
+  // Remote callers may resume numbering after a restart so persisted recent
+  // rows never share an id with a new caller. The local filter keeps 1,2,3...
+  let nextRequestId = Number.isSafeInteger(requestIdStart) && requestIdStart > 0 && requestIdStart <= Number.MAX_SAFE_INTEGER
+    ? requestIdStart - 1 : 0;
   const authProfileCache = new Map();
   // Observation must never take down the forwarding path.
   const observe = (event, data = {}) => {
@@ -920,6 +923,11 @@ await onStop({ifIdle, keepConfig});
             const scoped = await getTenantId({headers, input, req});
             if (typeof scoped === 'string' && scoped.trim()) tenantId = scoped.trim();
           } catch {}
+        }
+        // Let the remote adapter attribute this request before any observation
+        // event is emitted. Local callers leave the hook unset.
+        if (tenantId && typeof onTenantResolved === 'function') {
+          try { onTenantResolved({requestId, tenantId}); } catch {}
         }
         // Derive the window from the unmodified client history. A CCR instruction,
         // a low-yield skip or a local fold must never move a session to another key.
@@ -1594,6 +1602,18 @@ await onStop({ifIdle, keepConfig});
         return null;
       };
       const filterRoute = isResponses ? (shouldFilter ? 'agentrouter' : 'direct') : 'non-responses';
+      // Non-POST allowed paths (compact GET probes) are still observed by the
+      // dashboard. Attribute them to their opaque tenant before any event is
+      // emitted, using the same header-derived identity as Responses POSTs.
+      if (!isResponses && typeof getTenantId === 'function') {
+        try {
+          const scoped = await getTenantId({headers, input, req});
+          if (typeof scoped === 'string' && scoped.trim()) tenantId = scoped.trim();
+        } catch {}
+        if (tenantId && typeof onTenantResolved === 'function') {
+          try { onTenantResolved({requestId, tenantId}); } catch {}
+        }
+      }
       if (isResponses) {
         stats.lastRoute = filterRoute;
         stats.lastModel = String(input?.model || '');
