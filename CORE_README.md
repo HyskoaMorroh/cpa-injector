@@ -235,8 +235,11 @@ token.
   turn-window planner and retried. Near-250K evidence is treated as a soft
   pressure signal: the retry folds once and asks Codex to compact. When native
   compaction has failed for a window, later turns use a safe local fold while
-  that pause is active. Bound/stateful requests, unsafe histories, tool
-  actions and delivered output are never replayed.
+  that pause is active. Requests retaining `previous_response_id`, `conversation`
+  or `background`, opaque state references, unsafe histories, tool actions and
+  delivered output are never replayed. A store-only request may recover from a
+  proven signature rejection by removing only unportable hidden history while
+  retaining its original store/include envelope and all visible turns.
 - Sub2API's masked generic 400 wrapper is handled conservatively: if local
   guard evidence or the observer's channel capabilities show an item/turn
   threshold or an unavailable-model account, the filter makes a bounded fresh
@@ -245,8 +248,10 @@ token.
   evidence only when it exists.
 - Nested encrypted content parts inside message content are dropped on the
   lazy history-degradation pass while adjacent text and tool records are kept.
-  Top-level non-reasoning encrypted items still produce the explicit
-  `encrypted_context_not_portable` error.
+  Top-level non-reasoning encrypted items, compaction/item references and
+  server-state requests are preserved byte-for-byte instead of being rejected
+  with new-session guidance. They skip history filtering, compression, privacy
+  rewriting, overflow model changes, turn-window folding and guard signalling.
 - Buffered client tool argument frames (`function_call_arguments`,
   `custom_tool_call_input`) are not treated as server actions because they
   have not been delivered to Codex. Hosted/server tool actions, refusals,
@@ -257,7 +262,8 @@ token.
   encrypted history or encrypted function output recover through the existing
   lazy-to-strip retry when an upstream rejects `thinking_signature_invalid`
   after sending heartbeat frames. Unknown events, tool/action payloads,
-  delivered output, bound requests and compaction state still block replay.
+  delivered output, requests with opaque state references and compaction state
+  still block replay; store-only signature recovery remains bounded.
   Rejected streams log sanitized `frameEvents` names for diagnosis, never
   payload values.
 - Empty `response.audio.done` frames with only scalar metadata are ignored as
@@ -321,10 +327,14 @@ adapter is started only from the built image.
   edge before any byte reaches this service. Sub2API keepalive/failover and the
   adapter's pre-first-byte heartbeat reduce that window but cannot eliminate
   edge policy limits.
-- A stateful request (`previous_response_id`, `conversation`, encrypted
-  compaction) is never passed through the history-filter rejection path on
-  this remote adapter; it keeps Sub2API's native semantics unless a safe
-  compaction signal is available.
+- Stateful requests (`previous_response_id`, `conversation`, `store:true`,
+  `background:true`, compaction/item references or top-level non-reasoning
+  encrypted content) are preserved byte-for-byte on the request path. The
+  filter no longer answers them with a local new-session error; it skips
+  history filtering, compression, guard signals and turn-window rewrites and
+  lets the upstream decide. Store-only requests may later use a bounded
+  same-session signature recovery that strips hidden/unportable history while
+  retaining the visible conversation and the original store choice.
 - A local extractive summary cannot restore information that was never sent
   to the filter, and it is lossier than a model-written summary. Long-term
   session accuracy still depends on the upstream model's handling of the

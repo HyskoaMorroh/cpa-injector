@@ -11,7 +11,7 @@ const zlib = require('node:zlib');
 const {once} = require('node:events');
 const {spawn} = require('node:child_process');
 const {DatabaseSync} = require('node:sqlite');
-const {makeProxy, filterResponsesRequest, localOrigin, ADMIN, FILTER_VERSION} = require('./proxy.cjs');
+const {makeProxy, filterResponsesRequest, statePreserveReason, localOrigin, ADMIN, FILTER_VERSION} = require('./proxy.cjs');
 const {ConfigRouter, providerBase} = require('./config.cjs');
 const {start, stop, status, parseArgs, formatLog, pruneLog, createLogWriter} = require('./filter.cjs');
 
@@ -58,7 +58,7 @@ function fixture(t) {
   return directory;
 }
 const sample = {
-  model: 'mock-model', store: true, stream: true, reasoning: {effort: 'xhigh', summary: 'auto'},
+  model: 'mock-model', store: false, stream: true, reasoning: {effort: 'xhigh', summary: 'auto'},
   include: ['reasoning.encrypted_content', 'message.output_text.logprobs'],
   input: [
     {role: 'user', content: [{type: 'input_text', text: '你好'}, {type: 'input_image', image_url: 'data:image/png;base64,AAAA'}]},
@@ -135,18 +135,81 @@ test('upstream accepts replayed history with no resource-bound item IDs and inta
   assert.equal(JSON.parse(result.body).paired, true);
   assert.equal(received.input.at(-1).content[0].annotations[0].file_id, 'file_keep');
 });
-test('fails explicitly on cross-account references and compaction', () => {
+test('preserves server-state and encrypted references byte-for-byte without new-session guidance', () => {
   for (const body of [
     {previous_response_id: 'resp_old'}, {conversation: {id: 'conv_old'}},
+    {store: true, input: 'continue'}, {background: true, input: 'continue'},
     {input: [{type: 'compaction', encrypted_content: 'x'}]}, {input: [{type: 'item_reference', id: 'old'}]},
     {input: [{type: 'new_opaque_type', encrypted_content: 'x'}]}, {context_management: [{type: 'compaction'}]}
-  ]) assert.throws(() => filterResponsesRequest(body), /text summary/);
+  ]) {
+    const snapshot = JSON.stringify(body);
+    const reason = statePreserveReason(body);
+    assert.ok(reason, 'must classify server-state request');
+    const result = filterResponsesRequest(body);
+    assert.equal(result.preserved, true);
+    assert.equal(result.preserveReason, reason);
+    assert.equal(result.changed, false);
+    assert.equal(result.body, body);
+    assert.equal(JSON.stringify(body), snapshot);
+  }
+  assert.equal(statePreserveReason({store: false, input: [{type: 'reasoning', encrypted_content: 'x'}]}), null);
+  assert.equal(statePreserveReason({store: false, input: [{role: 'user', content: [
+    {type: 'input_text', text: 'keep'}, {type: 'encrypted_content', encrypted_content: 'nested'}]}]}), null);
+  const stored = {store: true, include: ['reasoning.encrypted_content'], input: [
+    {type: 'message', role: 'user', content: 'keep'},
+    {type: 'reasoning', id: 'rs', encrypted_content: 'hidden'}]};
+  assert.equal(filterResponsesRequest(stored).body, stored);
+  const degraded = filterResponsesRequest(stored, 'strip', {allowStoreDegradation: true});
+  assert.equal(degraded.changed, true);
+  assert.equal(degraded.removed, 1);
+  assert.equal(degraded.body.store, false);
+  assert.equal(degraded.body.input.length, 1);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, 'proxy.cjs'), 'utf8'),
+    /Start a new session|Use a text summary and start a new session/i);
   for (const body of [null, [], {include: 'x'}, {input: {type: 'message'}}]) {
     assert.throws(() => filterResponsesRequest(body));
   }
   assert.throws(() => localOrigin('https://example.com'));
   assert.throws(() => localOrigin('http://127.0.0.1:15721/v1'));
 });
+
+test('state-bound bytes reach a filtered model route without guard, compression or history rewriting', async t => {
+  let received = '';
+  const events = [];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = Buffer.concat(chunks).toString('utf8');
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end('{"ok":true}');
+  });
+  const upstreamOrigin = await listen(upstream);
+  const proxy = makeProxy({
+    getUpstream: () => upstreamOrigin,
+    log: (event, data) => events.push({event, ...data}),
+    getAgentrouterModels: () => new Set(['stateful-model']),
+    getContextGuardConfig: () => ({
+      enabled: true, agents: ['codex'], protocols: ['responses'], models: [],
+      turnLimit: 1, inputItemLimit: 1, contextWindowTokens: 1000, autoCompactTokenLimit: 900,
+      bufferAlwaysModels: ['stateful-model'], bufferMinTurns: 0,
+      compression: {enabled: true, strategies: {ccr: {enabled: false}}}
+    })
+  });
+  const origin = await listen(proxy);
+  t.after(async () => { await close(proxy); await close(upstream); });
+  const raw = '{"model":"stateful-model","store":true, "stream":false, "input":[{"role":"user","content":"keep me"}]}';
+  const result = await call(origin, '/responses', {body: raw,
+    headers: {'content-type': 'application/json', session_id: 'stateful-bytes'}});
+  assert.equal(result.status, 200);
+  assert.equal(received, raw, 'the upstream must receive the exact original bytes');
+  const health = JSON.parse((await call(origin, ADMIN + '/health', {method: 'GET'})).body);
+  assert.equal(health.stats.statePreservedRequests, 1);
+  assert.equal(health.stats.filteredRequests, 0);
+  assert.equal(health.stats.contextGuardBufferDecisions, 0);
+  assert.ok(events.some(event => event.event === 'state-preserved' && event.reason === 'store'));
+  assert.equal(events.some(event => event.event === 'filtered' || event.event === 'context-guard-buffer-mode'), false);
+});
+
 test('health keeps policy evidence private and exposes only a source category', async t => {
   const source = 'error screenshot account=private-account-42 host=private-host.invalid';
   const contextGuard = {enabled: true, modelPolicies: {
@@ -227,12 +290,12 @@ test('HTTP filtering handles all compressed forms and preserves authorization, p
   const previousCount = captured.length;
   for (const [route, body, expected] of [
     ['/v1/responses', '{', 400],
-    ['/v1/responses/compact', '{}', 409],
-    ['/responses', '{"previous_response_id":"x"}', 400],
-    ['/v1/responses', '{"input":[{"type":"compaction"}]}', 400]
+    ['/v1/responses/compact', '{}', 200],
+    ['/responses', '{"previous_response_id":"x"}', 200],
+    ['/v1/responses', '{"input":[{"type":"compaction"}]}', 200]
   ]) assert.equal((await call(origin, route, {body})).status, expected);
   assert.equal((await call(origin, '/responses', {body: raw, headers: {origin: 'http://example.com'}})).status, 403);
-  assert.equal(captured.length, previousCount);
+  assert.equal(captured.length, previousCount + 3);
   assert.equal((await call(origin, ADMIN + '/stop', {body: '{}'})).status, 403);
   await call(origin, '/models', {method: 'GET'});
   assert.equal(captured.at(-1).path, '/models');

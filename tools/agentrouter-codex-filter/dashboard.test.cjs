@@ -549,7 +549,7 @@ test('dashboard exposes local Codex learning evidence, channel capabilities and 
   assert.match(DASHBOARD_HTML, /本机 Codex 报错 ↔ 上游账号证据/);
   assert.match(DASHBOARD_HTML, /仅文本/);
   assert.match(DASHBOARD_HTML, /不支持原生压缩/);
-  assert.match(DASHBOARD_HTML, /要求直接新开会话/);
+  assert.match(DASHBOARD_HTML, /上游不支持原生压缩/);
   assert.match(DASHBOARD_HTML, /能力 400 重试恢复 \/ 失败/);
   assert.match(DASHBOARD_HTML, /本地 config\/accounts 未包含已观测渠道/);
   assert.match(DASHBOARD_HTML, /工具栏菜单 29|工具箱菜单 29/);

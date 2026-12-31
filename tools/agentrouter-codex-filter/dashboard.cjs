@@ -549,7 +549,7 @@ module.exports = `<!doctype html>
       var caps = [];
       if (channel.textOnly) caps.push('仅文本');
       if (channel.nativeCompactionUnsupported) caps.push('不支持原生压缩');
-      if (channel.newSessionRequired) caps.push('要求直接新开会话');
+    if (channel.newSessionRequired) caps.push('上游不支持原生压缩');
       if (channel.imageLimitBytes) caps.push('单图上限 ' + fmtInt(channel.imageLimitBytes) + 'B');
       if (channel.hardTurnLimit) caps.push('回合上限 ' + fmtInt(channel.hardTurnLimit));
       if (channel.hardInputItemLimit) caps.push('输入项上限 ' + fmtInt(channel.hardInputItemLimit));

@@ -2338,7 +2338,7 @@ test('a recovered direct session proactively strips encrypted history on later t
   }, (event, data) => rows.push({event, ...data}), {
     getAgentrouterModels: () => new Set(), bufferMode: 'buffer'
   });
-  const original = {model: 'fixture', stream: true, input: [
+  const original = {model: 'fixture', stream: true, store: true, input: [
     {type: 'message', role: 'user', content: [
       {type: 'input_text', text: 'keep this'},
       {type: 'encrypted_content', encrypted_content: 'private-fixture'}]},
@@ -2348,9 +2348,11 @@ test('a recovered direct session proactively strips encrypted history on later t
   const headers = {'content-type': 'application/json', 'session_id': 'stable-session-one'};
   await (await fetch(origin + '/responses', {method: 'POST', headers, body: JSON.stringify(original)})).text();
   assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].store, true, 'history degradation must preserve the client store preference');
   await (await fetch(origin + '/responses', {method: 'POST', headers, body: JSON.stringify(original)})).text();
   assert.equal(attempts.length, 3, 'the second client turn must not make a second rejected attempt');
   assert.doesNotMatch(JSON.stringify(attempts[2]), /private-fixture|private-reasoning|encrypted_content/);
+  assert.equal(attempts[2].store, true);
   assert.equal(rows.filter(row => row.event === 'history-proactively-degraded').length, 1);
   assert.equal((await health()).stats.historyProactiveStrips, 1);
   await (await fetch(origin + '/responses', {method: 'POST', headers: {

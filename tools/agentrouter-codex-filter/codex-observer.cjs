@@ -171,7 +171,7 @@ function detailForKind(kind, values = {}) {
     return values.hardImageBytes ? `单张图片上限 ${values.hardImageBytes} 字节` : '上游拒绝：图片超过字节上限';
   }
   if (kind === 'native_compaction_rejected') return '原生压缩请求被该账号以通用 HTTP 400 拒绝';
-  if (kind === 'compaction_unsupported') return '该账号明确不支持上下文压缩，要求直接新开会话继续';
+  if (kind === 'compaction_unsupported') return '该账号不支持上下文压缩（上游能力限制）';
   if (kind === 'source_model_unavailable') return '该账号没有请求的源模型';
   if (kind === 'context_limit') return '上下文容量达到上游上限';
   if (kind === 'http2_stream_error') return '上游 HTTP/2 响应流中断';
@@ -1324,7 +1324,7 @@ function formatObserverStatus(state) {
       const caps = [];
       if (channel.textOnly) caps.push('仅文本');
       if (channel.nativeCompactionUnsupported) caps.push('原生压缩不支持');
-      if (channel.newSessionRequired) caps.push('要求直接新开会话');
+  if (channel.newSessionRequired) caps.push('上游不支持原生压缩');
       if (channel.imageLimitBytes) caps.push('单图上限 ' + channel.imageLimitBytes + 'B');
       if (channel.hardTurnLimit) caps.push('回合上限 ' + channel.hardTurnLimit);
       if (channel.hardInputItemLimit) caps.push('输入项上限 ' + channel.hardInputItemLimit);

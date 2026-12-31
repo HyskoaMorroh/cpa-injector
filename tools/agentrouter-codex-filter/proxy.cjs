@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 54;
+const FILTER_VERSION = 55;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -130,28 +130,48 @@ function scrubEncryptedFields(node, depth = 0) {
   return {value: changed ? out : node, removed};
 }
 
+// Server-side state and opaque references cannot be reconstructed from visible
+// text. Preserve these requests byte-for-byte instead of stripping history or
+// telling the client to start another session. Encrypted reasoning is the
+// normal lazy Codex history shape and stays on the existing filter path.
+function statePreserveReason(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  if (body.previous_response_id) return 'previous_response_id';
+  if (body.conversation) return 'conversation';
+  if (Array.isArray(body.context_management)
+      && body.context_management.some(item => item?.type === 'compaction')) return 'context_management';
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'compaction') return 'compaction';
+      if (item.type === 'item_reference') return 'item_reference';
+      if (item.type !== 'reasoning' && item.encrypted_content !== undefined) return 'encrypted_context';
+    }
+  }
+  if (body.background === true) return 'background';
+  if (body.store === true) return 'store';
+  return null;
+}
+
 // mode 'strip' (v10): history reasoning and portable item ids are always removed.
 // mode 'lazy' (v11 default): history is forwarded intact for reasoning continuity
 // when accepted by the upstream. Only a reported cross-resource error causes
 // that request to degrade to the stripped form and retry.
 function filterResponsesRequest(body, mode = 'strip', options = {}) {
-  const allowStableCompaction = options?.allowStableCompaction === true;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new FilterError('invalid_request_json', 'Responses request must be a JSON object.');
   }
-  if (body.previous_response_id || body.conversation) {
-    throw new FilterError('response_reference_not_portable',
-      'Complete message/tool history is required, not previous_response_id or conversation references. Start a new session with a text summary.');
+  const preserveReason = statePreserveReason(body);
+  const allowStoreDegradation = options?.allowStoreDegradation === true;
+  if (preserveReason && !(allowStoreDegradation && preserveReason === 'store')) {
+    return {body, removed: 0, removedItemIds: 0, removedEncrypted: 0, kept: 0, changed: false,
+      preserved: true, preserveReason};
   }
   if (body.include !== undefined && !Array.isArray(body.include)) {
     throw new FilterError('invalid_include', 'include must be an array.');
   }
   if (body.input !== undefined && typeof body.input !== 'string' && !Array.isArray(body.input)) {
     throw new FilterError('invalid_input', 'input must be a string or an array.');
-  }
-  if (Array.isArray(body.context_management) && body.context_management.some(item => item?.type === 'compaction')) {
-    throw new FilterError('encrypted_compaction_disabled',
-      'Encrypted compaction is disabled by this filter. Use a text summary and start a new session.');
   }
   const clean = {...body, store: false};
   const lazy = mode === 'lazy';
@@ -164,16 +184,9 @@ function filterResponsesRequest(body, mode = 'strip', options = {}) {
   if (Array.isArray(body.input)) {
     if (lazy) {
       clean.input = body.input.map(item => {
-        if (item?.type === 'compaction' && allowStableCompaction) return item;
-        if (item?.type === 'compaction' || item?.type === 'item_reference') {
-          throw new FilterError('encrypted_context_not_portable',
-            'Encrypted compaction/context references cannot safely cross accounts. Start a new session with a text summary; history has NOT been silently discarded.');
-        }
+        if (item?.type === 'compaction' || item?.type === 'item_reference') return item;
         if (item?.type === 'reasoning') { kept++; return item; }
-        if (item?.encrypted_content) {
-          throw new FilterError('encrypted_context_not_portable',
-            'Encrypted compaction/context references cannot safely cross accounts. Start a new session with a text summary; history has NOT been silently discarded.');
-        }
+        if (item?.encrypted_content) return item;
         return item;
       });
     } else {
@@ -182,11 +195,7 @@ function filterResponsesRequest(body, mode = 'strip', options = {}) {
         return true;
       });
       clean.input = clean.input.map(item => {
-        if (item?.type === 'compaction' && allowStableCompaction) return item;
-        if (item?.type === 'compaction' || item?.type === 'item_reference' || item?.encrypted_content) {
-          throw new FilterError('encrypted_context_not_portable',
-            'Encrypted compaction/context references cannot safely cross accounts. Start a new session with a text summary; history has NOT been silently discarded.');
-        }
+        if (item?.type === 'compaction' || item?.type === 'item_reference') return item;
         // Codex can attach encrypted content to a nested content part (for
         // example an agent_message with input_text + encrypted_content). The
         // top-level check above cannot see that shape. Drop only encrypted
@@ -713,7 +722,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     rateLimitRetries: 0, rateLimitRetryAccepted: 0, rateLimitRetryExhausted: 0,
     transportRetries: 0, transportRetryAccepted: 0, transportRetryExhausted: 0,
     availabilityRetries: 0, availabilityRetryAccepted: 0, availabilityRetryExhausted: 0,
-    streamRetryErrors: 0, activeRequests: 0, bypassedRequests: 0,
+    streamRetryErrors: 0, activeRequests: 0, bypassedRequests: 0, statePreservedRequests: 0,
     agentrouterRequests: 0, directRequests: 0, otherRequests: 0,
     authFallbacks: 0, authFallbackAccepted: 0,
     contextGuardSignals: 0, nativeCompactionRequests: 0, nativeCompactionCompleted: 0, contextGuardSkipped: 0,
@@ -935,6 +944,7 @@ await onStop({ifIdle, keepConfig});
       let guardOptions = DEFAULT_CONTEXT_GUARD, privacyChanged = false;
     let requestBufferMode = bufferMode, compressionMode = 'none';
       let requestBytes = 0, originalBytes = null, sentItems = null, requestHasNonText = false, clientBound = false;
+      let preserveOnly = false, preserveReason = null;
       let repairKey = '';
       // A request-local list avoids global or orphaned records on invalid/aborted requests.
       const preprocessing = [];
@@ -969,6 +979,8 @@ await onStop({ifIdle, keepConfig});
         const requestJson = raw.toString('utf8');
         try { input = JSON.parse(requestJson); }
         catch { throw new FilterError('invalid_request_json', 'Responses request is not valid JSON.'); }
+        preserveReason = statePreserveReason(input);
+        preserveOnly = preserveReason !== null;
         clientBound = Boolean(input?.previous_response_id || input?.conversation || input?.store === true || input?.background === true);
         requestHasNonText = hasNonTextInput(input);
         if (requestHasNonText && !clientBound && !imageRecovery.uniqueJsonMembers(requestJson)) clientBound = true;
@@ -980,6 +992,10 @@ await onStop({ifIdle, keepConfig});
         shouldFilter = !routeModels || routeModels.has(requestedModel)
           || /-agt(?:$|[-.:])/i.test(requestedModel);
         guardOptions = typeof getContextGuardConfig === 'function' ? getContextGuardConfig() : DEFAULT_CONTEXT_GUARD;
+        if (preserveOnly) {
+          guardOptions = {...guardOptions, enabled: false,
+            compression: {...(guardOptions.compression || {}), enabled: false}};
+        }
         // Resolve an opaque tenant before any state key, derived session or
         // guard window is touched. A missing/throwing hook leaves local keys.
         if (typeof getTenantId === 'function') {
@@ -999,7 +1015,7 @@ await onStop({ifIdle, keepConfig});
         const threadId = getThreadId(input);
         const hadSessionHeader = hasSessionHeader(headers);
         const guardScopeMatches = contextGuardScopeMatches(guardOptions, 'codex', 'responses');
-        let sessionHeader = stableSessionHeader(headers, input, sessionAffinity,
+        let sessionHeader = preserveOnly ? null : stableSessionHeader(headers, input, sessionAffinity,
           guardOptions.enabled && modelInGuardScope && guardScopeMatches, tenantId);
         if (sessionHeader) {
           headers.session_id = sessionHeader;
@@ -1047,7 +1063,7 @@ await onStop({ifIdle, keepConfig});
             applyCompactPause(compactThreadKey,contextGuardDecision);
           }
         }
-        if (guardScopeMatches && modelInGuardScope) {
+        if (!preserveOnly && guardScopeMatches && modelInGuardScope) {
           try {
             const redactions = require('./pirten-adapter.cjs').protectHistory(input, upstream.hostname,
               guardOptions.pirten, upstreamBuild.pirten);
@@ -1059,7 +1075,7 @@ await onStop({ifIdle, keepConfig});
             throw new FilterError('history_privacy_unavailable','Selected history privacy filter unavailable. Check the online build.',503);
           }
         }
-        if (isResponses && !isCompactionEndpoint && !isNativeCompactionRequest(input)
+        if (!preserveOnly && isResponses && !isCompactionEndpoint && !isNativeCompactionRequest(input)
             && modelInGuardScope && guardScopeMatches
             && guardOptions.compression?.enabled === true) {
           const compressionOptions = guardOptions.compression;
@@ -1187,7 +1203,7 @@ await onStop({ifIdle, keepConfig});
         // Buffer only when the model has actual after-content failure evidence
         // (or explicit wildcard) AND this is a long-enough request. Short
         // requests retain incremental streaming; the threshold is configurable.
-        if (isResponses && !isCompactionEndpoint && (guardScopeMatches || contextGuardDecision.compactionRequest)) {
+        if (!preserveOnly && isResponses && !isCompactionEndpoint && (guardScopeMatches || contextGuardDecision.compactionRequest)) {
           let bufferDecision;
           if (contextGuardDecision.compactionRequest) {
             // Hold a compaction response until it is complete so a rejected
@@ -1210,18 +1226,49 @@ await onStop({ifIdle, keepConfig});
             mode: requestBufferMode === 'buffer' ? 'buffer' : 'stream', reason: bufferDecision.reason,
             turns: bufferDecision.turns, minTurns: bufferDecision.minTurns});
         }
-        if (isCompactionEndpoint && !contextGuardDecision.enabled) {
-          throw new FilterError('encrypted_compaction_disabled',
-            'Native Responses compaction requires the explicitly enabled context guard and a stable session identity.', 409);
-        }
-        if (isCompactionEndpoint && !stableSession) {
-          throw new FilterError('compact_requires_stable_session',
-            'Native Responses compaction requires a stable Codex thread/session identity.', 409);
-        }
         allowStableCompaction = stableSession && (contextGuardDecision.enabled
           || Boolean(threadId && sessionAffinity?.has(threadId, tenantId)) || hadSessionHeader);
         requestedStream = input?.stream === true;
-        if (isCompactionEndpoint) {
+        if (preserveOnly) {
+          // Do not re-serialize, trim, compress or reroute a request that
+          // references server-side state. The original bytes are the only
+          // representation guaranteed to match that state.
+          body = raw;
+          // A store-only request has no opaque input reference. Once this
+          // session has already proven that its hidden reasoning cannot cross
+          // the current resource, strip only that unportable history while
+          // keeping the client's store/include choices and all visible turns.
+          if (preserveReason === 'store' && isResponses && !isCompactionEndpoint
+              && historyRepairActive(repairKey)) {
+            try {
+              const repaired = filterResponsesRequest(input, 'strip', {allowStoreDegradation: true});
+              if (repaired.changed) {
+                input = {...input, input: repaired.body.input};
+                body = Buffer.from(JSON.stringify(input));
+                stats.historyProactiveStrips++;
+                stats.removedReasoningItems += repaired.removed;
+                stats.removedItemIds += repaired.removedItemIds;
+                stats.removedEncryptedParts = (stats.removedEncryptedParts || 0) + (repaired.removedEncrypted || 0);
+                emit('history-proactively-degraded', {requestId, removed: repaired.removed,
+                  removedItemIds: repaired.removedItemIds, removedEncrypted: repaired.removedEncrypted || 0,
+                  filterRoute: shouldFilter ? 'agentrouter' : 'direct',
+                  sentItems: Array.isArray(input.input) ? input.input.length : null, preservedState: 'store'});
+              }
+            } catch {}
+          }
+          sentItems = Array.isArray(input?.input) ? input.input.length : contextGuardDecision.inputItems;
+          stats.statePreservedRequests++;
+          emit('state-preserved', {requestId, reason: preserveReason, model: requestedModel,
+            filterRoute: shouldFilter ? 'agentrouter' : 'direct', historyTurns: contextGuardDecision.turns,
+            inputItems: contextGuardDecision.inputItems, sentItems, nativeCompaction: isCompactionEndpoint,
+            sessionBound: stableSession});
+          if (isCompactionEndpoint) {
+            stats.nativeCompactionRequests++;
+            emit('native-compaction-request', {requestId, model: requestedModel,
+              historyTurns: contextGuardDecision.turns, inputItems: contextGuardDecision.inputItems,
+              sessionBound: stableSession, preserved: true});
+          }
+        } else if (isCompactionEndpoint) {
           body = privacyChanged ? Buffer.from(JSON.stringify(input)) : raw;
           sentItems = contextGuardDecision.inputItems;
           stats.nativeCompactionRequests++;
@@ -1252,7 +1299,7 @@ await onStop({ifIdle, keepConfig});
           // silently discarded CCR markers/instructions while logs claimed
           // they were delivered.
           body = (privacyChanged || compressionChanged || modelChanged) ? Buffer.from(JSON.stringify(input)) : raw;
-          if (isResponses && !isCompactionEndpoint && !clientBound
+          if (!preserveOnly && isResponses && !isCompactionEndpoint && !clientBound
               && !contextGuardDecision.compactionRequest && historyRepairActive(repairKey)) {
             try {
               const repaired = filterResponsesRequest(input, 'strip', {allowStableCompaction: false});
@@ -1718,7 +1765,7 @@ await onStop({ifIdle, keepConfig});
       requestLog('request-started', {streaming: requestedStream, maxRetries: MAX_RETRIES, retryLimits: RETRY_LIMITS,
         deadlineMs, model: isResponses ? input?.model : undefined,
         maxOutputTokens: Number.isSafeInteger(input?.max_output_tokens) ? input.max_output_tokens : null,
-        filterRoute, requestBytes,
+        filterRoute, requestBytes, ...(preserveOnly ? {preserved: preserveReason} : {}),
         context: contextGuardDecision ? {turns: contextGuardDecision.turns, inputItems: contextGuardDecision.inputItems,
           originalBytes, sentItems, windowRequests: contextGuardAttempts?.requests ?? null,
           turnLimit: contextGuardDecision.turnLimit, inputItemLimit: contextGuardDecision.inputItemLimit,
@@ -1786,7 +1833,7 @@ await onStop({ifIdle, keepConfig});
       // Never do this after output was delivered, and never mask an explicit
       // credential/quota rejection as a successful upstream compaction.
       const tryLocalCompactionFallback = (response, errorBody, source = 'http-error') => {
-        if (!contextGuardDecision?.compactionRequest || everForwarded
+        if (preserveOnly || !contextGuardDecision?.compactionRequest || everForwarded
             || res.writableEnded || res.destroyed) return false;
         const alreadyStreaming = res.headersSent;
         if (alreadyStreaming && (!requestedStream || isCompactionEndpoint)) return false;
@@ -1871,15 +1918,17 @@ await onStop({ifIdle, keepConfig});
         if (degraded || historyMode !== 'lazy') return shouldFilter;
         let result;
         try {
-          result = filterResponsesRequest(input, 'strip', {allowStableCompaction: shouldFilter && allowStableCompaction});
+          result = filterResponsesRequest(input, 'strip', {allowStableCompaction: shouldFilter && allowStableCompaction,
+            allowStoreDegradation: true});
         } catch (error) {
           if (!(error instanceof FilterError)) throw error;
           requestLog('history-preserved', {code: error.code});
           return false;
         }
-        if (!shouldFilter) {
+        if (!shouldFilter || (preserveOnly && preserveReason === 'store')) {
           if (!result.removed && !result.removedItemIds && !result.removedEncrypted) return false;
-          // Keep store, include, effort, tool pair IDs, and the output budget.
+          // Keep the client's storage choice, include, effort, tool pair IDs
+          // and output budget. Only hidden/unportable history is removed.
           result.body = {...input, input: result.body.input};
         }
         input = result.body;
@@ -3168,5 +3217,5 @@ await onStop({ifIdle, keepConfig});
   return server;
 }
 
-module.exports = {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, FilterError, filterResponsesRequest, localOrigin, upstreamOrigin, isProxyLoopTarget, makeProxy,
+module.exports = {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, FilterError, filterResponsesRequest, statePreserveReason, localOrigin, upstreamOrigin, isProxyLoopTarget, makeProxy,
   decodeBody, retryDelayMs, outageDelay, nonRetryableBusiness, connectionPhaseOf, permanentTransportError};

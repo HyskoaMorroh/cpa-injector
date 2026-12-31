@@ -668,7 +668,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, remote.REMOTE_SERVICE);
-  assert.equal(health.json.filterVersion, 54);
+  assert.equal(health.json.filterVersion, 55);
   assert.equal(health.json.upstream, stub.origin);
   assert.equal(health.json.guard.enabled, true);
   assert.equal(health.json.guard.turnLimit, 90);
@@ -844,7 +844,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
   });
   assert.equal(snapshot.status, 200);
   assert.ok(snapshot.json.snapshot.totals.requests >= 1);
-  assert.equal(snapshot.json.state.filterVersion, 54);
+  assert.equal(snapshot.json.state.filterVersion, 55);
   assert.equal(snapshot.json.state.state, 'filtering');
   assert.equal(snapshot.json.state.upstream, stub.origin);
   assert.equal(snapshot.json.state.contextGuard.enabled, true);
@@ -902,7 +902,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
     assert.ok(dataLine, 'SSE frame carries a snapshot');
     return JSON.parse(dataLine.slice(6));
   });
-  assert.equal(payloads[0].state.filterVersion, 54);
+  assert.equal(payloads[0].state.filterVersion, 55);
   assert.ok(payloads[1].snapshot.totals.requests >= 1);
   assert.equal(payloads[1].state.observer.status, 'ready');
   assert.equal(payloads[1].state.observer.counts.channels, 0);
@@ -1814,7 +1814,7 @@ test('unknown API keys cannot allocate tenant recorders or evict a real user at 
   assert.equal(health.text.includes('sk-fake-key'), false);
 });
 
-test('stateful previous_response_id/conversation/encrypted-compaction requests bypass history filtering and reach upstream unchanged', {timeout: 30000}, async t => {
+test('stateful previous_response_id/conversation/encrypted-compaction/store/background requests are preserved byte-for-byte', {timeout: 30000}, async t => {
   const stub = await startStub(t, async (request, response, record) => {
     response.writeHead(200, {'content-type': 'application/json'});
     response.end(JSON.stringify(completedJson()));
@@ -1827,6 +1827,10 @@ test('stateful previous_response_id/conversation/encrypted-compaction requests b
       input: [{type: 'message', role: 'user', content: 'continue with previous id'}]},
     {model: 'gpt-test-stateful', conversation: 'conv_abc_123',
       input: [{role: 'user', content: 'continue conversation'}]},
+    {model: 'gpt-test-stateful', store: true,
+      input: [{role: 'user', content: 'store this response'}]},
+    {model: 'gpt-test-stateful', background: true,
+      input: [{role: 'user', content: 'continue in background'}]},
     {model: 'gpt-test-stateful', client_metadata: {thread_id: 'thread-encrypted'},
       input: [{type: 'compaction', encrypted_content: 'opaque-encrypted-state'}, {role: 'user', content: 'continue encrypted'}]}
   ];
@@ -1842,19 +1846,22 @@ test('stateful previous_response_id/conversation/encrypted-compaction requests b
   for (let index = 0; index < bodies.length; index++) {
     assert.deepEqual(stub.requests[index].body, bodies[index], 'request body ' + index + ' must be unchanged');
   }
-  // Stateful requests were not rejected by filterResponsesRequest and stayed on the bypass path.
-  assert.ok(service.logs.some(entry => entry.event === 'bypassed'));
+  // Stateful requests take the preserve-only lane instead of being rejected.
+  assert.equal(service.logs.filter(entry => entry.event === 'state-preserved').length, bodies.length);
+  assert.equal(service.logs.some(entry => entry.event === 'bypassed'), false);
   assert.equal(service.logs.some(entry => entry.event === 'filtered'), false);
 
-  // -agt models remain AgentRouter-filtered by the existing core logic.
+  // An -agt model must not reintroduce the former local 400 for server state.
   const before = stub.requests.length;
   const filtered = await requestRaw(service.origin, '/v1/responses', {
     headers: {authorization: 'Bearer stateful-key', 'content-type': 'application/json'},
     body: {model: 'gpt-6.2-sol-agt', previous_response_id: 'resp_prev_123', input: 'hi'}
   });
-  assert.equal(filtered.status, 400);
-  assert.equal(filtered.json.error.code, 'response_reference_not_portable');
-  assert.equal(stub.requests.length, before, '-agt stateful rejection must happen locally before dispatch');
+  assert.equal(filtered.status, 200);
+  assert.equal(stub.requests.length, before + 1, '-agt stateful request must reach upstream unchanged');
+  assert.deepEqual(stub.requests.at(-1).body,
+    {model: 'gpt-6.2-sol-agt', previous_response_id: 'resp_prev_123', input: 'hi'});
+  assert.equal(filtered.text.includes('Start a new session'), false);
 });
 
 test('context guard emits synthetic usage at the threshold and hot-reloads the temporary policy', {timeout: 30000}, async t => {
@@ -2069,7 +2076,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const selfJson = JSON.parse(selfCheck.stdout.trim().split(/\r?\n/).pop());
   assert.equal(selfJson.event, 'self-check');
   assert.equal(selfJson.ok, true);
-  assert.equal(selfJson.filterVersion, 54);
+  assert.equal(selfJson.filterVersion, 55);
   assert.equal(selfJson.upstream, stub.origin);
   assert.equal(selfJson.policyPath, policyPath);
   assert.equal(selfJson.guard.enabled, true);
@@ -2102,7 +2109,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const healthJson = JSON.parse(healthy.stdout.trim().split(/\r?\n/).pop());
   assert.equal(healthJson.event, 'healthcheck');
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.filterVersion, 54);
+  assert.equal(healthJson.filterVersion, 55);
   assert.equal(healthJson.upstream, stub.origin);
 
   // A closed loopback port must make --healthcheck fail.
