@@ -213,6 +213,18 @@ function upstreamOrigin(value, allowPublic = false) {
   return url.origin;
 }
 
+// A same numeric port is only a loop when the upstream points back at this
+// host. Remote/Docker deployments use distinct hostnames (for example
+// http://sub2api:8080 while this process listens on :8080), which is not a
+// loop and must not be rejected.
+function isProxyLoopTarget(upstream, localPort) {
+  if (!upstream || typeof upstream !== 'object') return false;
+  const host = String(upstream.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!['127.0.0.1', 'localhost', '::1', '0.0.0.0', '::'].includes(host)) return false;
+  const defaultPort = upstream.protocol === 'https:' ? 443 : 80;
+  return Number(upstream.port || defaultPort) === Number(localPort);
+}
+
 function cleanHeaders(headers) {
   const clean = {...headers};
   const named = String(clean.connection || '').split(',').map(value => value.trim().toLowerCase());
@@ -776,7 +788,14 @@ await onStop({ifIdle, keepConfig});
       }
       const upstream = new URL(typeof upstreamValidator === 'function'
         ? upstreamValidator(getUpstream()) : upstreamOrigin(getUpstream(), allowPublicUpstream));
-      if (Number(upstream.port || 80) === server.address().port) throw new FilterError('proxy_loop', 'CC Switch and filter must use different ports.', 503);
+      // A numeric port collision is only a loop when the upstream is on this
+      // host. Remote deployments legitimately use a Docker service name on a
+      // port that also exists inside the filter container (for example
+      // http://sub2api:8080 while the filter itself listens on 8080); treating
+      // different hosts as a loop would reject every real request.
+      if (isProxyLoopTarget(upstream, server.address().port)) {
+        throw new FilterError('proxy_loop', 'CC Switch and filter must use different ports.', 503);
+      }
       const headers = cleanHeaders(req.headers);
       delete headers['x-cpa-image-retried'];
       if (!preserveHost) headers.host = upstream.host;
@@ -2598,5 +2617,5 @@ await onStop({ifIdle, keepConfig});
   return server;
 }
 
-module.exports = {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, FilterError, filterResponsesRequest, localOrigin, upstreamOrigin, makeProxy,
+module.exports = {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, FilterError, filterResponsesRequest, localOrigin, upstreamOrigin, isProxyLoopTarget, makeProxy,
   decodeBody, retryDelayMs, outageDelay, nonRetryableBusiness, connectionPhaseOf, permanentTransportError};

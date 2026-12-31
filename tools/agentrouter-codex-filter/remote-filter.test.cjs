@@ -16,6 +16,7 @@ const {once} = require('node:events');
 const {createHash} = require('node:crypto');
 const remote = require('./remote-filter.cjs');
 const {normalizeContextGuardOptions} = require('./context-guard.cjs');
+const {isProxyLoopTarget} = require('./proxy.cjs');
 const {listenTestServer} = require('./test-loopback.cjs');
 
 const ROOT = __dirname;
@@ -909,4 +910,15 @@ test('graceful shutdown stops accepting requests and flushes atomic state/metric
   assert.equal(metrics.totals.success, 1);
   assertNoSecrets(files, ['shutdown-secret-key', 'shutdown-thread', 'finish before shutdown'], 'shutdown state');
   await assert.rejects(requestRaw(origin, '/__remote_filter__/health', {method: 'GET', timeoutMs: 1500}));
+});
+
+test('proxy loop guard is host-aware when a Docker service shares the local numeric port', () => {
+  const localPort = 8080;
+  assert.equal(isProxyLoopTarget(new URL('http://sub2api:8080'), localPort), false);
+  assert.equal(isProxyLoopTarget(new URL('http://sub2api:18080'), localPort), false);
+  assert.equal(isProxyLoopTarget(new URL('http://127.0.0.1:8080'), localPort), true);
+  assert.equal(isProxyLoopTarget(new URL('http://localhost:8080'), localPort), true);
+  assert.equal(isProxyLoopTarget(new URL('http://[::1]:8080'), localPort), true);
+  assert.equal(isProxyLoopTarget(new URL('http://127.0.0.1:8081'), localPort), false);
+  assert.equal(isProxyLoopTarget(new URL('https://127.0.0.1:443'), 443), true);
 });
