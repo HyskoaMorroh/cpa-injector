@@ -201,7 +201,7 @@ token.
   mirror the local guard policy; it is already covered by `bufferAlwaysModels`,
   so this is documentation/policy parity rather than a new behavior.
 
-## Continuity and heartbeat recovery (filter v50, package 12.11.0)
+## Continuity and heartbeat recovery (filter v51, package 12.12.0)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
@@ -245,6 +245,10 @@ token.
   relay protocol noise only for non-audio requests that have emitted no audio
   output. Audio requests, audio deltas, audio-bearing done frames and all
   unknown action frames continue to block replay.
+- `response.queued` is a content-free standard state and no longer sets the
+  `unsafeItem` evidence flag, so the existing once-only buffered
+  `internal_server_error` retry works after a queued opening. Unknown events,
+  hosted tools, generated content and audio output still block it.
 - A maximum-stream-duration error may retry once only before output; after
   output it remains terminal.
 - Local window/affinity capacities can be raised with

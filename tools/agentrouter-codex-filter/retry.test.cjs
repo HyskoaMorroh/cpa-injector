@@ -2285,6 +2285,36 @@ test('audio.done noise never unlocks replay for audio requests or prior audio ou
   }
 });
 
+test('queued and empty audio metadata still allow the bounded internal-error retry', async t => {
+  let attempts = 0;
+  const rows = [];
+  const {origin} = await fixture(t, async (req, res) => {
+    attempts++;
+    for await (const _ of req) {}
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (attempts === 1) {
+      res.write(sse('response.created', {response: {status: 'in_progress', output: []}}));
+      res.write(sse('response.queued', {response: {status: 'queued', output: []}}));
+      res.write('event: response.audio.done\ndata: {"type":"response.audio.done","sequence_number":2}\n\n');
+      res.end(sse('response.failed', {response: {status: 'failed', error: {
+        code: 'internal_server_error', type: 'server_error', message: 'temporary internal failure'}}}));
+      return;
+    }
+    res.end(sse('response.completed', {response: {status: 'completed', output: []}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    getAgentrouterModels: () => new Set(), bufferMode: 'buffer'
+  });
+  const response = await fetch(origin + '/responses', {
+    method: 'POST', body: JSON.stringify({model: 'fixture', stream: true, input: 'hello'})
+  });
+  const text = await response.text();
+  assert.equal(attempts, 2);
+  assert.match(text, /response\.completed/);
+  const error = rows.find(row => row.event === 'stream-error');
+  assert.equal(error.evidence.serverAction, false);
+  assert.equal(error.evidence.unsafeItem, false);
+});
+
 test('direct references, compact state and ambiguous signature errors do not trigger blind retries', async t => {
   const inputs = [{input: 'plain'}, {previous_response_id: 'bound', input: [{type: 'reasoning'}]},
     {input: [{type: 'compaction', encrypted_content: 'preserve'}, {type: 'reasoning'}]},

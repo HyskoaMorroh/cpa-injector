@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 50;
+const FILTER_VERSION = 51;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -2330,7 +2330,7 @@ await onStop({ifIdle, keepConfig});
               serverAction ||= !/^(?:ping|error|response\.(?:created|in_progress|queued|failed|incomplete|completed|output_item\.(?:added|done)|output_text\.(?:delta|done)|content_part\.(?:added|done)|reasoning(?:_summary)?_(?:text|part)\.(?:added|delta|done)|function_call_arguments\.(?:delta|done)|custom_tool_call_input\.(?:delta|done)))$/.test(event)
                 || [value,value.response].some(v=>v && ((v.item && !clientOnly.test(v.item.type)) ||
                   (Array.isArray(v.output) && v.output.some(i=>!clientOnly.test(i?.type)))));
-              evidence.unsafeItem ||= serverAction || !/^(?:ping|error|response\.(?:created|in_progress|failed|output_item\.(?:added|done)|output_text\.(?:delta|done)|content_part\.(?:added|done)|reasoning(?:_summary)?_(?:text|part)\.(?:added|delta|done)))$/.test(event)
+              evidence.unsafeItem ||= serverAction || !/^(?:ping|error|response\.(?:created|in_progress|queued|failed|output_item\.(?:added|done)|output_text\.(?:delta|done)|content_part\.(?:added|done)|reasoning(?:_summary)?_(?:text|part)\.(?:added|delta|done)))$/.test(event)
                 || [value,value.response].some(v => v && (v.output?.length || v.tool_calls?.length || v.choices?.length ||
                   (v.item && !['message','reasoning'].includes(v.item.type)) || (v.delta && typeof v.delta !== 'string')));
               evidence.reasoning ||= event.startsWith('response.reasoning');
