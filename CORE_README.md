@@ -593,7 +593,7 @@ token.
 - Full receipts and boundaries are in
   `docs/V8凭据路径契约归一化修复-20270102.md` and tutorial section 74.
 
-### Follow-up audit findings (not fixed in this change)
+### Follow-up audit findings (items 1–3 fixed later on 2027-01-02)
 
 - V8 add-only (`--add-new-upstreams`) currently falls into normal migration
   for V8 input and can rewrite existing entries (for example strip `prefix`),
@@ -607,8 +607,66 @@ token.
   current group-field branches are not covered by the guard/parser. Canonical
   vs historical alias conflicts fail closed while the official parser prefers
   canonical. The simplified test fixtures do not cover these cases.
-- These are reported in `docs/V8凭据路径契约归一化修复-20270102.md`; the
-  original layout-error fix and its 11+21 tests passing do not close them.
+- Follow-up work in tutorial section 75 fixed items 1–3: V8 add-only now
+  keeps the source `prefix` (the official-contract normalization still
+  reserializes, so byte-identical old text is not promised), group null and
+  `connection-pool` inheritance follow `ExpandV8Groups`, and a providerless
+  explicit V8 round-trips. Tests are now 14 V8-conversion and 26 add-only.
+- Unknown provider aliases and partial group-field/layout guard coverage
+  remain. The initial layout-error fix and its original 11+21 test receipt
+  did not close those cases; see tutorial section 74 and 75.
+
+## Model-matrix completion, add-only placeholders, and filter v65 (2027-01-02)
+
+- Local generator (`cpa_account_injector.py`, `cli_proxy_v8.py`,
+  `site_inventory.py`, `browser_inventory.py`; excluded from the pushable
+  repository): `--add-new-upstreams` now retains every accounts.txt declared
+  type. A declared type with no usable directory gets
+  `cpa-disabled-placeholder` + `weight: 0` + `excluded-models: ["*"]` for flat
+  sections, or provider `disabled: true` + per-key `weight: 0` for
+  OpenAI-compatibility (which has no `excluded-models` field). Undeclared
+  cross-types are added only from this key's complete B directory when the
+  final type/family/low-tier/catalogue-floor policy leaves a usable model;
+  failed keys never borrow a sibling key's models. Explicit `replace: []` is
+  also retained as a placeholder in add-only; ordinary full generation keeps
+  its prior skip semantics. Flash is capped to the highest version per
+  site/type in dedupe, final pruning, and source-history fallback; Gemini no
+  longer drops custom non-pro ids by the old modality heuristic;
+  `allow_operator_listing: true` is accepted (the explicit
+  `linuxdo_screenshot_only` exception is documented rather than hidden).
+- Follow-up V8 work: group `null` overrides are skipped and
+  `connection-pool` is merged onto group defaults; `auth-index` fields are
+  removed and illegal OpenAI `disable-image-generation` fails closed;
+  providerless explicit V8 round-trips; add-only V8 keeps the old `prefix`
+  field (official-contract normalization still reserializes, so old text is
+  not promised byte-identical). Unknown provider aliases and partial layout
+  guards remain open.
+- 404 reader is scoped to host+section+Key+model and `record_model_404` now
+  stores only a key fingerprint, never the plaintext key. The generator does
+  not issue inference requests, so it does not produce 404 evidence itself;
+  runtime model-level cooling handles live 404s without deleting accounts or
+  upstreams. The optional directory TTL file consumes externally written
+  receipts; do not describe it as automatically populated.
+- Test receipts for the local source: `tests.test_add_new_upstreams` 26 passed,
+  `tests.test_cli_proxy_v8_export` 14 passed, `tests.test_models` 77 passed.
+  Full suite: 2242 passed, 45 environment-skipped, 0 failed (940.3 s, Python 3.14.7 + Windows); tutorial section 75 contains the wider receipts.
+- Pushed filter core commit: `2f2a99a` (`fix(filter): harden replay safety and
+  upstream contracts (v65)`, `FILTER_VERSION=65`, package 12.25.0). It includes
+  the audited 21 positive functional files plus version/test updates:
+  Sub2API ingress-capacity contract, terminal evidence/isolation, one-shot
+  image replay boundary, high assistant-turn windows, delayed compact
+  fallback, Pirten 1.17 static limits, read-only SQLite retry observation,
+  loopback dashboard port checks, and remote HTML isolation.
+- Filter receipts: `npm test` 529/529, `npm run check` and online
+  `npm run build` exit 0; core CI `53189235606` core/dispatch success; the
+  dispatch run `53189424636` and final cpa2sub2api push run `53189771691`
+  succeeded. Final Docker Hub `cpa2sub2api-filter:latest` digest
+  `sha256:f11921c3dfab9d02f0daf8e53e0d7ecbc0da7abc0d06ec9dd1e7abd6686cde6c`
+  records injector `2f2a99a` and cpa2sub2api `dac9e9b`; cpa-injector's own
+  workflow does not push Docker Hub images. Local generator source fixes are
+  still not pushed; the old packaged EXE predates them.
+- Details: `docs/只新增占位与模型矩阵补全-20270102.md`,
+  `docs/过滤器v65-正向增量与发布-20270102.md`, and tutorial sections 74/75.
 
 ## Automatic dynamic delivery restored (2027-01-01)
 
