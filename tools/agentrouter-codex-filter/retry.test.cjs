@@ -3432,6 +3432,90 @@ test('explicit text-only and model-not-found failures keep the original response
  }
 });
 
+test('Sub2API request-body buffering capacity is retried in buffered mode', async t => {
+  const guard = {version: 1, enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000,
+    bufferModels: [], bufferAlwaysModels: ['capacity-buffer-model'], bufferMinTurns: 0};
+  for (const shape of [
+    {type: 'invalid_request_error', code: 'model_not_found', message: 'Request body buffering capacity is exhausted; retry later'},
+    {type: 'service_unavailable_error', code: 'server_is_overloaded', message: 'Request body buffering capacity is exhausted; retry later'}
+  ]) {
+    let calls = 0;
+    const rows = [];
+    const {origin} = await fixture(t, (req, res) => {
+      req.resume(); calls++;
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      if (calls === 1) res.end(sse('response.failed', {response: {status: 'failed', error: shape}}));
+      else res.end(sse('response.output_text.delta', {delta: 'capacity retry recovered'})
+        + sse('response.completed', {response: {status: 'completed', output: [], usage: {total_tokens: 1}}}));
+    }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard});
+    const response = await fetch(origin + '/responses', {method: 'POST',
+      headers: {'content-type': 'application/json', 'session-id': 'capacity-buffer-thread'},
+      body: JSON.stringify({model: 'capacity-buffer-model', stream: true,
+        input: [{type: 'message', role: 'user', content: 'capacity retry'}]})});
+    const text = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(text, /capacity retry recovered/);
+    assert.doesNotMatch(text, /response\.failed/);
+    assert.equal(calls, 2);
+    assert.ok(rows.some(row => row.event === 'stream-error' && row.kind === 'availability'
+      && row.diagnosticCode === 'request_body_buffering_capacity'));
+    assert.ok(rows.some(row => row.event === 'retry-scheduled' && row.kind === 'availability'));
+  }
+});
+
+test('buffering capacity exhaustion is returned as retryable overload, not model_not_found', async t => {
+  const guard = {version: 1, enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000,
+    bufferModels: [], bufferAlwaysModels: ['capacity-buffer-model'], bufferMinTurns: 0};
+  let calls = 0;
+  const rows = [];
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume(); calls++;
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.end(sse('response.failed', {response: {status: 'failed', error: {type: 'invalid_request_error',
+      code: 'model_not_found', message: 'Request body buffering capacity is exhausted; retry later'}}}));
+  }, (event, data) => rows.push({event, ...data}), {
+    getContextGuardConfig: () => guard, streamWaitBudgetMs: 50, retryDelay: () => 9500
+  });
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'capacity-exhausted-thread'},
+    body: JSON.stringify({model: 'capacity-buffer-model', stream: true,
+      input: [{type: 'message', role: 'user', content: 'capacity exhausted'}]})});
+  const body = await response.json();
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('retry-after'), '1');
+  assert.equal(body.error.type, 'service_unavailable_error');
+  assert.equal(body.error.code, 'server_is_overloaded');
+  assert.equal(body.error.message, 'Request body buffering capacity is exhausted; retry later');
+  assert.equal(calls, 1);
+  assert.ok(rows.some(row => row.event === 'stream-error' && row.kind === 'availability'
+    && row.diagnosticCode === 'request_body_buffering_capacity'));
+  assert.ok(rows.some(row => row.event === 'retry-exhausted'));
+});
+
+test('genuine model_not_found remains terminal and is not retried', async t => {
+  const guard = {version: 1, enabled: true, turnLimit: 90, inputItemLimit: 800,
+    contextWindowTokens: 1000000, autoCompactTokenLimit: 950000,
+    bufferModels: [], bufferAlwaysModels: ['capacity-buffer-model'], bufferMinTurns: 0};
+  let calls = 0;
+  const rows = [];
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume(); calls++;
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    res.end(sse('response.failed', {response: {status: 'failed', error: {type: 'invalid_request_error',
+      code: 'model_not_found', message: 'The model gpt-x does not exist'}}}));
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard});
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'genuine-model-missing-thread'},
+    body: JSON.stringify({model: 'capacity-buffer-model', stream: true,
+      input: [{type: 'message', role: 'user', content: 'genuine missing model'}]})});
+  const body = await response.json();
+  assert.equal(calls, 1);
+  assert.equal(body.error.code, 'model_not_found');
+  assert.equal(rows.some(row => row.event === 'retry-scheduled'), false);
+});
+
 test('written requests are not duplicated on a header timeout, even with available retry budget',async t=>{
   let calls=0;const rows=[];
   const {origin}=await fixture(t,async(req,res)=>{for await(const c of req){}calls++;},

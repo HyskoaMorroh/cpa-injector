@@ -478,10 +478,24 @@ function createSseUsageTransform(decision, onSignal = () => {}, frameLimit = 8 *
   });
 }
 
+const REQUEST_BODY_CAPACITY_PATTERN = /request body buffering capacity is exhausted|request body memory budget (?:is )?exhausted/i;
+function requestBodyCapacityError(value) {
+  const error = value?.error || value?.response?.error || value;
+  const message = typeof error === 'string' ? error : (typeof error?.message === 'string' ? error.message : '');
+  if (!REQUEST_BODY_CAPACITY_PATTERN.test(message)) return null;
+  return error && typeof error === 'object' ? error : {message};
+}
+
 function errorDiagnostic(value) {
   const error = value?.error || value?.response?.error || value;
   const message = typeof error === 'string' ? error : String(error?.message || '');
   const code = String(error?.code || error?.type || '').toLowerCase();
+  // Some Sub2API deployments report temporary ingress request-body buffer
+  // exhaustion as model_not_found. That is a retryable availability failure,
+  // not a missing model. Keep the distinction narrow so genuine model_not_found
+  // remain terminal; also recognize the corrected upstream shape.
+  if (requestBodyCapacityError(value)) return {code:'request_body_buffering_capacity',kind:'availability'};
+  if (code === 'server_is_overloaded') return {code:'upstream_overloaded',kind:'availability'};
   // Consult the rejecting envelope only. Generated output, the rest of the
   // conversation and unrelated usage numbers cannot establish a hard cap.
   // Only an explicit context-capacity statement is usable as a number. A
@@ -828,7 +842,7 @@ module.exports = {DEFAULTS, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, S
   contextGuardScopeMatches,
   getThreadId, hasSessionHeader, hasCompactionState, historyReplies, isNativeCompactionRequest,
   evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseFrame, rewriteSseBody, createSseUsageTransform,
-  errorDiagnostic, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
+  errorDiagnostic, requestBodyCapacityError, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
   createContextGuardLoader};
 
 const ACCOUNT_HEADERS = ['x-cpa-route-id','x-cpa-account-fingerprint', 'x-sub2api-account-id', 'x-cpa-account-id',

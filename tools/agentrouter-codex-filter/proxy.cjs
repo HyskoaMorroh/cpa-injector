@@ -10,7 +10,7 @@ const {timingSafeEqual, createHash, randomBytes} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
 const {DEFAULTS: DEFAULT_CONTEXT_GUARD, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, getThreadId, hasSessionHeader,
   hasCompactionState,
-  evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseBody, createSseUsageTransform, errorDiagnostic, observedLimitPolicy,
+  evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseBody, createSseUsageTransform, errorDiagnostic, requestBodyCapacityError, observedLimitPolicy,
   mergeObservedLimitRule, contextWindowKey, isCompactionRejection,
   extractAccountFingerprint,
   isNativeCompactionRequest, contextGuardBufferDecision, contextGuardScopeMatches} = require('./context-guard.cjs');
@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 61;
+const FILTER_VERSION = 62;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -2888,10 +2888,18 @@ await onStop({ifIdle, keepConfig});
                   }
                   settled = true; detach(); discard();
                   // Failed output must not be delivered as executable client tools.
-                  finishError({statusCode: 502, headers: {}}, Buffer.from(JSON.stringify({error:
-                    missingDetails ? {type: 'upstream_error', code: 'upstream_failed_without_details',
+                  // A legacy Sub2API request-body overload can carry code
+                  // model_not_found; normalize it to the corrected retryable
+                  // overload shape so Codex does not claim the model is gone.
+                  const capacityError = requestBodyCapacityError(value);
+                  const finalError = capacityError
+                    ? {...capacityError, type: 'service_unavailable_error', code: 'server_is_overloaded'}
+                    : missingDetails ? {type: 'upstream_error', code: 'upstream_failed_without_details',
                       message: 'Upstream returned response.failed without error details; the filter retry limit or deadline was reached.'}
-                      : value.error || value.response?.error || value})));
+                    : value.error || value.response?.error || value;
+                  finishError(capacityError
+                    ? {statusCode: 503, headers: {'content-type': 'application/json', 'retry-after': '1'}}
+                    : {statusCode: 502, headers: {}}, Buffer.from(JSON.stringify({error: finalError})));
                   return;
                 }
                  if (event === 'response.completed') {
@@ -3194,7 +3202,8 @@ await onStop({ifIdle, keepConfig});
             const specificCodes = new Set(['session_turn_limit_exceeded', 'input_item_limit_exceeded',
                 'source_model_unavailable', 'model_not_found', 'unsupported_input_modality',
                 'upstream_stream_duration_exceeded', 'upstream_http2_stream_error',
-                'upstream_response_stream_interrupted', 'upstream_overloaded']);
+                'upstream_response_stream_interrupted', 'upstream_overloaded',
+                'request_body_buffering_capacity']);
               const errorCode = authUnavailable(value || decoded) ? 'auth_unavailable' : response.statusCode === 400 && !kind && diagnostic.code === 'upstream_error' ? 'upstream_error'
                 : albBadRequest ? 'alb_bad_request'
                 : specificCodes.has(diagnostic.code) ? diagnostic.code : kind ? errorLabel(kind) : diagnostic.code || code;
@@ -3299,7 +3308,11 @@ await onStop({ifIdle, keepConfig});
             }
             if (schedule(kind, response, errorCode)) { settled = true; discard(); return; }
             settled = true;
-            finishError(response, errorBody);
+            const capacityError = requestBodyCapacityError(value);
+            if (capacityError) {
+              finishError({statusCode: 503, headers: {'content-type': 'application/json', 'retry-after': '1'}},
+                Buffer.from(JSON.stringify({error: {...capacityError, type: 'service_unavailable_error', code: 'server_is_overloaded'}})));
+            } else finishError(response, errorBody);
           };
           response.on('data', collect);
           response.once('end', completed);

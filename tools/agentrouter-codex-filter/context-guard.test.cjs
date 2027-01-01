@@ -212,6 +212,13 @@ test('diagnostics distinguish turn, item, model, and post-output stream errors',
   assert.equal(errorDiagnostic({error: {type: 'invalid_request_error', message: 'Maximum of 1000 items allowed in input'}}).code, 'input_item_limit_exceeded');
   assert.equal(errorDiagnostic({error: {code: 'source_model_unavailable'}}).kind, 'modelUnavailable');
   assert.equal(errorDiagnostic({error: {code: 'upstream_http2_stream_error'}}).kind, 'transport');
+  const capacity = errorDiagnostic({error: {type: 'invalid_request_error', code: 'model_not_found',
+    message: 'Request body buffering capacity is exhausted; retry later'}});
+  assert.equal(capacity.kind, 'availability');
+  assert.equal(capacity.code, 'request_body_buffering_capacity');
+  assert.equal(errorDiagnostic({error: {type: 'service_unavailable_error', code: 'server_is_overloaded',
+    message: 'Request body buffering capacity is exhausted; retry later'}}).kind, 'availability');
+  assert.equal(errorDiagnostic({error: {code: 'model_not_found', message: 'model not found'}}).kind, 'modelUnavailable');
 });
 
 test('thread affinity persists only a hashed key and survives compaction changing the first message', t => {
