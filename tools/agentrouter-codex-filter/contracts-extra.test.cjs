@@ -75,6 +75,12 @@ test('Pirten counts require an actual rejection, approximate context never becom
   assert.equal(errorDiagnostic({error:{message:'quota '+text}}).hardTurnLimit,undefined);
   const near=errorDiagnostic({error:{message:'当前会话上下文已接近 '+signals.nearK+' K 上限，请直接新开一个会话继续'}});
   assert.equal(near.nearK,signals.nearK);assert.equal(near.hardContextTokens,null);
+  if ((signals.nearKs || []).includes(1024)) {
+    const oneM=errorDiagnostic({error:{message:'当前会话输入上下文已达到 1 M 上限，建议在新会话中继续。'}});
+    assert.equal(oneM.code,'context_length_exceeded');
+    assert.equal(oneM.nearK,1024);
+    assert.equal(oneM.hardContextTokens,null);
+  }
   assert.equal(errorDiagnostic({output_text:text}).hardTurnLimit,undefined);
 });
 test('Pirten signal extraction supports the 1.10 handoff without exposing local regexes',()=>{
@@ -100,6 +106,33 @@ test('Pirten 1.14+ extracts session limits without evaluating the downloaded reg
   assert.equal(recognizeSignal('当前会话已达 80 轮上限，请新开会话继续。',signals)?.hardTurnLimit,80);
   assert.equal(recognizeSignal('单会话助手轮数已达 100 轮上限，请新开会话继续',signals)?.hardTurnLimit,100);
   assert.equal(recognizeSignal('本会话累计调用已达 101 次上限，请新开会话继续',signals),null);
+});
+test('Pirten 1.17 dynamic context patterns accept 250K/1M and handoff variants without executing source regexes',()=>{
+  const {extractSignals,recognizeSignal}=require('./pirten-adapter.cjs');
+  const source=[
+    String.raw`const sessionLimit = /(?:(?:(?:本|当前|单)会话)?累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(?:95|100)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100)\s*轮|当前会话已达\s*(?:95|100)\s*次)\s*上限/`,
+    String.raw`const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/`,
+    String.raw`const callLimitError = new RegExp(sessionLimit.source +`,
+    String.raw`  /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?/.source + handoffAdvice.source)`,
+    String.raw`const contextLimit = /(?:输入)?上下文(?:已接近|已达到?|达到)\s*(?:250\s*K|1\s*M)\s*上限/i`,
+    String.raw`const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')`
+  ].join('\n');
+  const signals=extractSignals(source,'1.17.0');
+  assert.equal(signals.calls,100);
+  assert.deepEqual(signals.limits,[80,95,100]);
+  assert.equal(signals.nearK,250);
+  assert.deepEqual(signals.nearKs,[250,1024]);
+  assert.equal(signals.fallback,false);
+  assert.equal(signals.syntax,'session-limit-v2');
+  for (const [message,nearK] of [
+    ['当前会话上下文已接近 250K 上限，请直接新开一个会话继续',250],
+    ['当前会话输入上下文已达 1M 上限，请直接新开一个会话继续。',1024],
+    ['当前会话输入上下文已达到 1 M 上限，建议在新会话中继续。',1024],
+    ['Gemini 输入上下文已达到 1 M 上限，建议在新会话中继续。',1024],
+  ]) assert.equal(recognizeSignal(message,signals)?.nearK,nearK);
+  assert.equal(recognizeSignal('当前会话已达 100 轮上限，建议整理交接摘要后在新会话中继续。',signals)?.hardTurnLimit,100);
+  assert.equal(recognizeSignal('本会话累计调用已达 95 次上限，跨日不清零，重发也可能计次。请新开会话继续。',signals)?.hardTurnLimit,95);
+  assert.equal(recognizeSignal('当前会话输入上下文已达到 2M 上限，请直接新开一个会话继续。',signals),null);
 });
 test('the running filter uses the verified budget and timers without a request to an upstream',async t=>{
   const {makeProxy,ADMIN}=require('./proxy.cjs');

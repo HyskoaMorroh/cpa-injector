@@ -670,7 +670,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, remote.REMOTE_SERVICE);
-assert.equal(health.json.filterVersion, 63);
+assert.equal(health.json.filterVersion, 64);
   assert.equal(health.json.upstream, stub.origin);
   assert.equal(health.json.guard.enabled, true);
   assert.equal(health.json.guard.turnLimit, 90);
@@ -846,7 +846,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
   });
   assert.equal(snapshot.status, 200);
   assert.ok(snapshot.json.snapshot.totals.requests >= 1);
-  assert.equal(snapshot.json.state.filterVersion, 63);
+  assert.equal(snapshot.json.state.filterVersion, 64);
   assert.equal(snapshot.json.state.state, 'filtering');
   assert.equal(snapshot.json.state.upstream, stub.origin);
   assert.equal(snapshot.json.state.contextGuard.enabled, true);
@@ -904,7 +904,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
     assert.ok(dataLine, 'SSE frame carries a snapshot');
     return JSON.parse(dataLine.slice(6));
   });
-  assert.equal(payloads[0].state.filterVersion, 63);
+  assert.equal(payloads[0].state.filterVersion, 64);
   assert.ok(payloads[1].snapshot.totals.requests >= 1);
   assert.equal(payloads[1].state.observer.status, 'ready');
   assert.equal(payloads[1].state.observer.counts.channels, 0);
@@ -2084,7 +2084,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const selfJson = JSON.parse(selfCheck.stdout.trim().split(/\r?\n/).pop());
   assert.equal(selfJson.event, 'self-check');
   assert.equal(selfJson.ok, true);
-  assert.equal(selfJson.filterVersion, 63);
+  assert.equal(selfJson.filterVersion, 64);
   assert.equal(selfJson.upstream, stub.origin);
   assert.equal(selfJson.policyPath, policyPath);
   assert.equal(selfJson.guard.enabled, true);
@@ -2117,7 +2117,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const healthJson = JSON.parse(healthy.stdout.trim().split(/\r?\n/).pop());
   assert.equal(healthJson.event, 'healthcheck');
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.filterVersion, 63);
+  assert.equal(healthJson.filterVersion, 64);
   assert.equal(healthJson.upstream, stub.origin);
 
   // A closed loopback port must make --healthcheck fail.
