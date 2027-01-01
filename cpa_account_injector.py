@@ -10053,19 +10053,21 @@ def _validate_config_layout(document: dict[str, Any]) -> None:
     # The official V8 document stores provider groups under a mapping
     # api-keys.<family>, while legacy's top-level api-keys is a flat list of
     # client API keys.  Any mapping shape is a residual V8 provider map, even
-    # for a family this writer has not learned yet.  The same applies to the
-    # V8-only container roots: legacy exposes their effective fields at the
-    # top level, never as oauth/upstream/providers mappings.
+    # for a family this writer has not learned yet, so reject it as a whole.
     if isinstance(document.get("api-keys"), dict):
         reject()
-    if any(key in document for key in ("oauth", "upstream", "providers")):
-        reject()
-    # Keep the focused historical-path guard as a second line of defence for
-    # any future container shape that reaches this legacy validation step.
-    paths = [("api-keys", family) for family in
-             ("claude", "codex", "gemini", "openai-compatibility")]
+    # Unrelated operator mappings under oauth/upstream/providers are real
+    # legacy input and must be preserved.  Only reject paths that the current
+    # V8 parser can map onto the legacy API-key provider families or the
+    # known shared provider settings.  Unknown API-key families are already
+    # rejected by the api-keys mapping guard above and by the live V8
+    # conversion contract.
+    api_key_families = ("claude", "codex", "gemini", "interactions",
+                        "vertex", "xai", "meta", "openai-compatibility")
+    paths = [("api-keys", family) for family in api_key_families]
     paths.extend((root + (family,)) for root in
                  (("oauth", "providers"), ("upstream",)) for family in ("claude", "codex"))
+    paths.extend(("oauth", "providers", family) for family in api_key_families)
     paths.append(("providers", "codex", "optimize-multi-agent-v2"))
     for path in paths:
         current: Any = document

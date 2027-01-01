@@ -222,16 +222,22 @@ api-keys:
                     base.format(extra=extra, key_extra=key_extra),
                     source_tag="v8.1.11", config_v8_source=V8_SOURCE)
 
-    def test_legacy_layout_guard_rejects_all_residual_v8_provider_containers(self):
+    def test_legacy_layout_guard_rejects_v8_api_key_maps_and_keeps_unrelated_mappings(self):
         for document in (
                 {"api-keys": {"interactions": []}},
-                {"upstream": {"unknownprovider": {}}},
-                {"oauth": {"providers": {"gemini": {}}}},
-                {"providers": {"xai": {}}}):
+                {"api-keys": {"brand-new-provider": []}},
+                {"oauth": {"providers": {"gemini": {}}}}):
             with self.subTest(document=document), self.assertRaises(
                     core._integrity_module().ConfigError):
                 core._validate_config_layout(document)
-        core._validate_config_layout({"api-keys": ["synthetic-client-key"], "codex-api-key": []})
+        for document in (
+                {"api-keys": ["synthetic-client-key"], "codex-api-key": []},
+                {"upstream": {"unknownprovider": {}}},
+                {"providers": {"xai": {}}},
+                {"oauth": {"auth-dir": "fixture-auth",
+                           "providers": {"antigravity": {}}}}):
+            with self.subTest(document=document):
+                core._validate_config_layout(document)
 
     def test_v8_openai_group_removes_auth_index_and_rejects_image_flag(self):
         clean = """config-version: 8
