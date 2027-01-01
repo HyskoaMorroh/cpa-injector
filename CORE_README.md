@@ -527,6 +527,22 @@ A push runs the core checks and notifies `cpa2sub2api`. Do not run a service
 from a working tree that still points at a local test runtime; the production
 adapter is started only from the built image.
 
+## Operator documentation synchronization rule (2027-01-01)
+
+The operator's fixed rule (recorded in the local `AGENTS.md`) is that **every
+change to this project must also update the local illustrated tutorial**
+`docs/VPS全链路部署与故障排查-20261209.html`. This applies to code, tests,
+configuration, scripts, toolkit menus, rules, versions, images, deployment or
+rollback, documentation, and source contracts. The HTML update must include
+the date, change summary, executed commands, key output or timeline, at least
+one new or updated image under `docs/images/` that is actually referenced by
+the HTML, acceptance evidence, and boundaries or rollback notes. A pure
+documentation, test, rule or synchronization change is not exempt. Work is not
+complete until the illustrated HTML tutorial has been updated. The tutorial
+and `AGENTS.md` are local operator files and are intentionally not part of
+this narrow published core repository; see the local
+`docs/图文教程同步与固定规矩-20270101.md` for the 2027-01-01 record.
+
 ## Boundaries
 
 - A response that has already delivered semantic output is never replayed.
