@@ -650,7 +650,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.deepEqual(upstreamRequest.body, body);
 
   // The real compression/context-guard path ran under the shipped policy.
-  assert.ok(service.logs.some(entry => entry.event === 'compression-skipped' || entry.event === 'compression-applied'));
+  await waitFor(() => service.logs.some(entry => entry.event === 'compression-skipped' || entry.event === 'compression-applied'));
 
   // GET passthrough on both allowed paths, with the original Host kept.
   for (const probe of ['/v1/responses?probe=1', '/v1/responses/compact?probe=2']) {
@@ -1849,7 +1849,7 @@ test('stateful previous_response_id/conversation/encrypted-compaction/store/back
     assert.deepEqual(stub.requests[index].body, bodies[index], 'request body ' + index + ' must be unchanged');
   }
   // Stateful requests take the preserve-only lane instead of being rejected.
-  assert.equal(service.logs.filter(entry => entry.event === 'state-preserved').length, bodies.length);
+  await waitFor(() => service.logs.filter(entry => entry.event === 'state-preserved').length === bodies.length);
   assert.equal(service.logs.some(entry => entry.event === 'bypassed'), false);
   assert.equal(service.logs.some(entry => entry.event === 'filtered'), false);
 
@@ -1895,7 +1895,7 @@ test('context guard emits synthetic usage at the threshold and hot-reloads the t
   const third = await send();
   assert.equal(third.status, 200);
   assert.equal(completedUsage(third.text).total_tokens, 901, 'synthetic usage must be raised to signalTokens');
-  assert.ok(service.logs.some(entry => entry.event === 'context-guard-signal'));
+  await waitFor(() => service.logs.some(entry => entry.event === 'context-guard-signal'));
 
   await waitFor(() => readJsonFile(path.join(service.stateDir, 'metrics.json'))?.totals?.requests === 3);
   const health = await requestRaw(service.origin, '/__remote_filter__/health', {method: 'GET'});

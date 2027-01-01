@@ -3497,6 +3497,11 @@ test('wait budget evidence separates server delay from local backoff without rep
     }, (event,data) => rows.push({event,...data}), {streamWaitBudgetMs:50,retryDelay:()=>9500});
     const result = await fetch(origin+'/responses',{method:'POST',body:'{"input":"t","stream":true}'});
     assert.equal(result.status,524); assert.equal(await result.text(),'timeout'); assert.equal(count,1);
+    // The retry policy can log its rejection just after the upstream body has
+    // been relayed, so wait for the evidence instead of sampling too early.
+    for (let deadline = Date.now() + 2000; !rows.some(row => row.event === 'retry-exhausted') && Date.now() < deadline;) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
     const evidence = rows.find(row=>row.event==='retry-exhausted');
     assert.ok(evidence?.waitBudgetExceeded);
     assert.equal(evidence.retries,0); assert.equal(evidence.serverFloorMs,floor);

@@ -401,9 +401,11 @@ token.
   `8e89f988…`, `magpie-save-xingchi-100` `efebc410…`, plus validated
   references `cli-proxy-api 96d7d7bb…`, `cpamp bf2cc8ac…`, `sub2api 73c6954c…`,
   `headroom 2d0fb057…`, `cc-haha 373ec6c3…` and `agentrouter bb256cc5…`.
-  A one-off timing test failure (`wait budget evidence…`, 50 ms budget)
-  appeared once in the isolated run and passed on rerun and 30 standalone
-  repetitions; no production behavior was changed for it.
+  Two asynchronous-log assertions were observed failing once each under
+  CI/isolated load (`wait budget evidence…`, 50 ms budget, and the remote
+  context-guard synthetic usage test). Both read child-process or proxy logs
+  before the log event arrived; the tests now wait for the event before making
+  the same assertions. No production behavior was changed for them.
 
 ## Continuity and heartbeat recovery (v52 baseline, retained through v61)
 
