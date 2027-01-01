@@ -528,7 +528,46 @@ token.
   separately as the Codex client UI issue tracked by openai/codex#50924; the
   observed screenshot was taken while the turn was still active.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v63)
+## Pirten 1.17 dynamic context limits (filter v64, package 12.24.0)
+
+- The scheduled cpa2sub2api run `53127356806` failed its injector job on
+  2027-01-01 with `incompatible source contract for
+  magpie-pirten-turn-guard: missing Pirten signal contextLimitError`.
+  Upstream `magpie-pirten-turn-guard` 1.17.0 (`b5c3c67…`) no longer declares
+  `contextLimitError` as a literal regex. It now builds it from
+  `contextLimit.source` plus `handoffAdvice.source`, and its context-limit
+  messages use 250K or 1M thresholds and new handoff advice such as
+  “建议整理交接摘要后在新会话中继续”. This was an upstream contract change,
+  not a v63 regression.
+- v64 (`41ac9f36…`) extends `pirten-adapter.cjs` with static extraction of the
+  bounded numeric alternatives. It reads the threshold literals and validates
+  the downloaded structure; it never executes downloaded regular expressions.
+  `250K` and `1M` (including the `1 M` spelling) are normalized to
+  `nearK=250` / `nearK=1024` with `nearThresholds`; the old single-threshold
+  1.15 signal shape is preserved. The adapter recognizes the `输入上下文`
+  prefix and current handoff-advice variants and rejects unsupported
+  thresholds such as 2M.
+- Verification: `npm run check` exited 0, Pirten-focused tests passed 5/5,
+  the real 1.17.0 checkout passed `validatePirten` with calls=100,
+  limits=[80,95,100], nearK=250 and nearKs=[250,1024], and the complete suite
+  passed **452/452**. The isolated online build wrote manifest
+  `updatedAt=2027-01-01T13:47:05.816Z` and recorded Pirten `b5c3c67…` as
+  `ok=true`. Core CI `53147321727` succeeded; cpa2sub2api dispatch
+  `53147550107` succeeded and published filter digest
+  `sha256:461d9859…` (`filterVersion=64`, injector `41ac9f36…`). ARM1 and ARM2
+  switched new traffic during the 14:00 UTC run; ARM2 completed cleanup at
+  `14:00:36Z`, while ARM1 kept the v63 container until its remaining long
+  stream ends and served new requests from v64 meanwhile.
+- Boundaries: unsupported Pirten contract shapes still fail closed at build
+  time; the filter still does not choose Sub2API accounts or own failover.
+  The runtime/config-sync updater was separately paused at `14:13:31Z`: its
+  300-second drain windows caused real 503 responses while long streams were
+  active, and the available `32d6d78` candidate contains documentation-only
+  changes relative to the running `97f89e5`. No billed probe was issued. See
+  the project `docs/自动更新故障复盘与Pirten1.17-v64-20270101.md` for the
+  operational timeline and the pending blue-green/idle-precheck decision.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v64)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
