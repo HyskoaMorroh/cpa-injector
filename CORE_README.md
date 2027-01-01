@@ -406,6 +406,22 @@ token.
   context-guard synthetic usage test). Both read child-process or proxy logs
   before the log event arrived; the tests now wait for the event before making
   the same assertions. No production behavior was changed for them.
+- After the test-synchronization commit `e3c50f2`, core CI run `53106082781`
+  passed. The dispatched filter build (`cpa2sub2api` run `53106279669`) resolved
+  the actual deployed upstream pins at `2027-01-01T07:23:10.017Z`:
+  `magpie-pirten-turn-guard ac6b028…`, `magpie-compress-core 8e89f988…`,
+  `magpie-save-xingchi-100 efebc410…`, and references
+  `cli-proxy-api 96d7d7bb…`, `cpamp bf2cc8ac…`, `sub2api 73c6954c…`,
+  `headroom 2d0fb057…`, `cc-haha 6ee5047d…` and `agentrouter bb256cc5…`.
+  Fast-moving reference repositories such as `cc-haha` are re-resolved on every
+  build; these values are build receipts, not fixed pins.
+- The published filter image (`sha256:a5cec204…`, 07:26:17 UTC) was promoted
+  automatically by each host's 5-minute filter timer. ARM1 completed at
+  07:32:26 UTC and ARM2 at 07:30:35 UTC; both now report `filterVersion=61`,
+  injector `e3c50f2…`, the same managed image
+  `sha256:c021094ea9f9…`, healthy status, the original Nginx config hashes
+  and no leftover candidate container. The local operator filter remained
+  stopped throughout.
 
 ## Continuity and heartbeat recovery (v52 baseline, retained through v61)
 
