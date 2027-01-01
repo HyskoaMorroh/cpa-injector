@@ -577,31 +577,37 @@ token.
   CPAMP main and Sub2API main at build time, then binds and validates those
   resolved commits. The image updater follows the immutable digest published
   under `latest`; no upstream commit or version is pinned in production code.
-- The updater has been operating continuously since the temporary stop was
-  removed. Its final revision `ff5cbd7` was deployed at `16:31:44Z`. Normal
-  promotion now polls non-blocking exclusive release admission: a failed probe
+- The final updater revision `168f9c5` was deployed at `17:40:40Z`. Normal
+  promotion polls non-blocking exclusive release admission: a failed probe
   returns a distinct busy status without taking a lock, logging a drain or
-  blocking new traffic. Once the kernel grants the idle exclusive lease, the
-  updater rechecks runtime idleness under that lease, then runs the preserved
-  post-lock checks, transaction and rollback path. The older
-  `wait_for_runtime_idle`/`nowait` definitions and the rollback-only bounded
-  drain remain; runtime/config-sync lock files, functions and comments were not
-  changed. See `docs/自动更新恢复与空闲窗口晋级-20270101.md` for exact code
-  and test receipts.
-- Filter delivery remained automatic throughout the runtime-updater incident.
-  After the final build published filter digest `sha256:5d124620…` at
-  `16:28:11Z`, ARM1 filter moved automatically to revision `ff5cbd7…`, image ID
-  `sha256:e80e3c06…`, started at `16:32:20Z` and is healthy. The earlier
-  blue-green rollout to image `sha256:c66de712…`, injector `cfeae510…` and
-  `filterVersion=64` remains a historical receipt. This confirms that
-  cpa-injector push → core CI → repository dispatch → filter image → automatic
-  rollout still follows the latest published core.
-- At `16:49:57Z` runtime/config-sync still served the healthy `97f89e5`
-  release while the updater waited for a real idle window. Its two completed
-  300-second windows (16:32:21–16:37:21Z and 16:39:49–16:44:49Z) saw active
-  requests throughout and deferred; a third window started at `16:47:16Z`.
-  This is an availability-safe pending rollout, not a disabled updater and not
-  a completed runtime promotion. Exact tests, digests and the continuous-load
+  blocking new traffic. The default observation window is 1800 seconds with a
+  10ms probe interval, and diagnostics report probe counts at success/timeout.
+  Once the kernel grants the idle exclusive lease, the updater rechecks runtime
+  idleness under that lease, then runs the preserved post-lock checks,
+  transaction and rollback path. The older `wait_for_runtime_idle`/`nowait`
+  definitions and the rollback-only bounded drain remain; runtime/config-sync
+  lock files, functions and comments were not changed.
+- The promotion gate failure was traced to official-tag drift: the local
+  `swhesong/cpa2sub2api:latest` tag pointed at a candidate image while the
+  running container remained on `97f89e5`. Old updater runs obtained the idle
+  exclusive lease at 17:11:12Z and 17:19:59Z but were correctly denied by the
+  unchanged-pair gate. Revision `168f9c5` adds `restore_running_tag_drift()`:
+  only after proving container IDs, running image IDs and config SHA remain the
+  pre-admission snapshot does it restore the two official tags to the running
+  image IDs, then reruns all original checks. It never recreates containers on
+  its own and fails closed on any runtime/config change. This is tag repair,
+  not a bypass or a skipped gate.
+- Verification: targeted updater tests 46, full suite 287 passed with 9
+  environment skips; CI `53173940487` (head `168f9c5`) succeeded at 17:40:11Z.
+  Online resolve receipts at 17:33:34Z: CLIProxyAPI `96d7d7bb…` v8.2.0, CPAMP
+  `0af1e8f4…`, Sub2API `3fee6b9a…`, injector `8c0c886…`.
+- At 17:53:31Z runtime/config-sync still served the healthy `97f89e5` release;
+  the final updater started its 1800-second lock-free observation at 17:41:02Z
+  and had not yet acquired the lease. This is an availability-safe pending
+  rollout, not a disabled updater and not a completed runtime promotion.
+  Earlier filter delivery moved ARM1 to revision `ff5cbd7`, image
+  `sha256:e80e3c06…`, healthy; the newest filter image continued through the
+  same automatic host blue-green path. Exact receipts and the continuous-load
   boundary are recorded in `docs/自动更新恢复与空闲窗口晋级-20270101.md`.
 
 ## Continuity and heartbeat recovery (v52 baseline, retained through v64)
