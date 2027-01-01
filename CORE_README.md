@@ -371,7 +371,41 @@ token.
   maximum, overflow, negative and invalid strings) and the remote adapter's
   existing override mapping for 480000 ms. The full core suite passes 446/446.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v60)
+## Dynamic Pirten upstream compatibility (filter v61, package 12.21.0)
+
+- `magpie-pirten-turn-guard` 1.14+ stopped exposing `callLimitError` as a
+  literal regex. It now builds that expression from `sessionLimit.source` and
+  recognizes 80 assistant turns, 95 cumulative calls, legacy 100-turn/100-call
+  messages, optional "跨日不清零" counting notes and the 250K context warning.
+  The old literal-only extractor therefore failed the online build with
+  `missing Pirten signal callLimitError`, blocking normal GitHub-driven updates.
+- The adapter now reads the `const sessionLimit = /.../` literal without
+  executing the downloaded expression: it verifies the expected Chinese
+  grammar, extracts only the bounded numeric alternations (currently
+  80/95/100), rejects missing, ambiguous or out-of-range boundaries, and still
+  verifies the separate 250K `contextLimitError` literal. Legacy 1.9 literal
+  signals and the 1.10–1.13 fallback remain supported.
+- `recognizeSignal` accepts both the old and new wording, including
+  `当前会话已达 N 轮上限`, `本会话累计调用已达 N 次上限`, `单会话助手轮数已达`
+  and the optional cross-day counting clause. A number is accepted only when
+  it is one of the limits extracted from the fetched upstream source.
+  Recognized messages become `session_turn_limit_exceeded` with the observed
+  hard limit so the existing v57 same-session rotation path can act; the
+  adapter never executes upstream regexes.
+- `validatePirten` now checks every extracted limit and context message,
+  compiles the text privacy middleware in an isolated context and exercises
+  its redaction conformance fixture. The versioned package is `12.21.0`,
+  `FILTER_VERSION=61`; local and isolated full suites pass 447/447 tests.
+- The online build was re-run against the current GitHub HEADs (2027-01-01
+  07:11 UTC): `magpie-pirten-turn-guard` `ac6b028…`, `magpie-compress-core`
+  `8e89f988…`, `magpie-save-xingchi-100` `efebc410…`, plus validated
+  references `cli-proxy-api 96d7d7bb…`, `cpamp bf2cc8ac…`, `sub2api 73c6954c…`,
+  `headroom 2d0fb057…`, `cc-haha 373ec6c3…` and `agentrouter bb256cc5…`.
+  A one-off timing test failure (`wait budget evidence…`, 50 ms budget)
+  appeared once in the isolated run and passed on rerun and 30 standalone
+  repetitions; no production behavior was changed for it.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v61)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an

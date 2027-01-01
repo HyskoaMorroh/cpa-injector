@@ -60,7 +60,18 @@ test('Pirten counts require an actual rejection, approximate context never becom
   const {signals}=loadPirten(path.join(__dirname,'.runtime'));
   const text='本会话累计调用已达 '+signals.calls+' 次上限，请新开会话继续';
   assert.equal(errorDiagnostic({error:{message:text}}).hardTurnLimit,signals.calls);
-  assert.equal(recognizeSignal(text,{...signals,calls:signals.calls+1}),null);
+  const unsupported=signals.limits
+    ? {...signals,limits:signals.limits.filter(value=>value!==Number(signals.calls))}
+    : {...signals,calls:signals.calls+1};
+  assert.equal(recognizeSignal(text,unsupported),null);
+  if(signals.limits){
+    for(const limit of signals.limits){
+      assert.equal(recognizeSignal('本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续',signals)?.hardTurnLimit,limit);
+      assert.equal(recognizeSignal('当前会话已达 '+limit+' 轮上限，请新开会话继续。',signals)?.hardTurnLimit,limit);
+      assert.equal(errorDiagnostic({error:{message:'当前会话已达 '+limit+' 轮上限，请新开会话继续。'}}).code,'session_turn_limit_exceeded');
+      assert.equal(errorDiagnostic({error:{message:'本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续'}}).hardTurnLimit,limit);
+    }
+  }
   assert.equal(errorDiagnostic({error:{message:'quota '+text}}).hardTurnLimit,undefined);
   const near=errorDiagnostic({error:{message:'当前会话上下文已接近 '+signals.nearK+' K 上限，请直接新开一个会话继续'}});
   assert.equal(near.nearK,signals.nearK);assert.equal(near.hardContextTokens,null);
@@ -73,6 +84,22 @@ test('Pirten signal extraction supports the 1.10 handoff without exposing local 
     {calls:100,nearK:250,fallback:true});
   assert.throws(()=>extractSignals('', '1.9.0'), /missing Pirten signal/);
   assert.throws(()=>extractSignals('const callLimitError = /x/\n', '1.10.0'), /missing Pirten signal/);
+});
+test('Pirten 1.14+ extracts session limits without evaluating the downloaded regex',()=>{
+  const {extractSignals,recognizeSignal}=require('./pirten-adapter.cjs');
+  const source=[
+    String.raw`const sessionLimit = /(?:(?:(?:本|当前|单)会话)?累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(?:95|100)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100)\s*轮|当前会话已达\s*(?:95|100)\s*次)\s*上限/`,
+    String.raw`const callLimitError = new RegExp(sessionLimit.source + /[，,。.]\s*请(?:直接)?新开(?:一个)?会话继续/.source)`,
+    String.raw`const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i`
+  ].join('\n');
+  const signals=extractSignals(source,'1.15.0');
+  assert.deepEqual({calls:signals.calls,limits:signals.limits,nearK:signals.nearK,fallback:signals.fallback,syntax:signals.syntax},
+    {calls:100,limits:[80,95,100],nearK:250,fallback:false,syntax:'session-limit-v2'});
+  assert.equal(recognizeSignal('本会话累计调用已达 95 次上限，逐日不清零...',signals),null);
+  assert.equal(recognizeSignal('本会话累计调用已达 95 次上限，跨日不清零，重发也可能计次。请新开会话继续',signals)?.hardTurnLimit,95);
+  assert.equal(recognizeSignal('当前会话已达 80 轮上限，请新开会话继续。',signals)?.hardTurnLimit,80);
+  assert.equal(recognizeSignal('单会话助手轮数已达 100 轮上限，请新开会话继续',signals)?.hardTurnLimit,100);
+  assert.equal(recognizeSignal('本会话累计调用已达 101 次上限，请新开会话继续',signals),null);
 });
 test('the running filter uses the verified budget and timers without a request to an upstream',async t=>{
   const {makeProxy,ADMIN}=require('./proxy.cjs');
