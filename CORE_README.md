@@ -1,15 +1,21 @@
 # cpa-injector request-processing core
 
-This repository contains the **request-processing core** of the local
-`cpa-injector` project. It is intentionally limited to code that decides how
-Codex Responses requests are guarded, compressed and recovered. Accounts,
-API keys, local configuration, probes, browser tooling, logs, runtime state and
-Windows helpers are **not** published here.
+This repository contains the **request-processing core** and the **CLI
+generator core** of the local `cpa-injector` project. Accounts, API keys, local
+configuration, account inventories, browser profiles, logs, runtime state,
+packaged executables and Windows helper scripts are **not** published here.
 
 The full local toolkit remains on the operator machine. This repository is the
 source that `cpa2sub2api` checks out when building its remote filter image.
 
 ## What is in scope
+
+The root Python modules and `tests/test_*.py` contain the generator used for
+404 evidence, client compatibility, V8 conversion, config integrity, model
+matrix projection and CLI orchestration. The generator tests run from source;
+operator data and browser login material remain local. A push that touches
+these source paths runs `.github/workflows/generator-core-tests.yml`; the filter
+workflow remains the only one that dispatches a remote filter image build.
 
 `tools/agentrouter-codex-filter/` contains the filter used by the local
 operator and by the remote `cpa2sub2api-filter` service:
@@ -639,17 +645,36 @@ token.
   removed and illegal OpenAI `disable-image-generation` fails closed;
   providerless explicit V8 round-trips; add-only V8 keeps the old `prefix`
   field (official-contract normalization still reserializes, so old text is
-  not promised byte-identical). Unknown provider aliases and partial layout
-  guards remain open.
-- 404 reader is scoped to host+section+Key+model and `record_model_404` now
-  stores only a key fingerprint, never the plaintext key. The generator does
-  not issue inference requests, so it does not produce 404 evidence itself;
-  runtime model-level cooling handles live 404s without deleting accounts or
-  upstreams. The optional directory TTL file consumes externally written
-  receipts; do not describe it as automatically populated.
+  not promised byte-identical). The live contract now parses provider-specific
+  group fields and canonical/alias presence order; unknown API-key providers,
+  group fields and key-level `base-url` fail closed. The legacy layout guard
+  rejects every `api-keys` mapping (including unknown future families) and
+  `oauth.providers` paths that collide with the API-key families, while
+  preserving unrelated legacy `oauth`/`upstream`/`providers` mappings.
+- 404 reader is scoped to host+section+Key-SHA256+model. The generator's only
+  per-model observation path is the bounded direct client-verification task in
+  `client_compatibility.verify_and_apply`. It calls `record_model_404` only
+  when category `direct_model_rejection`, HTTP 404, code `model_not_found` and
+  an actually started generation all match. TTL defaults to 86400 seconds and
+  the write is atomic through a temporary file plus `os.replace`; a receipt
+  write failure does not change the verification result. Ordinary generation
+  still does not issue inference requests and cannot manufacture 404 evidence.
+  Runtime model-level cooling handles live 404s without deleting accounts,
+  keys or upstreams.
 - Test receipts for the local source: `tests.test_add_new_upstreams` 26 passed,
-  `tests.test_cli_proxy_v8_export` 14 passed, `tests.test_models` 77 passed.
-  Full suite: 2242 passed, 45 environment-skipped, 0 failed (940.3 s, Python 3.14.7 + Windows); tutorial section 75 contains the wider receipts.
+  `tests.test_client_compatibility_binding` 25 passed,
+  `tests.test_cli_proxy_v8_export` 19 passed and `tests.test_models` 77 passed.
+  Full suite: 2249 passed, 45 environment-skipped, 0 failed (900.146 s, Python 3.14.7 + Windows); tutorial section 76 contains the wider receipts.
+- Generator publication receipt: commit
+  `bc6ad25d10785d086b518fdf1de0da318dba64e6` tracked 29 root Python modules,
+  170 Python files under `tests/` (test modules plus two fixture helpers) and
+  `requirements.txt`; follow-up
+  `f58f953eb34e69bcff9426953dcfe404eafe0087` narrowed the layout guard so
+  unrelated legacy `oauth`/`upstream`/`providers` mappings remain preserved.
+  `.github/workflows/generator-core-tests.yml` run `53198986889` completed with
+  `generator-tests` success. The filter workflow was not dispatched by these
+  source-only pushes because the filter path did not change; no Docker image
+  was rebuilt for the generator commits.
 - Pushed filter core commit: `2f2a99a` (`fix(filter): harden replay safety and
   upstream contracts (v65)`, `FILTER_VERSION=65`, package 12.25.0). It includes
   the audited 21 positive functional files plus version/test updates:
@@ -663,8 +688,9 @@ token.
   succeeded. Final Docker Hub `cpa2sub2api-filter:latest` digest
   `sha256:f11921c3dfab9d02f0daf8e53e0d7ecbc0da7abc0d06ec9dd1e7abd6686cde6c`
   records injector `2f2a99a` and cpa2sub2api `dac9e9b`; cpa-injector's own
-  workflow does not push Docker Hub images. Local generator source fixes are
-  still not pushed; the old packaged EXE predates them. At 2027-01-01T20:05Z
+  workflow does not push Docker Hub images. Generator core source and tests
+  are now tracked instead of being hidden by `.git/info/exclude`; the old
+  packaged EXE still predates them. At 2027-01-01T20:05Z
   both ARM1 and ARM2 filter containers were running revision `dac9e9b` /
   injector `2f2a99a` and healthy; runtime/config-sync remained `168f9c5`.
 - Details: `docs/只新增占位与模型矩阵补全-20270102.md`,
@@ -798,15 +824,16 @@ token.
 ## Local publication checklist
 
 The operator's local `cpa-injector` directory is a Git checkout of this
-repository with a deliberately narrow `.git/info/exclude`: only
-`tools/agentrouter-codex-filter/` source/tests, this README, the license and
-`.github/workflows/` are eligible to be tracked. Local accounts, `config.yaml`,
-`.env`, `out/`, `_work-backups/`, `.runtime/`, `node_modules/`, logs and
-desktop tooling must never be committed.
+repository with a deliberately narrow `.git/info/exclude`. The request filter
+under `tools/agentrouter-codex-filter/`, root generator `*.py`, `tests/*.py`,
+`requirements.txt`, this README, the license and `.github/workflows/` are
+eligible to be tracked. Local accounts, `config.yaml`, `.env`, `out/`,
+`_work-backups/`, `.runtime/`, `node_modules/`, logs, operator configuration,
+browser profiles and desktop tooling must never be committed.
 
 ```powershell
 cd <path-to-cpa-injector>
-git status --short          # review only the safe request-processing core
+git status --short          # review only source/tests, never operator data
 git add -A
 git commit -m "filter: ..."
 git push origin main
