@@ -577,24 +577,32 @@ token.
   CPAMP main and Sub2API main at build time, then binds and validates those
   resolved commits. The image updater follows the immutable digest published
   under `latest`; no upstream commit or version is pinned in production code.
-- The cpa2sub2api updater revision `c1a76b4` runs normally again. It first
-  observes runtime `active_requests` without holding the release lock; only an
-  idle window takes the non-blocking admission lease. Busy or racing requests
-  make it defer and retry automatically. Rollback keeps the existing bounded
-  drain behavior, and the runtime's shared-lock protocol, functions and
-  comments are unchanged.
+- The updater has been operating continuously since the temporary stop was
+  removed. Its final revision `ff5cbd7` was deployed at `16:31:44Z`. Normal
+  promotion now polls non-blocking exclusive release admission: a failed probe
+  returns a distinct busy status without taking a lock, logging a drain or
+  blocking new traffic. Once the kernel grants the idle exclusive lease, the
+  updater rechecks runtime idleness under that lease, then runs the preserved
+  post-lock checks, transaction and rollback path. The older
+  `wait_for_runtime_idle`/`nowait` definitions and the rollback-only bounded
+  drain remain; runtime/config-sync lock files, functions and comments were not
+  changed. See `docs/自动更新恢复与空闲窗口晋级-20270101.md` for exact code
+  and test receipts.
 - Filter delivery remained automatic throughout the runtime-updater incident.
-  A fresh build at cpa2sub2api `c1a76b4` published filter digest
-  `sha256:07a8af4b…`; the host-level blue-green updater moved ARM1 at
-  `15:00:14Z` to image `sha256:c66de712…` and completed ARM2 at `15:00:37Z`
-  with injector `cfeae510…` and `filterVersion=64`. This confirms that
-  cpa-injector push → core CI → repository dispatch → filter image → both-arm
+  After the final build published filter digest `sha256:5d124620…` at
+  `16:28:11Z`, ARM1 filter moved automatically to revision `ff5cbd7…`, image ID
+  `sha256:e80e3c06…`, started at `16:32:20Z` and is healthy. The earlier
+  blue-green rollout to image `sha256:c66de712…`, injector `cfeae510…` and
+  `filterVersion=64` remains a historical receipt. This confirms that
+  cpa-injector push → core CI → repository dispatch → filter image → automatic
   rollout still follows the latest published core.
-- At the time of this writing runtime/config-sync still served the healthy
-  `97f89e5` release while the updater waited for a real idle window; that is an
-  availability-safe deferral, not a disabled updater. Exact windows, tests,
-  digests and the remaining short lease window boundary are recorded in
-  `docs/自动更新恢复与空闲窗口晋级-20270101.md`.
+- At `16:49:57Z` runtime/config-sync still served the healthy `97f89e5`
+  release while the updater waited for a real idle window. Its two completed
+  300-second windows (16:32:21–16:37:21Z and 16:39:49–16:44:49Z) saw active
+  requests throughout and deferred; a third window started at `16:47:16Z`.
+  This is an availability-safe pending rollout, not a disabled updater and not
+  a completed runtime promotion. Exact tests, digests and the continuous-load
+  boundary are recorded in `docs/自动更新恢复与空闲窗口晋级-20270101.md`.
 
 ## Continuity and heartbeat recovery (v52 baseline, retained through v64)
 
