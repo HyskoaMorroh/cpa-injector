@@ -423,7 +423,74 @@ token.
   and no leftover candidate container. The local operator filter remained
   stopped throughout.
 
-## Continuity and heartbeat recovery (v52 baseline, retained through v61)
+## Sub2API capacity overload retry and sticky-session rotation (filter v62/v63, package 12.22.0/12.23.0)
+
+- A 2027-01-01 Codex Desktop report of `This model isn't available` on
+  `6.3 Astra Persistent` was not a missing catalogue entry: the configured
+  `gpt-6.3-astra` model and its `persistent` effort were present. The rollout
+  carried `Request body buffering capacity is exhausted; retry later` together
+  with `codex_error_info=model_not_found`. ARM1 Sub2API logs showed the error
+  arriving in an already-written HTTP 200 SSE from account `4303`
+  (`CODEX-apifuli.com-2e18ae67`); `upstream_error_response_already_written=true`
+  meant Sub2API could not re-select an account inside that request. The filter
+  v61 classified `model_not_found` as terminal `modelUnavailable`, so it never
+  retried despite `forwarded=false` on the rejected attempt.
+- v62 (`7326e57`) adds a narrow request-body-capacity recognizer in
+  `context-guard.cjs` and runs it before the ordinary `model_not_found` branch.
+  The legacy message shape and the corrected `server_is_overloaded` shape both
+  become `availability`; a genuine missing model remains `modelUnavailable`.
+  When the bounded availability retries are exhausted, `proxy.cjs` now returns
+  HTTP 503 with `Retry-After: 1`, `type=service_unavailable_error` and
+  `code=server_is_overloaded`, matching the semantics proposed by upstream
+  Wei-Shaw/sub2api#9265 (still open). Local and isolated suites passed
+  450/450 at that commit, with regression coverage for both error shapes, the
+  normalized exhaustion response and the real-model terminal case.
+- v63 (`1b0f04a`) closes the sticky-session gap for multi-account pools. Sub2API
+  hashes explicit session headers first and can bind a session to one account.
+  Its per-account runtime error rate is an EWMA with alpha 0.2: after one
+  failure it is 0.2, below the default 0.5 escape threshold, and the 15-second
+  TTFT escape is unavailable until a TTFT has been recorded. Retrying with the
+  same session identity can therefore replay the failing account for several
+  slow attempts. Before each capacity/overload retry, v63 generates a fresh
+  `cpa-rotated-*` identity for the known session headers, persists it for later
+  turns, and otherwise reuses the established cross-account history stripping
+  so old-account encrypted hidden items are not sent to a new account.
+  Visible messages, tools and the client's thread identity are preserved.
+  Rotation is refused for bound/stateful requests, after any delivered output,
+  and whenever the retry safety checks fail. `availabilitySessionRotations` and
+  the local `availability-session-rotated` event expose the behavior.
+- v63 passes `npm run check`, the targeted capacity/rotation tests and the full
+  local suite **451/451**. The online isolated build wrote manifest
+  `updatedAt=2027-01-01T08:54:36.303Z`; the earlier v62 build wrote
+  `2027-01-01T08:41:00.531Z`. Core CI run `53115857149` succeeded for v63
+  (`53114531387` for v62).
+- cpa2sub2api `injector-updated` dispatch `53116033843` first failed only the
+  Python 3.9 `test_updater_recovery` time-window assertion while 3.12/3.13
+  passed. An official rerun of the failed job succeeded and the filter job then
+  published the multi-architecture image. The overall run completed
+  successfully on attempt 2. No cpa2sub2api test or script was changed.
+- The v63 filter image is
+  `swhesong/cpa2sub2api-filter@sha256:31344e2b51d31c4ac281cd1fe35f166bde92ef407f6f042b48cb991eb821bd46`
+  (Docker Hub updated `2027-01-01T09:04:08Z`). ARM2 completed its automatic
+  upgrade at `09:05:35Z`; ARM1 switched new traffic to the v63 candidate at
+  `09:05:14Z`, waited for the remaining long-running v62 stream to finish, and
+  completed at `09:12:21Z`. Both now run the same managed image ID
+  `sha256:079244bc563c941c5227999e267bbd6736061aa62251032c460cb4ec7eed2520`,
+  report `filterVersion=63` and injector `1b0f04a…`, are healthy, keep their
+  original Nginx hashes (`68f152ea…` ARM1, `828fb6fd…` ARM2), have no candidate
+  container left, and keep the filter timer active/enabled. The local operator
+  filter remains stopped; the local toolbox and remote filter share this core,
+  so the same behavior applies when the local filter is started.
+- Boundaries: the filter is not an account selector; Sub2API still owns account
+  choice, concurrency slots and internal failover. The rotation prevents the
+  filter layer from pinning itself to a failed account, not a global outage.
+  Quota, authentication and genuinely missing-model errors remain terminal;
+  delivered output is never replayed. No new billed model request was issued
+  after deployment, so the evidence is the 451-test suite plus the live
+  version/health/deployment receipts. No Nginx, Sub2API account, runtime,
+  config-sync or CPAMP configuration was changed.
+
+## Continuity and heartbeat recovery (v52 baseline, retained through v63)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
   rejected, the filter can return a bounded local extractive summary as an
