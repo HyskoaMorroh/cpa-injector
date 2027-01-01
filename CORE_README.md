@@ -490,6 +490,44 @@ token.
   version/health/deployment receipts. No Nginx, Sub2API account, runtime,
   config-sync or CPAMP configuration was changed.
 
+## Codex safety-buffering notice is not a filter error (2027-01-01, documentation only)
+
+- Codex Desktop's `Giving this request a little extra thought` banner is
+  produced by the official transient safety-buffering flow, not by this
+  filter, Sub2API, or a model downgrade. The Codex app-server emits
+  `model/safetyBuffering/updated`; the webview renders its `safetyBuffering.*`
+  menu. The event payload can carry `useCases`, `reasons`, `showBufferingUi`
+  and `fasterModel`; local logs persist the event name but not those values.
+- In the locally observed `erchian` thread on 2027-01-01, three
+  `model/safetyBuffering/updated` events were captured at 10:32:32–33Z.
+  The thread logs still used `model=gpt-6.3-astra` and
+  `reasoning_effort=persistent`; there was no `model/rerouted`, and the thread
+  had zero WARN/ERROR rows from 10:28:20–10:35:00Z. During 10:30:00–10:34:30Z
+  the ARM1 v63 filter completed 43 requests with zero failures, zero
+  http/stream errors, zero `retry-scheduled` and zero capacity session
+  rotations. The wait was therefore not a filter retry or upstream error.
+- The banner is not an automatic intelligence downgrade. Only pressing
+  `Retry` and confirming “Stop this attempt and retry?” can replace the current
+  attempt with the offered faster model, which the client warns may be less
+  capable on complex tasks. `Dismiss`/waiting keeps the current model and
+  reasoning effort. The thread was also enormous (rollout about 432.5 MB,
+  about 1.13 billion cumulative tokens; at 10:33:58Z the compaction scope was
+  971,989 against a 900,000 limit), so the later MidTurn auto-compaction
+  lengthens the wait independently; it does not switch the model.
+- Official context: the Codex source file
+  `codex-rs/tui/src/chatwidget/safety_buffering.rs` and the merged PR #30490
+  implement/clear the safety-buffering prompt; OpenAI Help article 20001326
+  explains that additional automated safety checks may slow some requests and
+  that seeing an additional-check notice does not by itself mean a policy
+  violation. The local runtime cannot determine the specific safety category.
+- No code, configuration, image, runtime, Nginx or Sub2API change was made for
+  this diagnosis, and no new billed model request was issued. The filter does
+  not strip `x-codex-safety-buffering-*` headers or SSE `safety_buffering`
+  fields: hidden notices would not remove the upstream check or make it
+  faster. If the notice persists after the turn has completed, treat that
+  separately as the Codex client UI issue tracked by openai/codex#50924; the
+  observed screenshot was taken while the turn was still active.
+
 ## Continuity and heartbeat recovery (v52 baseline, retained through v63)
 
 - When a prompt-based native compaction request (or `/responses/compact`) is
