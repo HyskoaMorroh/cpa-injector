@@ -1263,6 +1263,45 @@ test('an explicit hard turn-limit rejection is learned and returned after one at
   assert.ok(!rows.some(row => row.event === 'context-guard-session-rotated'));
 });
 
+test('model-turn refusals fold complete tool rounds and respect disabled excerpts', async t => {
+  for (const mode of ['tool-rounds', 'verbatim', 'cannot-fit']) await t.test(mode, async t => {
+    const input = [{type:'message',role:'system',content:'instructions'},
+      {type:'message',role:'user',content:'first'}, {type:'message',role:'user',content:'second'}];
+    for (let i=0;i<105;i++) input.push({type:'function_call',call_id:'call-'+i,name:'fixture',arguments:'{}'},
+      {type:'function_call_output',call_id:'call-'+i,output:mode === 'cannot-fit' ? 'x'.repeat(2500) : 'result-'+i});
+    input.push({type:'message',role:'user',content:'continue'});
+    const seen = [], rows = [];
+    const {origin} = await fixture(t, async (req,res) => {
+      const parts = [];
+      for await (const chunk of req) parts.push(chunk);
+      seen.push(JSON.parse(Buffer.concat(parts)));
+      res.writeHead(seen.length === 1 ? 400 : 200, {'content-type':'application/json'});
+      res.end(JSON.stringify(seen.length === 1 ? {error:{message:'本会话累计调用已达 105 次上限'}}
+        : {status:'completed',output:[],usage:{total_tokens:2}}));
+    }, (event,data) => rows.push({event,...data}), {getContextGuardConfig:()=>({enabled:false,
+      ...(mode === 'tool-rounds' ? {} : {turnWindow:{allowExcerpts:false,digestBudget:30000}})})});
+    const out = await fetch(origin+'/responses', {method:'POST', body:JSON.stringify({model:'m',input})});
+    const payload = await out.json();
+    assert.deepEqual(seen[0].input,input);
+    if (mode === 'cannot-fit') {
+      assert.equal(seen.length,1);
+      assert.equal(out.status,400);
+      assert.match(payload.error.message,/105/);
+      return;
+    }
+    assert.equal(out.status,200);
+    assert.equal(payload.status,'completed');
+    assert.equal(seen.length,2);
+    const second = seen[1].input;
+    assert.ok(second.length<input.length);
+    assert.deepEqual(second.slice(-3),input.slice(-3));
+    assert.deepEqual(second.filter(x=>x.type==='function_call').map(x=>x.call_id),
+      second.filter(x=>x.type==='function_call_output').map(x=>x.call_id));
+    assert.ok(rows.find(row=>row.event==='context-guard-limit-rejected' && row.hardTurnLimit===105 && row.localFold));
+    if (mode === 'verbatim') assert.match(JSON.stringify(second),/verbatim/);
+  });
+});
+
 test('hard turn-limit rejection leaves every supported session header unchanged', async t => {
   assert.equal(SESSION_HEADER_NAMES.length, 7);
   for (const alias of SESSION_HEADER_NAMES) {
@@ -2941,6 +2980,8 @@ test('inline image retries only after a concrete upstream single-image refusal, 
     [400,'http','image has no limit, got 16384 bytes',false],[422,'http','maximum image size of 96000 bytes',false],
     [400,'http',limit,true],[200,'json',limit,true],[200,'sse',limit,true],[200,'delivered',limit,false],
     [429,'http',limit,false],[413,'rejected-again',limit,true],
+    [413,'followup-capacity',limit,true],[413,'followup-auth',limit,true],
+    [413,'followup-reset',limit,true],[413,'veto',limit,false],
     [200,'held',limit,false],[200,'tool',limit,false],[413,'handled',limit,false],[200,'handled-sse',limit,false],
     [413,'text',limit,true],[413,'text','  <html><p>'+limit+'</p></html>',false],
     [413,'text','  [broken '+limit,false],[400,'json-content',limit,false],
@@ -2949,6 +2990,9 @@ test('inline image retries only after a concrete upstream single-image refusal, 
     [413,'http','image size limit is 16384 bytes. Total size of all images combined.',false],
     [413,'http','Maximum image size: 16 KiB. This is a recommendation only.',false],
     [413,'http','图片限制为 16384 字节。但此系所有图片的总大小，不是单张',false],
+    [413,'http','单张图片限制为 16 KiB，实际不限',false],
+    [413,'http','Image size limit 16 KiB (unenforced)',false],
+    [413,'http','Image size limit 16 KiB per API client',false],
     [400,'http','Image exceeds max size of 16 KiB',true],[413,'http','图片最大允许大小为 16KiB',true],
     [413,'http','此图片超过 20 KiB，实际限制为 16 KiB',true],
     ...['cancelled','done','auth','quota','usage','limit','advice'].map(key=>[400,'conflict-'+key,limit,false])];
@@ -2957,6 +3001,15 @@ test('inline image retries only after a concrete upstream single-image refusal, 
     const {origin}=await fixture(t,async(req,res)=>{
       const chunks=[];for await(const c of req) chunks.push(c);
       sent.push(JSON.parse(Buffer.concat(chunks)));
+      if (sent.length===2 && mode==='followup-reset') return req.socket.destroy();
+      if (sent.length===2 && mode==='followup-capacity') {
+        res.writeHead(503,{'content-type':'application/json','retry-after':'17'});
+        return res.end(JSON.stringify({error:{code:'model_not_found',message:ingressMessage}}));
+      }
+      if (sent.length===2 && mode==='followup-auth') {
+        res.writeHead(401,{'content-type':'application/json'});
+        return res.end(JSON.stringify({error:{code:'unauthorized_client',message:'Unauthorized client'}}));
+      }
       if ((sent.length>1 && mode!=='rejected-again') || mode==='success'){
         if (mode==='sse') {res.writeHead(200,{'content-type':'text/event-stream'});return res.end(sse('response.completed',{response:{status:'completed',output:[]}}));}
         return res.end('{"status":"completed","output":[]}');
@@ -2973,6 +3026,7 @@ test('inline image retries only after a concrete upstream single-image refusal, 
       if (mode==='json-content') {res.writeHead(status,{'content-type':'application/json'});
         return res.end(JSON.stringify({error,choices:[{message:{content:'partial'}}]}));}
       if(mode.startsWith('handled')) res.setHeader('x-cpa-image-retried','1');
+      if(mode==='veto') res.setHeader('x-should-retry','false');
       if(['held','tool','handled-sse'].includes(mode)) {
         res.writeHead(200,{'content-type':'text/event-stream'});
         const prefix=mode==='held'?sse('response.output_text.delta',{delta:'buffered'}):mode==='tool'?
@@ -2984,7 +3038,8 @@ test('inline image retries only after a concrete upstream single-image refusal, 
         return res.end((mode==='delivered'?sse('response.output_text.delta',{delta:'sent'}):'')+sse('response.failed',{response:{error}}));
       }
       res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify({error}));
-    },(event,data)=>logs.push({event,...data}),{getAgentrouterModels:()=>new Set(),heartbeatMs:1000,bufferMode:mode==='held'?'buffer':'stream'});
+    },(event,data)=>logs.push({event,...data}),{getAgentrouterModels:()=>new Set(),heartbeatMs:1000,bufferMode:mode==='held'?'buffer':'stream',
+      retryDelay:()=>5,headerProfiles:[{name:'fixture',userAgent:'fixture',originator:'fixture'}]});
     const body = {...payload,stream:['sse','delivered','held','tool','handled-sse'].includes(mode)};
     const response=await fetch(origin+'/v1/responses',{method:'POST',body:JSON.stringify(body)});
     const result=await response.text();
@@ -2996,7 +3051,21 @@ test('inline image retries only after a concrete upstream single-image refusal, 
       second[0].image_url=large;
       assert.deepEqual(sent[1],body);
       assert.equal(logs.filter(r=>r.event==='image-limit-retry').length,1);
-      if(mode!=='rejected-again') assert.match(result,/completed/);
+      if(mode==='followup-capacity') {
+        assert.equal(response.status,503);
+        assert.equal(JSON.parse(result).error.code,'server_is_overloaded');
+        assert.equal(response.headers.get('retry-after'),'17');
+      } else if(mode==='followup-auth') {
+        assert.equal(response.status,401);
+        assert.equal(JSON.parse(result).error.code,'unauthorized_client');
+      } else if(mode==='followup-reset') {
+        assert.equal(response.status,502);
+        assert.equal(JSON.parse(result).error.code,'stream_incomplete');
+      } else if(mode!=='rejected-again') assert.match(result,/completed/);
+      if (mode.startsWith('followup-')) {
+        assert.equal(response.headers.get('x-cpa-image-retried'),'1');
+        assert.ok(!logs.some(row=>['header-fallback','retry-scheduled'].includes(row.event)));
+      }
     }
     if (mode==='delivered') assert.match(result,/sent/);
     assert.doesNotMatch(JSON.stringify(logs),/do not log me|data:image/);
@@ -3532,7 +3601,8 @@ test('buffering capacity exhaustion is returned as retryable overload, not model
       input: [{type: 'message', role: 'user', content: 'capacity exhausted'}]})});
   const body = await response.json();
   assert.equal(response.status, 503);
-  assert.equal(response.headers.get('retry-after'), '1');
+  const ingress = require('./online-policy.cjs').build.ingressCapacity;
+  assert.equal(response.headers.get('retry-after'), ingress ? String(ingress.retryAfterSeconds) : null);
   assert.equal(body.error.type, 'service_unavailable_error');
   assert.equal(body.error.code, 'server_is_overloaded');
   assert.equal(body.error.message, 'Request body buffering capacity is exhausted; retry later');
@@ -4439,4 +4509,166 @@ test('1000-item recovery strips hidden reasoning alone when visible history alre
   assert.equal(trimRow.folded, 0);
   assert.equal(trimRow.hiddenReasoningRemoved, 450);
   assert.equal(trimRow.kept, 600);
+});
+
+const ingressMessage = 'Request body buffering capacity is exhausted; retry later';
+async function capacityFixture(t, options = {}) {
+  const {status = 503, code = 'model_not_found', message = ingressMessage, headers = {},
+    stream = false, recover = false, extra = {}, request = {}} = options;
+  const rows = [];
+  let calls = 0;
+  const {origin} = await fixture(t, (req, res) => {
+    req.resume(); calls++;
+    if (recover && calls === 2) {
+      res.writeHead(200, {'content-type': 'application/json'});
+      return res.end(JSON.stringify({status:'completed', output_text:'recovered'}));
+    }
+    const error = {code, type:'invalid_request_error', message};
+    res.writeHead(status, {'content-type': stream ? 'text/event-stream' : 'application/json', ...headers});
+    res.end(stream ? sse('response.failed', {response:{status:'failed', error, ...extra}})
+      : JSON.stringify({error, ...extra}));
+  }, (event,data)=>rows.push({event,...data}), {
+    retryDelay: () => recover ? 5 : Infinity, streamWaitBudgetMs: 50
+  });
+  const res = await fetch(origin+'/responses', {method:'POST', headers:{'content-type':'application/json'},
+    body: JSON.stringify({model:'ingress-fixture', stream, input:'test', ...request})});
+  const data = await res.json();
+  return {calls, rows, res, data};
+}
+
+test('ingress overload keeps Retry-After across HTTP, JSON and uncommitted SSE', async t=>{
+  for (const [status,stream] of [[503,false],[200,false],[200,true]]) {
+    await t.test(String(status)+(stream?' SSE':' JSON'), async t=>{
+      const {calls,res,data} = await capacityFixture(t,{status,stream,
+        headers:{'retry-after':'37','x-ms-retry-after-ms':'40250','x-cpa-image-retried':'1'}});
+      assert.equal(calls,1);
+      assert.equal(res.status,503);
+      assert.equal(data.error.code,'server_is_overloaded');
+      assert.equal(res.headers.get('retry-after'),'41');
+      assert.equal(res.headers.get('x-ms-retry-after-ms'),'40250');
+      assert.equal(res.headers.get('x-cpa-image-retried'),'1');
+    });
+  }
+});
+
+test('ingress overload respects explicit veto, terminal status, budget and generated output', async t=>{
+  for (const item of [
+    {status:401}, {status:403}, {status:429,code:'rate_limit_exceeded'},
+    {status:503,code:'insufficient_quota'}, {status:503,code:'authentication_error'},
+    {status:503,message:ingressMessage+'; billing budget exhausted'},
+    {status:503,headers:{'x-should-retry':'false'}},
+    {status:503,extra:{output:[{type:'web_search_call',status:'completed'}]}},
+    {status:503,request:{previous_response_id:'resp_bound'}}
+  ]) await t.test(JSON.stringify(item), async t=>{
+    const {calls,res,data,rows} = await capacityFixture(t,{...item,recover:true});
+    assert.equal(calls,1);
+    assert.equal(res.status,item.status);
+    assert.equal(data.error.code,item.code || 'model_not_found');
+    assert.equal(res.headers.get('retry-after'),null);
+    if (item.headers) assert.equal(res.headers.get('x-should-retry'),'false');
+    assert.equal(rows.some(row=>row.event==='retry-scheduled'),false);
+  });
+});
+
+test('ingress memory budget is transient while financial budgets remain terminal', async t=>{
+  for (const message of ['request body memory budget exhausted','Request body memory budget is exhausted']) {
+    const {calls,res,data,rows} = await capacityFixture(t,{message,recover:true});
+    assert.equal(calls,2);
+    assert.equal(res.status,200);
+    assert.equal(data.output_text,'recovered');
+    assert.ok(rows.some(row=>row.event==='retry-scheduled' && row.kind==='availability'));
+  }
+});
+
+test('ingress overload leaves a vetoed SSE error terminal for downstream clients', async t=>{
+  const {calls,res,data} = await capacityFixture(t,{stream:true,status:200,headers:{'x-should-retry':'false'}});
+  assert.equal(calls,1);
+  assert.equal(res.headers.get('x-should-retry'),'false');
+  assert.equal(res.headers.get('retry-after'),null);
+  assert.equal(data.error.code,'model_not_found');
+});
+
+test('ingress capacity mislabeled as HTTP 400/404 or 5xx retries only a proven pre-output failure', async t=>{
+  for (const status of [400,404,500,502,503,504]) await t.test(String(status),async t=>{
+    const {calls,res,data,rows}=await capacityFixture(t,{status,recover:true});
+    assert.equal(calls,2);
+    assert.equal(res.status,200);
+    assert.equal(data.output_text,'recovered');
+    assert.ok(rows.some(row=>row.event==='retry-scheduled' && row.kind==='availability'));
+  });
+});
+
+test('ingress capacity after a heartbeat retains the terminal cause, retry floor and veto', async t=>{
+  for(const wire of ['http','json','sse']) for(const veto of [false,true]) await t.test(wire+' '+veto,async t=>{
+    let calls=0;
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume(); calls++;
+      setTimeout(()=>{
+        const error={type:'invalid_request_error',code:'model_not_found',message:ingressMessage};
+        res.writeHead(wire==='http'?503:200,{'content-type':wire==='sse'?'text/event-stream':'application/json',
+          'retry-after':'17',...(veto?{'x-should-retry':'false'}:{})});
+        res.end(wire==='sse'?sse('response.failed',{response:{status:'failed',error}}):JSON.stringify({error}));
+      },60);
+    },()=>{},{heartbeatMs:5,retryDelay:()=>Infinity});
+    const res=await fetch(origin+'/responses',{method:'POST',headers:{originator:'codex_cli_rs'},body:'{"stream":true,"input":"x"}'});
+    const events=(await res.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+    assert.equal(calls,1);assert.equal(events[0].type,'response.in_progress');
+    assert.equal(events.filter(v=>v.type==='response.failed').length,1);
+    const last=events.at(-1).response;
+    assert.equal(last.id,events[0].response.id);
+    assert.equal(last.error.message,ingressMessage);
+    assert.equal(last.error.code,veto?'model_not_found':'server_is_overloaded');
+    assert.equal(last.error.retry_after_ms,veto?undefined:17000);
+    assert.equal(last.error.retryable,veto?false:undefined);
+  });
+});
+
+test('ingress overload after an image retry preserves the error without another dispatch', async t=>{
+  for (const [status,stream] of [[503,false],[200,false],[200,true]]) {
+    await t.test(String(status)+(stream?' SSE':' JSON'),async t=>{
+      const {calls,res,data,rows} = await capacityFixture(t,{status,stream,recover:true,
+        headers:{'x-cpa-image-retried':'1'}});
+      assert.equal(calls,1);
+      assert.equal(rows.some(row=>row.event==='retry-scheduled'),false);
+      assert.equal(res.status,503);
+      assert.equal(data.error.code,'server_is_overloaded');
+      assert.equal(res.headers.get('x-cpa-image-retried'),'1');
+    });
+  }
+});
+
+test('mixed capacity and terminal evidence never replays or learns a context limit', async t=>{
+  const errors = [
+    {message:'Invalid API key'},
+    {response:{error:{code:'invalid_api_key'}}},
+    {response:{error:{code:'max_output_tokens'}}},
+    {details:[{cause:{message:'billing budget exhausted'}}]},
+    {response:{incomplete_details:{reason:'max_output_tokens'}}},
+    {details:{error:{type:'insufficient_quota'}}},
+    {details:{error:{status:403}}},
+    {details:{error:{code:'rate_limit_exceeded'}}}
+  ];
+  for (const [status,stream] of [[503,false],[200,false],[200,true]]) for (const extra of errors) {
+    await t.test(JSON.stringify({status,stream,extra}), async t=>{
+      let calls=0;
+      const rows=[];
+      const {origin}=await fixture(t,(req,res)=>{
+        req.resume(); calls++;
+        if(calls===2) return res.end('{"status":"completed","output_text":"unexpected replay"}');
+        const error={code:'model_not_found',message:ingressMessage};
+        res.writeHead(status,{'content-type':stream?'text/event-stream':'application/json'});
+        res.end(stream?sse('response.failed',{...extra,error}):JSON.stringify({...extra,error}));
+      },(event,data)=>rows.push({event,...data}),{retryDelay:()=>5});
+      const res=await fetch(origin+'/responses',{method:'POST',body:JSON.stringify({stream,input:'x'})});
+      const data=await res.json();
+      assert.equal(calls,1);
+      assert.equal(data.error.code,'model_not_found');
+      assert.ok(!rows.some(row=>['retry-scheduled','context-guard-limit-observed'].includes(row.event)));
+    });
+  }
+  for (const extra of [{code:'max_output_tokens',message:'output budget exhausted'},
+    {code:'server_error',message:'max_output_tokens reached'}]) {
+    const {calls,data}=await capacityFixture(t,{status:503,recover:true,...extra});
+    assert.equal(calls,1);assert.equal(data.error.code,extra.code);
+  }
 });

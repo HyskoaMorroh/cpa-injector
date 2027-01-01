@@ -157,7 +157,15 @@
         },
         {
           "path": "backend/internal/handler/openai_gateway_handler.go",
-          "contains": ["inboundIsResponses(c)", "writeResponsesFailedSSE(c,"]
+          "contains": ["inboundIsResponses(c)", "writeResponsesFailedSSE(c,", "handleForwardRequestBodyMemoryOverload("]
+        },
+        {
+          "path": "backend/internal/pkg/httputil/body_budget.go",
+          "contains": ["var ErrRequestBodyMemoryBudget"]
+        },
+        {
+          "path": "backend/internal/server/middleware/request_body_memory.go",
+          "contains": ["RejectRequestBodyMemoryOverload(", "ErrRequestBodyMemoryBudget"]
         },
         {
           "path": "backend/internal/service/openai_stream_read_failover_test.go",

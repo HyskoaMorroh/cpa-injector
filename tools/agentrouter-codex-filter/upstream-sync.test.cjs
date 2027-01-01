@@ -354,3 +354,23 @@ test('compact pause isolates failures, allows urgent window protection and recov
  for(let i=0;i<4;i++)m.note('b',false,undefined,500);
  assert.equal(m.paused('b'),false);
 });
+
+test('ingress contract takes matching strict upstream literals and rejects drift',()=>{
+  const {parseIngressCapacity} = require('./source-contract.cjs');
+  const make = (name,sec,first)=>'func '+name+'(c *gin.Context, err error) bool {\n'+
+    ' if !errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) { return false }\n'+
+    ' c.Header("Retry-After", "'+sec+'")\n'+
+    ' reply(c, http.StatusServiceUnavailable, '+(first?'"service_unavailable", ':'')+
+    '"Request body buffer capacity unavailable", streamStarted)\n return true\n}\n';
+  const input=['var ErrRequestBodyMemoryBudget = errors.New("request body memory budget depleted")',
+    make('handleForwardRequestBodyMemoryOverload',8,true),make('RejectRequestBodyMemoryOverload',8,false)];
+  assert.deepEqual(parseIngressCapacity(input),{retryAfterSeconds:8,
+    messages:['request body memory budget depleted','Request body buffer capacity unavailable']});
+  for (const changed of [input.slice(1),input.concat(input[1]),
+    [input[0],input[1],input[2].replace('"8"','"17"')],
+    [input[0],input[1],input[2].replace('"8"','dynamic')],
+    [input[0].replace('memory','billing'),...input.slice(1)],
+    [input[0],input[1],input[2].replace('StatusServiceUnavailable','StatusBadRequest')]]) {
+    assert.throws(()=>parseIngressCapacity(changed),/ingress/);
+  }
+});

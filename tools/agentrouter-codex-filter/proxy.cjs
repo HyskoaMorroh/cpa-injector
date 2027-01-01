@@ -10,7 +10,7 @@ const {timingSafeEqual, createHash, randomBytes} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
 const {DEFAULTS: DEFAULT_CONTEXT_GUARD, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, getThreadId, hasSessionHeader,
   hasCompactionState,
-  evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseBody, createSseUsageTransform, errorDiagnostic, requestBodyCapacityError, observedLimitPolicy,
+  evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseBody, createSseUsageTransform, errorDiagnostic, requestBodyCapacityError, ingressMessageRemainder, terminalRejectionEvidence, observedLimitPolicy,
   mergeObservedLimitRule, contextWindowKey, isCompactionRejection,
   extractAccountFingerprint,
   isNativeCompactionRequest, contextGuardBufferDecision, contextGuardScopeMatches} = require('./context-guard.cjs');
@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 64;
+const FILTER_VERSION = 65;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -476,7 +476,11 @@ function nonRetryableBusiness(value) {
   const codes = typeof error === 'object'
     ? [error.code, error.type].map(value => String(value || '').toLowerCase())
     : [''];
-  const combined = message + ' ' + codes.join(' ');
+  // Only discount the recognized ingress memory phrase. The rest of the
+  // envelope, including any second financial limit, remains authoritative.
+  const capacityMessage = ingressMessageRemainder(message) !== message.trim() && !!requestBodyCapacityError({message});
+  if (terminalRejectionEvidence(value, capacityMessage)) return true;
+  const combined = (requestBodyCapacityError(value) ? ingressMessageRemainder(message) : message) + ' ' + codes.join(' ');
   // A runtime/version/agent binding failure is a configuration fact, not a
   // transient relay failure. Retrying it only holds Codex in Thinking for
   // minutes and amplifies load on a known-unready gateway.
@@ -591,6 +595,24 @@ function serverWaitMs(headers, now = Date.now()) {
     if (Number.isFinite(value) && value >= 0) serverDelay = Math.max(serverDelay, value);
   }
   return serverDelay;
+}
+
+function ingressHeaders(response, overloaded) {
+  // A regenerated JSON body must not inherit the old encoding, size or cookies.
+  const source = cleanHeaders(response?.headers || {});
+  const headers = {'content-type':'application/json'};
+  const veto = upstreamBuild.replay?.veto;
+  if (veto && String(source[veto] || '').trim().toLowerCase() === 'false') headers[veto] = 'false';
+  if (source['x-cpa-image-retried'] === '1') headers['x-cpa-image-retried'] = '1';
+  if (overloaded && !headers[veto]) {
+    const serverFloor = serverWaitMs(source);
+    const seconds = serverFloor > 0 ? Math.ceil(serverFloor / 1000) : upstreamBuild.ingressCapacity?.retryAfterSeconds;
+    if (Number.isSafeInteger(seconds) && seconds > 0) headers['retry-after'] = String(seconds);
+    for (const name of ['retry-after-ms','x-ms-retry-after-ms']) {
+      if (/^\d{1,15}$/.test(source[name] || '')) headers[name] = source[name];
+    }
+  }
+  return headers;
 }
 
 function retryDelayMs(kind, index, headers, now = Date.now(), random = Math.random, waitRoom = Infinity) {
@@ -793,7 +815,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     let tenantId = null;
     let inputItemsTrimmed = false, retriedInternal = false;
     let resetStreak = 0, freshSocket = false, unregisterWait = null;
-    let imageWorker = null;
+    let imageWorker = null, imageRetryDispatched = false;
     const startedAt = Date.now();
     // Sub2API's billing request id is "client:" + the X-Client-Request-ID it
     // generates for each upstream attempt and returns in the response headers.
@@ -1217,8 +1239,10 @@ await onStop({ifIdle, keepConfig});
             && !modelChanged && !compressionChanged && guardOptions.turnWindow?.enabled !== true) {
           const target = Math.max(2, Math.min(500,
             Math.floor((Number(contextGuardDecision.turnLimit) || 85) * 0.6)));
-          const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy: 'user',
-            pinFirst: true, mergeOriginal: false, allowExcerpts: true, digestBudget: 16000, digestChars: 600});
+          const allowExcerpts = guardOptions.turnWindow?.allowExcerpts !== false;
+          const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy: 'assistant',
+            pinFirst: true, mergeOriginal: !allowExcerpts, allowExcerpts,
+            digestBudget: guardOptions.turnWindow?.digestBudget ?? 16000, digestChars: 600});
           if (plan) {
             input.input = plan.input;
             compressionChanged = true;
@@ -1640,7 +1664,7 @@ await onStop({ifIdle, keepConfig});
       const maskedRejection = (value, response) => {
         if (response.statusCode!==400 || everForwarded || boundRequest() || !value ||
             nonRetryableBusiness(value) || hasGeneratedContent(value) ||
-            response.headers?.['x-cpa-image-retried']==='1' || imageWorker ||
+            imageReplayOccurred(response) || imageWorker ||
             Object.keys(value).some(key=>key!=='error')) return false;
         const detail=value.error;
         return detail && typeof detail==='object' && !Array.isArray(detail) &&
@@ -1655,6 +1679,7 @@ await onStop({ifIdle, keepConfig});
       // and for an account that lacks the requested source model; ordinary
       // invalid-parameter, auth and quota 400s keep their own handling.
       const accountCapabilityReason = (diagnostic, value) => {
+        if (terminalRejectionEvidence(value, true)) return null;
         const detail = value?.error || value?.response?.error || value;
         const message = typeof detail === 'string' ? detail : String(detail?.message || '');
         if (diagnostic?.kind === 'inputUnsupported' && requestHasNonText) {
@@ -1694,7 +1719,7 @@ await onStop({ifIdle, keepConfig});
         if (contextFoldRetried || isCompactionEndpoint || contextGuardDecision?.compactionRequest) return null;
         if (!Array.isArray(input?.input) || everForwarded || unsafe || stopped || res.destroyed
             || retries >= MAX_RETRIES || Date.now() >= deadlineAt || boundRequest()
-            || vetoRetry(upstreamResponse) || hasGeneratedContent(value)) return null;
+            || replayBlocked(upstreamResponse) || hasGeneratedContent(value)) return null;
         const currentTurns = Math.max(2, Number(contextGuardDecision?.turns) || 2);
         let target = Math.max(2, Math.min(500, Math.ceil(currentTurns / 2)));
         let contextTokens = 0, pressure = false;
@@ -1712,9 +1737,12 @@ await onStop({ifIdle, keepConfig});
         }
         target = Math.min(target, currentTurns - 1);
         if (target < 2) return null;
-        const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy: 'user',
-          contextTokens, pinFirst: true, mergeOriginal: false, allowExcerpts: true,
-          digestBudget: 16000, digestChars: 600});
+        const allowExcerpts = guardOptions.turnWindow?.allowExcerpts !== false;
+        const countBy = diagnostic?.countBy === 'assistant' || kind === 'session_turn_limit_exceeded'
+          ? 'assistant' : 'user';
+        const plan = planLocalWindow(input, {enabled: true, limit: target, foldTo: 0, countBy,
+          contextTokens, pinFirst: true, mergeOriginal: !allowExcerpts, allowExcerpts,
+          digestBudget: guardOptions.turnWindow?.digestBudget ?? 16000, digestChars: 600});
         if (!plan) return null;
         input.input = plan.input;
         body = Buffer.from(JSON.stringify(input));
@@ -1758,7 +1786,7 @@ await onStop({ifIdle, keepConfig});
         const generatedReplayAllowed = replayableGenerated && requestBufferMode === 'buffer'
           && !everForwarded;
         if ((unsafe || hasGeneratedContent(value)) && !generatedReplayAllowed) return false;
-        if (vetoRetry(upstreamResponse) || (!options.ignoreRetryBudget && retries >= MAX_RETRIES)
+        if (replayBlocked(upstreamResponse) || (!options.ignoreRetryBudget && retries >= MAX_RETRIES)
             || Date.now() >= deadlineAt) return false;
         // A new upstream session cannot validate old encrypted reasoning. Strip
         // only hidden/unportable history; visible messages and tool pairs stay.
@@ -1826,6 +1854,7 @@ await onStop({ifIdle, keepConfig});
       };
       const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false,
           replayableGenerated = false) => {
+        if (terminalRejectionEvidence(value, true)) return null;
         const observed = learnObservedLimit(value, responseHeaders);
         if (!isResponses || !diagnostic) return null;
         if (diagnostic.code === 'context_length_exceeded') {
@@ -1862,7 +1891,7 @@ await onStop({ifIdle, keepConfig});
         }
         if (!isCompactionEndpoint && diagnostic.code === 'input_item_limit_exceeded'
             && !everForwarded && !stopped && !res.destroyed && retries < MAX_RETRIES && Date.now() < deadlineAt
-            && !unsafe && !vetoRetry(upstreamResponse) && !boundRequest() && !hasGeneratedContent(value)
+            && !unsafe && !replayBlocked(upstreamResponse) && !boundRequest() && !hasGeneratedContent(value)
             && Array.isArray(input?.input) && !inputItemsTrimmed) {
           const originalItemCount = input.input.length;
           const hardItemLimit = diagnostic.hardInputItemLimit;
@@ -1957,7 +1986,7 @@ await onStop({ifIdle, keepConfig});
       const strictResponses = isResponses && (/(?:^|[^a-z0-9])codex(?:$|[^a-z0-9])/i.test(
         String(req.headers.originator || '') + ' ' + String(req.headers['user-agent'] || '')) ||
         Object.keys(req.headers).some(key=>key.startsWith('x-codex-')));
-      const endStreamError = (detail, fallback = 'Upstream request failed.') => {
+      const endStreamError = (detail, fallback = 'Upstream request failed.', headers = {}) => {
         const failure = typeof detail === 'string' ? {message:detail}
           : detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {};
         // Validate independently: an unreadable message must not erase a valid error code.
@@ -1965,13 +1994,23 @@ await onStop({ifIdle, keepConfig});
         const code = Number.isFinite(failure.code) ? String(failure.code)
           : typeof failure.code === 'string' && failure.code.trim() || errorType;
         const errorMessage = typeof failure.message === 'string' && failure.message.trim() ? failure.message : fallback;
+        // A heartbeat committed HTTP 200. Convey only validated scheduling hints
+        // on the one terminal event. Never expose response headers or cookies.
+        const retryHints = {};
+        if (String(headers[upstreamBuild.replay?.veto] || '').trim().toLowerCase() === 'false') {
+          retryHints.retryable = false;
+        } else if (code === 'server_is_overloaded') {
+          const floor = Math.ceil(serverWaitMs(headers));
+          if (Number.isSafeInteger(floor) && floor > 0) retryHints.retry_after_ms = floor;
+        }
+        if (headers['x-cpa-image-retried'] === '1') retryHints.retryable = false;
         if (strictResponses) {
-          const error = {type:errorType,code,message:errorMessage};
+          const error = {type:errorType,code,message:errorMessage,...retryHints};
           if (typeof failure.param === 'string') error.param = failure.param;
           res.end('event: response.failed\ndata: ' + JSON.stringify({type:'response.failed',response:{
             id:'resp_filter_' + requestId, object:'response', status:'failed', output:[], error}}) + '\n\n');
         } else {
-          res.end('event: error\ndata: ' + JSON.stringify({...failure,type:'error',code,message:errorMessage}) + '\n\n');
+          res.end('event: error\ndata: ' + JSON.stringify({...failure,type:'error',code,message:errorMessage,...retryHints}) + '\n\n');
         }
       };
       const localSse = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
@@ -1979,6 +2018,7 @@ await onStop({ifIdle, keepConfig});
         if ([401, 403].includes(Number(response?.statusCode))) return true;
         let detail = null;
         try { detail = JSON.parse(decodeBody(errorBody, response?.headers?.['content-encoding'], ERROR_LIMIT)); } catch {}
+        if (terminalRejectionEvidence(detail)) return true;
         const parts = [detail?.error, detail?.response?.error, typeof detail === 'string' ? detail : '',
           detail?.error?.message, detail?.response?.error?.message].filter(Boolean)
           .map(value => typeof value === 'string' ? value : JSON.stringify(value)).join(' ');
@@ -2051,6 +2091,9 @@ await onStop({ifIdle, keepConfig});
         return true;
       };
       const finishError = (response, errorBody) => {
+        if (imageRetryDispatched && response.headers?.['x-cpa-image-retried'] !== '1') {
+          response = {statusCode:response.statusCode,headers:{...response.headers,'x-cpa-image-retried':'1'}};
+        }
         if (tryLocalCompactionFallback(response, errorBody, 'upstream-error')) return;
         outcome = 'failed';
         stopHeartbeat();
@@ -2059,7 +2102,7 @@ await onStop({ifIdle, keepConfig});
           try { error = JSON.parse(decodeBody(errorBody, response.headers['content-encoding'], ERROR_LIMIT)); }
           catch { error = {error: {type: 'upstream_error', message: 'Upstream returned HTTP ' + response.statusCode}}; }
           const detail = error?.error ?? error?.response?.error ?? error;
-          endStreamError(detail, 'Upstream returned HTTP ' + response.statusCode);
+          endStreamError(detail, 'Upstream returned HTTP ' + response.statusCode, response.headers);
         } else {
           res.writeHead(response.statusCode, cleanHeaders(response.headers));
           res.end(errorBody);
@@ -2104,8 +2147,16 @@ await onStop({ifIdle, keepConfig});
       };
       let waitedMs = 0;
       const vetoRetry = response => String(response?.headers?.[upstreamBuild.replay.veto] ?? '').trim().toLowerCase()==='false';
+      const imageReplayOccurred = response => imageRetryDispatched || response?.headers?.['x-cpa-image-retried'] === '1';
+      const replayBlocked = response => vetoRetry(response) || imageReplayOccurred(response);
+      const safeIngressError = (value, response, unsafe = false) => {
+        if (unsafe || everForwarded || boundRequest() || vetoRetry(response) || vetoRetry(upstreamResponse)
+            || ![200,400,404,500,502,503,504].includes(response.statusCode)
+            || nonRetryableBusiness(value) || hasGeneratedContent(value)) return null;
+        return requestBodyCapacityError(value);
+      };
       const schedule = (kind, response, errorCode = errorLabel(kind)) => {
-        if (vetoRetry(response) || vetoRetry(upstreamResponse)) return false;
+        if (replayBlocked(response) || replayBlocked(upstreamResponse)) return false;
         if (!kind || everForwarded || stopped || res.destroyed) return false;
         // A deterministic rejection of stale reasoning may be repaired before
         // generation. Other bound requests have uncertain delivery state.
@@ -2251,7 +2302,7 @@ await onStop({ifIdle, keepConfig});
         let imageReplayUnsafe = false, serverAction = false;
         const connection = {https:upstream.protocol === 'https:', socket:false, tcp:false, tls:false, sent:false};
         const tryImageRecovery = (rejection, original, raw, detach) => {
-          if (vetoRetry(upstreamResponse) || imageReplayUnsafe || upstreamResponse?.headers?.['x-cpa-image-retried'] === '1') return false;
+          if (replayBlocked(upstreamResponse) || imageReplayUnsafe) return false;
           if (imageWorker || everForwarded || stopped || res.destroyed || !isResponses || isCompactionEndpoint
               || retries >= MAX_RETRIES || boundRequest()
               || serverAction || nonRetryableBusiness(rejection) || hasGeneratedContent(rejection)
@@ -2274,6 +2325,7 @@ await onStop({ifIdle, keepConfig});
             headers['content-length'] = String(body.length);
             delete headers['content-encoding'];
             phase = 'upstream';
+            imageRetryDispatched = true;
             retries++;
             requestLog('image-limit-retry',{limitBytes:result.cap,changed:result.count,retry:retries});
             dispatch();
@@ -2290,7 +2342,7 @@ await onStop({ifIdle, keepConfig});
           const permanent = permanentTransportError(code);
           const unsafeWrite = upstreamBuild.replay.checkSent && connection.sent &&
             (code === 'upstream_idle_timeout' || /^ERR_(?:SSL|TLS)_/.test(code));
-          const retryable = allowRetry && !permanent && !unsafeWrite && !serverAction && !everForwarded && isResponses && !boundRequest() && !vetoRetry(upstreamResponse);
+          const retryable = allowRetry && !permanent && !unsafeWrite && !serverAction && !everForwarded && isResponses && !boundRequest() && !replayBlocked(upstreamResponse);
           const loss = stage === 'before-headers' && CONNECTION_LOSS.has(code);
           resetStreak = loss && !reusedSocket ? resetStreak + 1 : 0;
           // A reset during TLS was seen on fresh sockets too. Bypass the shared
@@ -2303,11 +2355,11 @@ await onStop({ifIdle, keepConfig});
             errorCode: permanent ? 'upstream_tls_configuration' : 'stream_incomplete', retryable, unsafeWrite,
             ...(!retryable ? {retryBlockedBy: !allowRetry ? 'policy' : permanent ? 'tls' : unsafeWrite ? 'sent' :
               serverAction ? 'action-or-unknown' : everForwarded ? 'forwarded' : !isResponses ? 'protocol' :
-              boundRequest() ? 'bound' : 'upstream-veto'} : {})});
+              boundRequest() ? 'bound' : imageReplayOccurred(upstreamResponse) ? 'image-already-retried' : 'upstream-veto'} : {})});
           if (retryable && schedule('transport', {headers: upstreamResponse?.headers || {}})) return;
           const timedOut = code === 'upstream_idle_timeout';
           const unreachable = stage === 'before-headers' && ['ECONNREFUSED','ENOTFOUND','EHOSTUNREACH','ENETUNREACH'].includes(code);
-          finishError({statusCode: timedOut ? 504 : 502, headers: {'content-type':'application/json'}}, Buffer.from(JSON.stringify({error: {
+          finishError({statusCode: timedOut ? 504 : 502, headers: ingressHeaders(upstreamResponse, false)}, Buffer.from(JSON.stringify({error: {
             code: permanent ? 'upstream_tls_configuration' : timedOut ? (stage === 'before-headers' ? 'upstream_headers_timeout' : 'upstream_idle_timeout')
               : unreachable ? 'upstream_unavailable' : 'stream_incomplete',
             message: permanent ? 'Check upstream TLS protocol and certificate configuration.' : timedOut ? (stage === 'before-headers' ? 'Timed out waiting for upstream response headers.' : 'Upstream response stopped before completion.')
@@ -2380,7 +2432,7 @@ await onStop({ifIdle, keepConfig});
           // Auth-only fallback: never rewrite config, never touch the request
           // body, and only retry once when the upstream explicitly rejects the
           // client identity. Other 401/403 causes remain normal errors.
-          if (isResponses && !everForwarded
+          if (isResponses && !everForwarded && !replayBlocked(response)
               && (response.statusCode === 401 || response.statusCode === 403)) {
             const chunks = [];
             let size = 0, decided = false;
@@ -2388,7 +2440,8 @@ await onStop({ifIdle, keepConfig});
               if (decided) return;
               decided = true;
               const text = Buffer.concat(chunks).toString('utf8');
-              if (!/unauthorized[ _-]?client|invalid[ _-]?client/i.test(text)) {
+              if (!/unauthorized[ _-]?client|invalid[ _-]?client/i.test(text) ||
+                  terminalRejectionEvidence(text.replace(/(?:unauthorized|invalid)[ _-]?client/gi,''), true)) {
                 finishError(response, Buffer.concat(chunks));
                 return;
               }
@@ -2818,6 +2871,9 @@ await onStop({ifIdle, keepConfig});
                     kind = safe ? 'transport' : null;
                     if (safe) retriedInternal = true;
                   }
+                  if (requestBodyCapacityError(value)) {
+                    kind = safeIngressError(value, response, serverAction || imageReplayUnsafe) ? 'availability' : null;
+                  }
                   const missingDetails = kind === 'transport' && event === 'response.failed'
                     && !(value.error || value.response?.error)?.code && !(value.error || value.response?.error)?.message;
                   requestLog('stream-error', {kind: kind || diagnostic.kind || 'other',
@@ -2826,7 +2882,7 @@ await onStop({ifIdle, keepConfig});
                     errorDetailsPresent: !!(value.error || value.response?.error), evidence:failureEvidence(), bufferedBytes: size,
                     frameEvents:[...frameEvents].slice(0, 16), frameShapes:[...frameShapes].slice(0, 16), malformedFrames});
                   if (!atEnd && !imageReplayUnsafe && !serverAction && !everForwarded && !imageWorker && size<=ERROR_LIMIT &&
-                      !boundRequest() && !vetoRetry(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value)) {
+                      !boundRequest() && !replayBlocked(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value)) {
                     const original = {statusCode:502,headers:{'content-type':'application/json'}};
                     const raw = Buffer.from(JSON.stringify({error:detail}));
                     // An error may precede output in a later chunk. Never replay an open or truncated stream.
@@ -2917,15 +2973,15 @@ await onStop({ifIdle, keepConfig});
                   // A legacy Sub2API request-body overload can carry code
                   // model_not_found; normalize it to the corrected retryable
                   // overload shape so Codex does not claim the model is gone.
-                  const capacityError = requestBodyCapacityError(value);
+                  const capacityError = safeIngressError(value, response, serverAction || imageReplayUnsafe);
                   const finalError = capacityError
                     ? {...capacityError, type: 'service_unavailable_error', code: 'server_is_overloaded'}
                     : missingDetails ? {type: 'upstream_error', code: 'upstream_failed_without_details',
                       message: 'Upstream returned response.failed without error details; the filter retry limit or deadline was reached.'}
                     : value.error || value.response?.error || value;
                   finishError(capacityError
-                    ? {statusCode: 503, headers: {'content-type': 'application/json', 'retry-after': '1'}}
-                    : {statusCode: 502, headers: {}}, Buffer.from(JSON.stringify({error: finalError})));
+                    ? {statusCode: 503, headers: ingressHeaders(response, true)}
+                    : {statusCode: 502, headers: ingressHeaders(response, false)}, Buffer.from(JSON.stringify({error: finalError})));
                   return;
                 }
                  if (event === 'response.completed') {
@@ -3124,7 +3180,9 @@ await onStop({ifIdle, keepConfig});
               const envelopeError = Boolean(detail) || value?.status === 'failed' || value?.response?.status === 'failed'
                 || value?.type === 'response.failed' || value?.type === 'error' || textualTemporary;
               if (envelopeError) {
-                const kind = (nonRetryableBusiness(value) || hasGeneratedContent(value)) ? null : (retryErrorClass(value) || (!detail && (textualTemporary
+                const kind = requestBodyCapacityError(value)
+                  ? (safeIngressError(value, response, serverAction || imageReplayUnsafe) ? 'availability' : null)
+                  : (nonRetryableBusiness(value) || hasGeneratedContent(value)) ? null : (retryErrorClass(value) || (!detail && (textualTemporary
                   || value?.status === 'failed' || value?.response?.status === 'failed') ? 'transport' : null));
                 const diagnostic = errorDiagnostic(value);
                 const code = String(detail?.code || detail?.type || value?.type || 'other')
@@ -3146,7 +3204,11 @@ await onStop({ifIdle, keepConfig});
                   settled = true; discard(); return;
                 }
                 settled = true;
-                finishError(response, bodyBuffer);
+                const capacityError = safeIngressError(value, response, serverAction || imageReplayUnsafe);
+                if (capacityError) {
+                  finishError({statusCode:503, headers:ingressHeaders(response,true)},
+                    Buffer.from(JSON.stringify({error:{...capacityError,type:'service_unavailable_error',code:'server_is_overloaded'}})));
+                } else finishError(response, bodyBuffer);
                 return;
               }
               if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -3214,6 +3276,11 @@ await onStop({ifIdle, keepConfig});
               || (detected === 'rateLimit' && [400, 429].includes(response.statusCode))
               || detected === 'transport'
               || (detected === 'availability' && response.statusCode === 503) ? detected : null);
+            // Legacy relays map an ingress memory rejection to 400/404 or a
+            // generic 5xx. Only a confirmed, safe rejection uses availability.
+            if (requestBodyCapacityError(value)) {
+              kind = safeIngressError(value, response, serverAction || imageReplayUnsafe) ? 'availability' : null;
+            }
             // A gateway can return just a throttle status and a retry interval.
             if (!kind && upstreamBuild.replay.overloads.includes(response.statusCode) && errorBody.length === 0
                 && serverWaitMs(response.headers) > 0) kind = 'rateLimit';
@@ -3222,7 +3289,10 @@ await onStop({ifIdle, keepConfig});
             if (!kind && response.statusCode >= 500 && !albBadRequest && !nonRetryableBusiness(value)) {
               kind = 'transport';
             }
-            if ([401, 403].includes(response.statusCode) || nonRetryableBusiness(value) || hasGeneratedContent(value)) kind = null;
+            if ([401, 403].includes(response.statusCode) || nonRetryableBusiness(value) || hasGeneratedContent(value)
+                || (requestBodyCapacityError(value) && !safeIngressError(value, response, serverAction || imageReplayUnsafe))) kind = null;
+            if (response.statusCode === 429 && !requestBodyCapacityError(value) &&
+                requestBodyCapacityError({message:value?.error?.message || value?.response?.error?.message || ''})) kind = null;
             const diagnostic = errorDiagnostic(value);
               const code = String(value?.error?.code || value?.error?.type || 'other').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
             const specificCodes = new Set(['session_turn_limit_exceeded', 'input_item_limit_exceeded',
@@ -3241,7 +3311,7 @@ await onStop({ifIdle, keepConfig});
             // another account by Sub2API (weighted round-robin), so try a small
             // number of account-level replays before learning a window-scoped
             // compaction failure.  Never apply this to normal generation requests.
-            const genericRejection = !vetoRetry(response) && !kind && !serverAction && !imageReplayUnsafe && maskedRejection(value,response);
+            const genericRejection = !replayBlocked(response) && !kind && !serverAction && !imageReplayUnsafe && maskedRejection(value,response);
             if (genericRejection && contextGuardDecision?.compactionRequest && !everForwarded
                 && response.statusCode === 400 && errorCode === 'upstream_error'
                 && compactionHttp400Retries < 2) {
@@ -3265,7 +3335,7 @@ await onStop({ifIdle, keepConfig});
             // same body a few times so another account can serve it. Explicit
             // image-limit errors were already handled above; text-only requests
             // and bound/stateful requests retain the original behavior.
-            const explicitCapability = !vetoRetry(response) && !serverAction && !imageReplayUnsafe
+            const explicitCapability = !replayBlocked(response) && !serverAction && !imageReplayUnsafe
               && !everForwarded && !boundRequest() && !isCompactionEndpoint && !contextGuardDecision?.compactionRequest
               && response.statusCode === 400 ? accountCapabilityReason(diagnostic, value) : null;
             // The observer can show that some accounts lack the requested
@@ -3337,9 +3407,9 @@ await onStop({ifIdle, keepConfig});
               settled = true; discard(); return;
             }
             settled = true;
-            const capacityError = requestBodyCapacityError(value);
+            const capacityError = safeIngressError(value, response, serverAction || imageReplayUnsafe);
             if (capacityError) {
-              finishError({statusCode: 503, headers: {'content-type': 'application/json', 'retry-after': '1'}},
+              finishError({statusCode: 503, headers: ingressHeaders(response, true)},
                 Buffer.from(JSON.stringify({error: {...capacityError, type: 'service_unavailable_error', code: 'server_is_overloaded'}})));
             } else finishError(response, errorBody);
           };

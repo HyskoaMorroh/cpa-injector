@@ -555,6 +555,15 @@ test('read limits only from the rejecting error, across supported localizations 
   }
 });
 
+test('high session caps retain model-turn counting while time-bucket quotas stay separate', () => {
+  const reached = errorDiagnostic({error:{message:'This conversation has reached 1000 turns'}});
+  assert.deepEqual(reached,{code:'session_turn_limit_exceeded',kind:'contextLimit',hardTurnLimit:1000,countBy:'assistant'});
+  const field = errorDiagnostic({error:{code:'session_turn_limit_exceeded',max_turns:1000}});
+  assert.equal(field.hardTurnLimit,1000);assert.equal(field.countBy,'assistant');
+  assert.equal(errorDiagnostic({error:{message:'maximum of 105 turns per day'}}).code,'other');
+  assert.equal(errorDiagnostic({error:{message:'maximum of 105 model turns per day'}}).kind,null);
+});
+
 test('a delayed response cannot overwrite a newer reservation and a folded input retains its window', () => {
   const store = new ContextWindowStore(null);
   const body = {model:'m',input:[{role:'user',content:'original'}]};

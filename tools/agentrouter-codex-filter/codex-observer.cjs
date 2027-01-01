@@ -7,6 +7,7 @@
 //   2. CC Switch log: provider/session sync activity (not an upstream error source).
 //   3. Filter log: failed native-compaction requests.
 //   4. Sub2API read-only ops errors: account/model attribution for upstream failures.
+//   5. Optional Codex SQLite retry counters. Never use them for attribution or routing.
 //
 // Only normalized classifications, limits, channel hosts, model names, timestamps
 // and error ids are persisted. Request bodies, prompts, images, credentials, full
@@ -52,6 +53,8 @@ const KIND_LABELS = Object.freeze({
   compaction_unsupported: '账号不支持上下文压缩',
   source_model_unavailable: '账号缺少该模型',
   overloaded: '上游过载',
+  request_body_buffering_capacity: '请求体缓冲容量耗尽',
+  max_output_tokens: '单次输出未完成',
   auth_unavailable: '认证不可用',
   http2_stream_error: 'HTTP/2 流错误',
   stream_interrupted: '响应流中断',
@@ -180,6 +183,8 @@ function detailForKind(kind, values = {}) {
   if (kind === 'stream_disconnected') return '上游在 response.completed 前断开';
   if (kind === 'gateway_timeout_524') return '网关在等待上游响应时返回 524';
   if (kind === 'overloaded') return '上游服务过载 / 暂不可用';
+  if (kind === 'request_body_buffering_capacity') return '上游暂时无法缓冲请求体，检查并发量及等待时间';
+  if (kind === 'max_output_tokens') return '核对同一请求的输出预算和用量，不能据此推断会话窗口';
   if (kind === 'auth_unavailable') return '上游账号认证不可用';
   if (kind === 'compaction_interrupted') return 'Codex 报告压缩中断';
   if (kind === 'generic_upstream_400') return '上游通用 400（错误正文未提供具体原因）';
@@ -201,6 +206,12 @@ function classifyMessage(message, status = null, type = '') {
   // Use exactly the proxy's scope and quota checks before learning any numeric ceiling.
   const diagnostic = errorDiagnostic({error:{code, message:raw}, status:httpStatus});
   const usable = !truncated && diagnostic.kind === 'contextLimit' && ![401,403,429].includes(httpStatus);
+  if (!truncated && ![401,403,429].includes(httpStatus)) {
+    const kind = diagnostic.code === 'request_body_buffering_capacity' ? diagnostic.code
+      : code === 'max_output_tokens' ? code : diagnostic.code === 'upstream_overloaded' && diagnostic.kind === 'availability' ? 'overloaded' : null;
+    if (kind) return {kind, hardTurnLimit:null, hardInputItemLimit:null, hardContextTokens:null,
+      hardImageBytes:null, detail:detailForKind(kind)};
+  }
   let match = diagnostic.code;
   if (usable && match === 'session_turn_limit_exceeded') {
     const hardTurnLimit = positiveInt(diagnostic.hardTurnLimit) || null;
@@ -578,6 +589,57 @@ function clampLookback(value) {
   return Math.min(MAX_LOOKBACK_HOURS, Math.max(1, Math.floor(number)));
 }
 
+function emptyCodexRetries() {
+  return {available: false, truncated: false, events: 0, turns: 0, sampling: 0,
+    localCompaction: 0, other: 0, highestRetry: 0, atLimit: 0, lastAt: null};
+}
+
+function scanCodexRetries(file, sinceMs, nowMs, limits = {}) {
+  const result = emptyCodexRetries();
+  if (!file || !fs.existsSync(file)) return result;
+  const rows = Math.min(32768, Math.max(1, Math.floor(Number(limits.rows) || 32768)));
+  const events = Math.min(1024, Math.max(1, Math.floor(Number(limits.events) || 1024)));
+  const since = Math.ceil(sinceMs / 1000), until = Math.floor(nowMs / 1000);
+  const turns = new Set();
+  let db;
+  try {
+    const {DatabaseSync} = require('node:sqlite');
+    db = new DatabaseSync(file, {readOnly: true, timeout: 0, allowExtension: false});
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN');
+    // Refuse an unindexed scan on an unfamiliar schema. Apply the row bound
+    // before filtering by target, even when there are no matching retries.
+    const index = db.prepare("SELECT name FROM pragma_index_list('logs') AS idx "
+      + "WHERE partial=0 AND EXISTS (SELECT 1 FROM pragma_index_info(idx.name) AS col "
+      + "WHERE col.seqno=0 AND col.name='ts') LIMIT 1").get();
+    if (!index || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(index.name)) return result;
+    const window = ' FROM logs INDEXED BY "' + index.name + '" WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?';
+    result.truncated = !!db.prepare('SELECT 1' + window + ' OFFSET ?').get(since, until, 1, rows);
+    const records = db.prepare('SELECT ts, tail, thread FROM (SELECT ts, ' +
+      "CASE WHEN target='codex_core::responses_retry' THEN substr(coalesce(feedback_log_body,''),-384) END AS tail, " +
+      "CASE WHEN target='codex_core::responses_retry' THEN substr(thread_id,1,64) END AS thread" + window +
+      ') WHERE tail IS NOT NULL ORDER BY ts DESC LIMIT ?').all(since, until, rows, events + 1);
+    result.available = true;
+    if (records.length > events) result.truncated = true;
+    for (const row of records.slice(0, events)) {
+      result.events++;
+      if (!result.lastAt) result.lastAt = new Date(row.ts * 1000).toISOString();
+      // Only accept the structured suffix. Earlier text can contain quoted
+      // diagnostics from another request. Never export raw fields or IDs.
+      const match = /(?:^|\s)turn_id=([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\s+request=([\w().-]+)\s+retries=(\d{1,6})\s+max_retries=(\d{1,6})\s+delay=[\d.]+(?:ns|us|µs|ms|s)\s+error_kind="[^"\s]+"\s*$/i.exec(row.tail);
+      if (!match || +match[3] < 1 || +match[3] > +match[4]) { result.other++; continue; }
+      turns.add((row.thread || '') + '/' + match[1]);
+      if (match[2] === 'Sampling') result.sampling++;
+      else if (/^LocalCompaction(?:\(\w+\))?$/.test(match[2])) result.localCompaction++;
+      else result.other++;
+      result.highestRetry = Math.max(result.highestRetry, Number(match[3]));
+      if (+match[3] === +match[4]) result.atLimit++;
+    }
+    result.turns = turns.size;
+    return result;
+  } catch { return emptyCodexRetries(); }
+  finally { try { db?.close(); } catch {} }
+}
+
 function emptyPublicState() {
   return {
     version: VERSION,
@@ -586,6 +648,7 @@ function emptyPublicState() {
     status: 'not-started',
     lookbackHours: DEFAULT_LOOKBACK_HOURS,
     sources: {
+      codexRetries: emptyCodexRetries(),
       codexSessions: {available: false, filesScanned: 0, linesScanned: 0, errorsThisScan: 0, recentErrors: 0, compactionsThisScan: 0},
       ccSwitch: {available: false, lastSyncAt: null, imported: null, scannedFiles: null, errorLines: 0},
       filterLog: {available: false, nativeCompactionRequests: 0, nativeCompactionFailures: 0, nativeCompactionCompleted: 0},
@@ -1027,6 +1090,8 @@ function resolvePaths(options = {}) {
     home, projectRoot, runtime,
     codexHome,
     sessionsDir: options.sessionsDir || path.join(codexHome, 'sessions'),
+    codexLogDb: options.codexLogDb === undefined
+      ? (options.sessionsDir ? null : path.join(codexHome, 'logs_2.sqlite')) : options.codexLogDb,
     ccSwitchLog: options.ccSwitchLog || process.env.CC_SWITCH_LOG || path.join(home, '.cc-switch', 'logs', 'cc-switch.log'),
     filterLog: options.filterLog || path.join(runtime, 'filter.log'),
     learnedFile: options.learnedFile || path.join(runtime, 'context-guard-learned.json'),
@@ -1140,6 +1205,8 @@ async function scanObserver(options = {}) {
       compactionsThisScan
     };
 
+    state.sources.codexRetries = scanCodexRetries(paths.codexLogDb, sinceMs, nowMs);
+
     // 2. CC Switch log: confirms the local control plane is syncing sessions.
     state.sources.ccSwitch = inspectCcSwitchLog(paths.ccSwitchLog);
 
@@ -1251,7 +1318,7 @@ async function scanObserver(options = {}) {
     state.localConfig = localConfigDrift(paths.configFile, paths.accountsFile, state.channels);
 
     const localAvailable = state.sources.codexSessions.available || state.sources.ccSwitch.available
-      || state.sources.filterLog.available;
+      || state.sources.filterLog.available || state.sources.codexRetries.available;
     state.updatedAt = now.toISOString();
     state.generatedAt = now.toISOString();
     state.status = !localAvailable && !adminSource.reachable ? 'error'
@@ -1313,6 +1380,13 @@ function formatObserverStatus(state) {
   const cc = state.sources?.ccSwitch || {};
   const admin = state.sources?.sub2apiOps || {};
   const filterLog = state.sources?.filterLog || {};
+  const retries = state.sources?.codexRetries;
+  if (retries) lines.push(retries.available
+    ? '客户端重试（近 ' + state.lookbackHours + ' 小时留存' + (retries.truncated ? '，已截断' : '') + '）'
+      + retries.events + ' 条，识别 ' + retries.turns + ' 轮，生成 ' + retries.sampling + '，本地压缩 ' + retries.localCompaction
+      + '，其他 ' + retries.other + '，最高序号 ' + retries.highestRetry + '，达到上限 ' + retries.atLimit
+      + ' 条，最近 ' + (retries.lastAt || '-') + '。仅统计重试，无法判断最终结果。'
+    : '客户端重试记录未采集或暂不可读。');
   lines.push(`Codex 会话：${codex.available ? '可用' : '不可用'}，扫描文件 ${codex.filesScanned || 0}，本次错误 ${codex.errorsThisScan || 0}，近 ${state.lookbackHours || DEFAULT_LOOKBACK_HOURS} 小时窗口内留存 ${codex.recentErrors || 0}，历史留存 ${state.codexErrors?.length || 0}，累计 ${state.counts?.codexErrors || 0}`);
   lines.push(`CC Switch：${cc.available ? '可用' : '不可用'}，最近同步 ${cc.lastSyncAt || '-'}，错误行 ${cc.errorLines || 0}`);
   lines.push(`过滤器原生压缩请求 ${filterLog.nativeCompactionRequests ?? "未知"}，失败：${filterLog.nativeCompactionFailures || 0}，完成 ${filterLog.nativeCompactionCompleted || 0}`);
@@ -1403,6 +1477,7 @@ module.exports = {
   evidenceFromAdminRecord, scanNativeCompactionFailures, extractSessionErrors,
   readSessionDelta, sessionIdFromFile, listRecentSessionFiles,
   inspectCcSwitchLog, localConfigDrift, fetchAdminOps, readAdminSettings,
+  scanCodexRetries,
   fetchAdminErrorDetail, needsAdminDetail,
   scanObserver, readPublicObserverState, readObserverModelPolicies,
   formatObserverStatus, resolvePaths, emptyPublicState, seedPublicState,

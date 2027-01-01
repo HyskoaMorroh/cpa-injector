@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {foldRejectedItems,turnLimitError}=require('./turn-window.cjs');
+const {foldRejectedItems,turnLimitError,planLocalWindow}=require('./turn-window.cjs');
 const turns=()=>[
  {type:'message',role:'system',content:'system rules'},
  {type:'message',role:'developer',content:'developer rules'},
@@ -38,6 +38,35 @@ test('turn-limit patterns keep unrelated token limits out of the learner',()=>{
  assert.equal(turnLimitError({error:{message:'conversation has reached 93 turns'}}).limit,93);
  assert.equal(turnLimitError({error:{message:'token rate limit reached 105'}}),null);
  assert.equal(turnLimitError({error:{message:'model name x-105 has 99 tokens'}}),null);
+  assert.deepEqual(turnLimitError({error:{message:'This conversation has reached 1000 turns'}}),
+    {limit:1000,code:'turn_limit',countBy:'assistant'});
+  assert.deepEqual(turnLimitError({error:{code:'session_turn_limit_exceeded',max_turns:1000}}),
+    {limit:1000,code:'turn_limit',countBy:'assistant'});
+  assert.deepEqual(turnLimitError({error:{message:'本会话累计调用已达 105 次上限'}}),
+    {limit:105,code:'turn_limit',countBy:'assistant'});
+  assert.equal(turnLimitError({error:{message:'maximum of 105 turns per day'}}),null);
+  assert.equal(turnLimitError({error:{message:'maximum of 105 model turns per day'}}),null);
+});
+
+test('rejected model-turn folding counts complete tool-heavy replies and preserves excerpt opt-out',()=>{
+  const input=[{type:'message',role:'system',content:'rules'},
+    {type:'message',role:'user',content:'question one'},
+    {type:'message',role:'user',content:'question two'},
+    {type:'message',role:'user',content:'question three'}];
+  for(let i=0;i<105;i++)input.push({type:'function_call',call_id:'call-'+i,name:'tool',arguments:'{}'},
+    {type:'function_call_output',call_id:'call-'+i,output:'result-'+i},
+    {type:'message',role:'assistant',content:'reply-'+i});
+  const body={model:'m',input};
+  const byUser=planLocalWindow(body,{enabled:true,limit:53,countBy:'user',mergeOriginal:true,allowExcerpts:false,digestBudget:60000});
+  assert.equal(byUser,null,'three user messages cannot meet a 53-turn model limit');
+  const folded=planLocalWindow(body,{enabled:true,limit:53,countBy:'assistant',mergeOriginal:true,allowExcerpts:false,digestBudget:60000});
+  assert.ok(folded);assert.equal(folded.mode,'verbatim');assert.ok(folded.input.length<input.length);
+  const serialized=JSON.stringify(folded.input);
+  assert.match(serialized,/call-104/);assert.match(serialized,/result-104/);assert.match(serialized,/reply-104/);
+  const calls=folded.input.filter(item=>item.type==='function_call').map(item=>item.call_id);
+  const outputs=folded.input.filter(item=>item.type==='function_call_output').map(item=>item.call_id);
+  assert.deepEqual(calls,outputs);assert.ok(calls.length<105);
+  assert.equal(JSON.stringify(input).includes('Earlier turns were compressed by magpie'),false);
 });
 
 test('quality seed mode is opt-in and preserves the original request when thresholds are met',async()=>{
@@ -118,7 +147,7 @@ test('item rejection respects disabled excerpts and counts partial excerpts when
  assert.equal(result.mode,'excerpts');assert.ok(result.partial>0);assert.match(JSON.stringify(result.input),/excerpt/i);
 });
 
-async function isolatedProvider(t,respond,settings={}){
+async function isolatedProvider(t,respond,settings={},catalog=()=>Response.json({data:[{id:'test/m'}]})){
  const fs=require('node:fs'),path=require('node:path');
  const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cpa-window-'));
  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -127,7 +156,7 @@ async function isolatedProvider(t,respond,settings={}){
  const posts=[];
  const {createTurnWindowPlugin}=await import('./turn-window/turn-window-provider.mjs');
  const plugin=await createTurnWindowPlugin({home,env:{TURN_WINDOW_GATEWAY_URL:baseURL},disableService:true,fetch:async(url,init)=>{
-   if(init?.method!=='POST')return Response.json({data:[{id:'test/m'}]});
+   if(init?.method!=='POST')return catalog();
    posts.push({url:String(url),signal:init.signal,body:JSON.parse(init.body)});
    return respond(posts.length,posts.at(-1));
  }})();
@@ -135,6 +164,46 @@ async function isolatedProvider(t,respond,settings={}){
  return {posts,send:(body,path='/responses',signal)=>api.fetch(baseURL+path,{method:'POST',body:JSON.stringify({model:'test/m',...body}),signal})};
 }
 function failureFrame(data){return new Response('event: response.failed\ndata: '+JSON.stringify({type:'response.failed',...data})+'\n\n',{headers:{'content-type':'text/event-stream'}});}
+test('large session ceilings do not absorb quota, authentication or interval limits',()=>{
+ const hint='This conversation has reached 1000 turns';
+ for(const code of ['invalid_api_key','authentication_error','insufficient_quota','billing_hard_limit_reached','rate_limit_exceeded','permission_denied']) {
+   assert.equal(turnLimitError({error:{code,message:hint}}),null,code);
+ }
+ for(const prefix of ['daily quota','every 24 hours','per day','每 24 小时','每天','每分钟','余额不足','认证失败','每日用量']) {
+   assert.equal(turnLimitError({error:{message:prefix+' '+hint}}),null,prefix);
+ }
+ assert.equal(turnLimitError({error:{code:'max_turns_exceeded',max_turns:100001}}),null);
+ assert.equal(turnLimitError({error:{code:'max_turns_exceeded',max_turns:1000}}).limit,1000);
+});
+test('standalone turn retry leaves terminal HTTP and SSE failures intact, including Retry-After',async t=>{
+ const input=Array.from({length:10},(_,i)=>[{role:'user',content:'u'+i},{role:'assistant',content:'a'+i}]).flat();
+ const settings={limit:40,retryOnLimit:true,maxRetries:2};
+ for (const stream of [false,true]) {
+   for (const [code,message,delay] of [['invalid_api_key','This conversation has reached 5 turns'],['rate_limit_exceeded','maximum of 5 turns'],
+       ['max_turns_exceeded','maximum of 5 turns','10'],['max_turns_exceeded','每 24 小时最多 5 轮'],['session_turn_limit_exceeded','maximum of 5 turns']]) {
+     const {send,posts}=await isolatedProvider(t,()=>{
+       const error={code,message};
+       const r=stream?failureFrame({error}):Response.json({error},{status:400});
+       if(delay)r.headers.set('retry-after',delay);
+       return r;
+     },settings);
+     const res=await send({input,stream});
+     assert.equal(posts.length,1,code+' / '+stream);
+     assert.equal(res.status,stream?200:400);
+     assert.ok((await res.text()).includes(message));
+   }
+   const {send,posts}=await isolatedProvider(t,n=>{
+     if(n>1)return Response.json({ok:true});
+     const error={code:'max_turns_exceeded',max_turns:5};
+     return stream?failureFrame({error}):Response.json({error},{status:400});
+   },settings);
+   const res=await send({input,stream});
+   assert.equal(posts.length,2);
+   assert.ok(posts[1].body.input.length<input.length);
+   assert.deepEqual(posts[1].body.input.slice(-2),input.slice(-2));
+   assert.equal((await res.json()).ok,true);
+ }
+});
 test('standalone provider preserves referenced, incomplete, encrypted and multimodal histories and implements verbatim',async t=>{
  const {send,posts}=await isolatedProvider(t,()=>Response.json({ok:true}));
  const items=Array.from({length:8},(_,i)=>[{role:'user',content:'u'+i},{role:'assistant',content:'a'+i}]).flat();
@@ -172,6 +241,43 @@ test('configured compact fallback uses one deadline and returns last true failur
  const {send,posts}=await isolatedProvider(t,n=>failureFrame({error:{code:'server_error',message:'failure-'+n}}),{summaryModel:'test/alternative'});
  const res=await send({input:[{type:'compaction_trigger'}]});
  assert.equal(posts.length,2);assert.equal(posts[1].body.model,'test/alternative');assert.equal(posts[0].signal,posts[1].signal);assert.match(await res.text(),/failure-2/);
+});
+
+test('cold compact fallback waits for catalog and skips incompatible provider endpoints',async t=>{
+ const {promise:catalog,resolve:openCatalog}=Promise.withResolvers();
+ const {promise:original,resolve:firstPosted}=Promise.withResolvers();
+ t.after(()=>openCatalog(Response.json({data:[]})));
+ const {send,posts}=await isolatedProvider(t,n=>{
+   if(n===1)firstPosted();
+   return failureFrame({error:{code:'server_error',message:'failure-'+n}});
+ },{summaryModel:'test/chat-only',summaryFallbackModels:['test/responses']},()=>catalog);
+ const response=send({input:[{type:'compaction_trigger'}]});
+ await original; await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(posts.map(p=>p.body.model),['test/m']);
+ openCatalog(Response.json({data:[{id:'test/chat-only',native_endpoints:['/v1/chat/completions']},
+   {id:'test/responses',native_endpoints:['/v1/responses']}]}));
+ const res=await response;
+ assert.deepEqual(posts.map(p=>p.body.model),['test/m','test/responses']);
+ assert.equal(posts[0].signal,posts[1].signal);assert.match(await res.text(),/failure-2/);
+});
+
+test('compact catalog outage keeps the original error and does not try an unverified fallback',async t=>{
+ const {send,posts}=await isolatedProvider(t,()=>Response.json({error:{code:'server_error',message:'original-failure'}},{status:503}),
+   {summaryModel:'test/alternative'},()=>new Response(null,{status:502}));
+ const res=await send({input:[{type:'compaction_trigger'}]});
+ assert.equal(posts.length,1);assert.equal(res.status,503);assert.match(await res.text(),/original-failure/);
+});
+
+test('canceling a compact while catalog is in flight does not dispatch a fallback',async t=>{
+ const {promise:catalog,resolve:openCatalog}=Promise.withResolvers();
+ const {promise:original,resolve:firstPosted}=Promise.withResolvers();
+ t.after(()=>openCatalog(Response.json({data:[]})));
+ const ctrl=new AbortController();
+ const {send,posts}=await isolatedProvider(t,()=>{firstPosted();return failureFrame({error:{code:'server_error'}});},
+   {summaryModel:'test/alternative'},()=>catalog);
+ const response=send({input:[{type:'compaction_trigger'}]},'/responses',ctrl.signal);
+ await original;await new Promise(resolve=>setImmediate(resolve));ctrl.abort();
+ await assert.rejects(response,{name:'AbortError'});assert.equal(posts.length,1);
 });
 
 test('lossless emergency transcript preserves visible messages and tool records without metadata',()=>{

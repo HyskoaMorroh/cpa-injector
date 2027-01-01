@@ -8,9 +8,9 @@
     {
       "path": "adaptive-limits.mjs",
       "originalSha256": "90389cf894019daf4b325cf6d00c62b94beffb226b17f02011a30c8c0bb0f4fd",
-      "integratedSha256": "9cf7d3f9c5973a86ae21ae86d3ba40ea7d0b02c17b9b1f628de002c756b57291",
+      "integratedSha256": "53d5c3c7acff4b9eda8127dd89004cdcbb942d86e4b30583b63aa349ede8430d",
       "status": "integrated-adaptation",
-      "integrationNote": "Expanded upstream turn-limit error recognition for session and model-turn wording."
+      "integrationNote": "Expanded upstream turn-limit error recognition for session and model-turn wording, retaining large observed ceilings separately from the local fold window and excluding authorization, quota and time buckets."
     },
     {
       "path": "channel-config.js",
@@ -99,9 +99,9 @@
     {
       "path": "turn-window-provider.mjs",
       "originalSha256": "0b93ad5f1609a9753272914c3865e9ac65e39f3a773affc564da87c0437438b6",
-      "integratedSha256": "a775d4c805cce70ca2b7e1d8cf9b4acbea7a8a054ce233adf681f62c4bf9fe34",
+      "integratedSha256": "8c892cbfbf6fd8ebc10429af597d7ccf13621b260d188d4d57ad80c04c48c999",
       "status": "integrated-adaptation",
-      "integrationNote": "Use validated turns and verbatim history, explicit compact routing, one deadline and terminal error protection."
+      "integrationNote": "Use validated turns and verbatim history, explicit compact routing, one deadline, terminal error protection and Retry-After preservation for both HTTP and SSE."
     },
     {
       "path": "turn-window.core.js",

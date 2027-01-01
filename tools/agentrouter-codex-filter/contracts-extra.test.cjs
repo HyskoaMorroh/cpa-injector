@@ -440,3 +440,50 @@ for mode, key in [('L', 0), ('RGB', (0,0,0))]:
 `,path.join(__dirname,'image-recovery.py')],{windowsHide:true,encoding:'utf8',timeout:15000});
   assert.equal(check.status,0,check.stderr);
 });
+
+test('Pirten composed context rules accept verified K and M warnings without a hard capacity',()=>{
+  const {extractSignals,recognizeSignal}=require('./pirten-adapter.cjs');
+  const source=[
+    'const sessionLimit = /累计调用(?:67|84)次|助手轮数(?:67|90)轮上限/',
+    'const handoffAdvice = /请新开会话继续|建议整理交接摘要后，新建对话接续/',
+    'const callLimitError = new RegExp(sessionLimit.source + handoffAdvice.source)',
+    'const contextLimit = /(?:输入)?上下文(?:已接近|已达到?|达到)\\s*(?:318\\s*K|2\\s*M)\\s*上限/i',
+    "const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\\s*/.source + handoffAdvice.source, 'i')"
+  ].join('\n');
+  const signals=extractSignals(source,'1.16.1');
+  assert.deepEqual(signals.limits,[67,84,90]);
+  assert.equal(signals.nearK,318);
+  for (const suffix of ['。请新开会话继续','. 建议新建对话接续']) {
+    const message='本会话累计调用已达 84 次上限，跨日不清零，重发也可能计次'+suffix;
+    assert.equal(recognizeSignal(message,signals)?.hardTurnLimit,84);
+  }
+  const soft=recognizeSignal('输入上下文已达到 2M 上限，建议整理交接摘要后，新建对话接续',signals);
+  assert.equal(soft.hardContextTokens,null);
+  assert.equal(soft.nearK,2*1024);
+  assert.equal(recognizeSignal('当前会话上下文已接近 318 K 上限，请直接新开一个会话继续',signals).nearK,318);
+  assert.equal(recognizeSignal('本会话累计调用已达 84 次上限，建议新建对话接续',signals).hardTurnLimit,84);
+  for (const text of ['输入上下文已接近 1M 上限，请新开会话继续', '输入上下文已接近 2048K 上限，请新开会话继续',
+    '输入上下文已接近 2M 上限，稍后再试','输入上下文已接近 2M 上限，取消新会话',
+    '输入上下文已接近 2M 上限，请新开会话继续，权限不足', '已取消：本会话累计调用已达 84 次上限，建议新建对话接续']) {
+    assert.equal(recognizeSignal(text,signals),null,text);
+  }
+  for (const broken of [source.replace('318','0'),source.replace('318','318+1'),source.replace('2\\s*M','2\\s*G'),
+    source.replace('contextLimit.source','other.source'),source.replace('2\\s*M','318\\s*K'),source+'\n'+source]) {
+    assert.throws(()=>extractSignals(broken,'1.16.1'),/Pirten/);
+  }
+});
+
+test('verified ingress manifest retains matching server data and rejects ambiguous sources',t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ingress-policy-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const {readBuild}=require('./online-policy.cjs');
+  const ingressCapacity={messages:['request body memory budget exhausted','Request body buffering capacity is exhausted; retry later'],retryAfterSeconds:11};
+  const row={name:'sub2api',ok:true,commit:'a'.repeat(40),ingressCapacity};
+  const read=references=>{
+    fs.writeFileSync(path.join(root,'upstream-sync.json'),JSON.stringify({version:2,results:[],references}));
+    return readBuild(root).ingressCapacity;
+  };
+  assert.equal(read([row])?.retryAfterSeconds,11);
+  assert.equal(read([row,row]),undefined);
+  assert.equal(read([{...row,ingressCapacity:{...ingressCapacity,retryAfterSeconds:-1}}]),undefined);
+});

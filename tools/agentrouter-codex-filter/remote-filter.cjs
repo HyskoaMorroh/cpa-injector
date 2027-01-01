@@ -306,7 +306,7 @@ function remoteDashboardHtml() {
 
   // The remote page has no local turn-window plugin, iframe, polling or
   // localhost links. Remove its markup, helper function, timer and renderer.
-  cut("  var TURN_WINDOW_URL = 'http://127.0.0.1:3447';", '  function esc(value) {');
+  cut("  var TURN_WINDOW_URL = '", '  function esc(value) {');
   cut('  <div class="card" id="turnWindowCard">', '  <div class="card" id="activeCard" style="display:none">');
   cut("  var focusTurns = /[?&]view=turns(?:&|$)/.test(location.search || '');", '  function renderRequests(recent) {');
   const localRenderCall = '    renderLocalTurns(latestRecent, guard || {}, guardStats);\n';

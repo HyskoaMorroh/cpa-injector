@@ -19,9 +19,13 @@ function contextThresholds(text, name) {
   if (!text || !text.includes('上下文') || !text.includes('上限') || !/(?:已接近|已达到?|达到)/.test(text)) {
     throw new Error('incompatible Pirten message');
   }
-  const normalized = String(text).split('\\s*').join(' ');
+  const definition = /上下文\(\?:已接近\|已达到\?\|达到\)\\s\*\(\?:([^()]+)\)\\s\*上限$/.exec(text);
+  const literals = definition
+    ? definition[1].split('|').map(part => /^([1-9]\d{0,5})\\s\*([KM])$/.exec(part))
+    : [...String(text).split('\\s*').join(' ').matchAll(/(\d+)\s*([KM])/g)];
+  if (literals.length > 16 || literals.some(match => !match)) throw new Error('incompatible Pirten context boundary');
   const thresholds = [];
-  for (const match of normalized.matchAll(/(\d+)\s*([KM])/g)) {
+  for (const match of literals) {
     const amount = Number(match[1]);
     const unit = match[2].toUpperCase();
     const nearK = unit === 'M' ? amount * 1024 : amount;
@@ -29,7 +33,9 @@ function contextThresholds(text, name) {
         !Number.isSafeInteger(nearK) || nearK > 1000000) {
       throw new Error('incompatible Pirten boundary');
     }
-    if (!thresholds.some(entry => entry.nearK === nearK)) thresholds.push({label: amount + unit, nearK});
+    const label = amount + unit;
+    if (thresholds.some(entry => entry.label === label)) throw new Error('ambiguous Pirten context boundary');
+    thresholds.push({label, nearK});
   }
   if (!thresholds.length) throw new Error('missing Pirten signal ' + name);
   return thresholds;
@@ -55,8 +61,9 @@ function extractSignals(source, version = '') {
   // literal base regexes and a separate handoffAdvice regex. Accept that only
   // when the dynamic assignment references both literal sources; never run
   // the downloaded expressions here.
-  const dynamicContext = !context && contextBase && handoffAdvice &&
-    /^const contextLimitError\s*=\s*new RegExp\([^\n]*contextLimit\.source[^\n]*handoffAdvice\.source[^\n]*\)/m.test(source);
+  const dynamicContext = !context && /上下文\(\?:已接近\|已达到\?\|达到\)\\s\*\(\?:[^()]+\)\\s\*上限$/.test(contextBase || '') && handoffAdvice &&
+    [...source.matchAll(/^const contextLimitError\s*=\s*new RegExp\(contextLimit\.source\s*\+\s*\/\[，,。\.\]\\s\*\/\.source\s*\+\s*handoffAdvice\.source,\s*['"]i['"]\)\s*$/gm)].length === 1 &&
+    /^const callLimitError\s*=\s*new RegExp\(sessionLimit\.source\s*\+/m.test(source);
   if (dynamicContext && (!handoffAdvice.includes('新开') || !handoffAdvice.includes('会话') || !handoffAdvice.includes('继续'))) {
     throw new Error('incompatible Pirten handoff advice');
   }
@@ -112,6 +119,7 @@ function extractSignals(source, version = '') {
 }
 function recognizeSignal(message, signals) {
   if (!signals || typeof message !== 'string') return null;
+  if (/取消|权限不足|认证失败|账号停用|安全策略|违规|敏感|风控|content[_ -]?filter|policy[_ -]?violation|invalid[_ -]?api[_ -]?key|unauthorized|forbidden|cancelled|canceled/i.test(message)) return null;
   const call = CALL_LIMIT_MESSAGE.exec(message);
   const allowed = Array.isArray(signals.limits) && signals.limits.length
     ? signals.limits : (Number.isSafeInteger(signals.calls) ? [signals.calls] : []);
@@ -122,7 +130,10 @@ function recognizeSignal(message, signals) {
   const near = NEAR_CONTEXT_MESSAGE.exec(message);
   const nearK = near ? Number(near[1]) * (near[2].toUpperCase() === 'M' ? 1024 : 1) : null;
   // "Near" and K are not an exact token capacity. Keep the observation soft.
-  if (near && allowedNear.includes(nearK)) return {code:'context_length_exceeded',kind:'contextLimit',hardContextTokens:null,nearK};
+  if (near && allowedNear.includes(nearK) && (!Array.isArray(signals.nearThresholds) ||
+    signals.nearThresholds.some(entry => entry.label === Number(near[1]) + near[2].toUpperCase()))) {
+    return {code:'context_length_exceeded',kind:'contextLimit',hardContextTokens:null,nearK};
+  }
   return null;
 }
 function compilePrivacy(root) {

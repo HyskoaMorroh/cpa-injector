@@ -29,6 +29,15 @@ function loadManifest(runtime, filename) {
   const verified = row => row?.ok === true && /^[a-f0-9]{40}$/i.test(row.commit);
   const refs = state.references.filter(verified);
   const result = {verifiedSources: refs.length + state.results.filter(verified).length, verifiedAt: state.lastSuccessfulAt};
+  const ingressSources = state.references.filter(row => row?.name === 'sub2api');
+  const ingress = ingressSources.length===1 && verified(ingressSources[0]) && ingressSources[0].ingressCapacity;
+  if (ingress && Number.isSafeInteger(ingress.retryAfterSeconds) && ingress.retryAfterSeconds > 0
+      && ingress.retryAfterSeconds <= 86400 && Array.isArray(ingress.messages) && ingress.messages.length === 2
+      && ingress.messages.every(s=>typeof s==='string' && /^request body [\w ,.;:-]{1,180}$/i.test(s)
+        && /capacity|memory/i.test(s) && !/quota|billing|credit|subscription|auth|rate.limit/i.test(s))) {
+    result.ingressCapacity = Object.freeze({retryAfterSeconds:ingress.retryAfterSeconds,
+      messages:Object.freeze(ingress.messages.map(s=>s.toLowerCase()))});
+  }
   const streamCodes = refs.find(row => row.name === 'sub2api')?.streamCodes;
   const streamKeys = ['StreamReadError','StreamTruncated','HTTP2StreamError'];
   if (streamCodes && streamKeys.every(key => typeof streamCodes[key]==='string' &&

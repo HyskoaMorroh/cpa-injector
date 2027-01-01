@@ -7,6 +7,80 @@ const os = require('node:os');
 const path = require('node:path');
 const observer = require('./codex-observer.cjs');
 
+test('local retry evidence counts retained events, never infers recovery or a channel rule', async t => {
+  const {DatabaseSync} = require('node:sqlite');
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-retries-'));
+  t.after(() => fs.rmSync(runtime, {recursive: true, force: true}));
+  const dbFile = path.join(runtime, 'logs_2.sqlite');
+  const db = new DatabaseSync(dbFile);
+  const now = new Date('2027-01-01T01:00:00Z');
+  const ts = now.getTime() / 1000;
+  const target = 'codex_core::responses_retry';
+  const turn = '01234567-89ab-cdef-0123-456789abcdef';
+  const suffix = (request, n) => 'private-input turn_id=' + turn + ' request=' + request
+    + ' retries=' + n + ' max_retries=5 delay=202ms error_kind="stream"';
+  try {
+    db.exec('CREATE TABLE logs(ts INTEGER, target TEXT, feedback_log_body TEXT, thread_id TEXT); CREATE INDEX time_idx ON logs(ts DESC)');
+    const insert = db.prepare('INSERT INTO logs VALUES(?, ?, ?, ?)');
+    insert.run(ts - 3601, target, suffix('Sampling', 5), 'old');
+    insert.run(ts - 3600, target, suffix('Sampling', 1), 'thread-one');
+    insert.run(ts - 9, target, suffix('Sampling', 2), 'thread-one');
+    insert.run(ts - 8, target, suffix('LocalCompaction(MidTurn)', 3), 'thread-two');
+    insert.run(ts - 7, target, 'private-input retries=999 max_retries=999', null);
+    insert.run(ts - 6, 'unrelated', suffix('Sampling', 5), 'other');
+    insert.run(ts, target, suffix('Sampling', 5), 'thread-one');
+    insert.run(ts + 1, target, suffix('Sampling', 1), 'future');
+  } finally { db.close(); }
+  const before = fs.readFileSync(dbFile);
+  const options = {runtime, codexHome:runtime, now, lookbackHours:1, configFile:dbFile+'.missing',
+    accountsFile:dbFile+'.missing', ccSwitchLog:dbFile+'.missing', localOnly:true};
+  assert.equal(observer.resolvePaths({sessionsDir:runtime}).codexLogDb, null);
+  const {state} = await observer.scanObserver(options);
+  const source = state.sources.codexRetries;
+  assert.equal(source.available, true);
+  assert.equal(source.truncated, false);
+  assert.equal(source.events, 5);
+  assert.equal(source.turns, 2);
+  assert.equal(source.sampling, 3);
+  assert.equal(source.localCompaction, 1);
+  assert.equal(source.other, 1);
+  assert.equal(source.highestRetry, 5);
+  assert.equal(source.atLimit, 1);
+  assert.equal(source.lastAt, now.toISOString());
+  assert.deepEqual(state.channels, {});
+  assert.equal(state.counts.evidence, 0);
+  assert.equal(state.counts.codexErrors, 0);
+  assert.match(observer.formatObserverStatus(state), /客户端重试.*5 条.*2 轮.*生成 3.*本地压缩 1/);
+  const next = await observer.scanObserver(options);
+  assert.deepEqual(next.state.sources.codexRetries, source);
+  assert.deepEqual(fs.readFileSync(dbFile), before);
+  for (const name of ['codex-observer.json', 'codex-observer-state.json']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(runtime,name),'utf8'), /thread-one|thread-two|private-input|01234567|error_kind/);
+  }
+  const recent = observer.scanCodexRetries(dbFile, (ts-3600)*1000, ts*1000, {rows:3});
+  assert.equal(recent.truncated, true);
+  assert.equal(recent.events, 2);
+  const bounded = observer.scanCodexRetries(dbFile, (ts-3600)*1000, ts*1000, {events:2});
+  assert.equal(bounded.events, 2);
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.lastAt, now.toISOString());
+  const disabled = await observer.scanObserver({...options, codexLogDb:false});
+  assert.equal(disabled.state.sources.codexRetries.available, false);
+  assert.equal(disabled.state.sources.codexRetries.events, 0);
+});
+
+test('optional retry source fails closed without creating databases or exposing SQLite errors', t => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-unavailable-'));
+  t.after(() => fs.rmSync(runtime,{recursive:true,force:true}));
+  const name = path.join(runtime,'private-test.sqlite');
+  const scan = () => observer.scanCodexRetries(name, 0, Date.now());
+  assert.equal(scan().available, false);
+  assert.equal(fs.existsSync(name), false);
+  fs.writeFileSync(name, 'private-test corrupt database');
+  assert.equal(scan().available, false);
+  assert.doesNotMatch(JSON.stringify(scan()), /private-test|sqlite|database/i);
+});
+
 test('observer separates active single-image byte caps from other failures and unqualified numbers', () => {
   for (const [message, expected] of [
     ['Maximum image size is 10 KB', 10000], ['Maximum image size is 10 KiB', 10240],
@@ -348,4 +422,19 @@ test('observer scopes compact pairs to one listener and local-only never invokes
  let calls=0;
  const result=await observer.scanObserver({runtime,sessionsDir:runtime,configFile:path.join(runtime,'empty'),accountsFile:path.join(runtime,'empty'),ccSwitchLog:path.join(runtime,'empty'),localOnly:true,adminSettings:{configured:true},adminFetcher:async()=>{calls++;return {records:[]}}});
  assert.equal(calls,0);assert.equal(result.state.sources.filterLog.nativeCompactionRequests,3);
+});
+
+test('ingress capacity and output budget observations never teach session or image limits',()=>{
+  for (const [message,code,kind] of [
+    ['Request body buffering capacity is exhausted; retry later','model_not_found','request_body_buffering_capacity'],
+    ['request body memory budget exhausted','server_is_overloaded','request_body_buffering_capacity'],
+    ['','max_output_tokens','max_output_tokens'],
+    ['','server_is_overloaded','overloaded']]) {
+    const info=observer.classifyMessage(message,null,code);
+    assert.equal(info.kind,kind);
+    assert.notEqual(observer.labelForKind(info.kind),'其他');
+    for (const key of ['hardTurnLimit','hardInputItemLimit','hardContextTokens','hardImageBytes']) assert.equal(info[key],null);
+  }
+  assert.notEqual(observer.classifyMessage('request body memory budget exhausted',429,'rate_limit_exceeded').kind,'request_body_buffering_capacity');
+  assert.notEqual(observer.classifyMessage('Parameter max_output_tokens must be an integer',400,'invalid_request_error').kind,'max_output_tokens');
 });

@@ -479,10 +479,55 @@ function createSseUsageTransform(decision, onSignal = () => {}, frameLimit = 8 *
 }
 
 const REQUEST_BODY_CAPACITY_PATTERN = /request body buffering capacity is exhausted|request body memory budget (?:is )?exhausted/i;
+function ingressMessageRemainder(message) {
+  const lower = message.trim().toLowerCase();
+  if (upstreamBuild.ingressCapacity?.messages.includes(lower)) return '';
+  return message.replace(REQUEST_BODY_CAPACITY_PATTERN, '');
+}
+// Inspect only bounded error metadata. Payload echoes and conversation text cannot
+// decide whether a request may be replayed or teach the guard a limit.
+function terminalRejectionEvidence(value, includeThrottling = false) {
+  const terminal = /quota|budget|billing|balance|credit|spend.limit|usage[ _-]limit|model_cooldown|invalid[ _-]api[ _-]key|(?:expired|invalid|revoked)[ _-](?:access[ _-])?token|unauthorized|forbidden|authentication(?:[ _-](?:error|required|failed|failure))?|permission[ _-]denied|max[ _-]output[ _-]tokens|额度(?:已用完|不足|耗尽)|配额(?:不足|用尽|耗尽)|鉴权失败/i;
+  const throttle = /rate[ _-]limit|too[ _-]many[ _-]requests|请求过于频繁/i;
+  const inspect = field => {
+    if (typeof field !== 'string' && typeof field !== 'number') return false;
+    const text = String(field).trim();
+    if (['401','403'].includes(text) || (includeThrottling && text === '429')
+        || upstreamBuild.poolLimitTypes?.includes(text.toLowerCase())) return true;
+    const remainder = ingressMessageRemainder(text);
+    return terminal.test(remainder) || (includeThrottling && throttle.test(remainder));
+  };
+  const pending = [value];
+  for (let i=0; i<pending.length; i++) {
+    if (i>=64) return true;
+    const item = pending[i];
+    if (Array.isArray(item)) {
+      if (item.length>64) return true;
+      pending.push(...item);
+    } else if (typeof item === 'string') {
+      if (inspect(item)) return true;
+    } else if (item && typeof item === 'object') {
+      if (['code','type','message','reason','status','status_code','http_status','param'].some(key=>inspect(item[key]))) return true;
+      for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details']) {
+        const child = item[key];
+        if (child && (typeof child==='object' || typeof child==='string')) pending.push(child);
+      }
+    }
+  }
+  return false;
+}
+
 function requestBodyCapacityError(value) {
   const error = value?.error || value?.response?.error || value;
   const message = typeof error === 'string' ? error : (typeof error?.message === 'string' ? error.message : '');
-  if (!REQUEST_BODY_CAPACITY_PATTERN.test(message)) return null;
+  if (!REQUEST_BODY_CAPACITY_PATTERN.test(message)
+      && !upstreamBuild.ingressCapacity?.messages.includes(message.trim().toLowerCase())) return null;
+  if (terminalRejectionEvidence(value, true)) return null;
+  // Never convert a mixed authorization, billing or rate rejection into a 503.
+  const evidence = [value,value?.response,error].flatMap(v=>['code','type','reason','status','status_code','http_status']
+    .map(k=>v?.[k]).filter(field=>typeof field==='string'||typeof field==='number')).join(' ');
+  if (/quota|budget|billing|balance|credit|spend.limit|(?:usage|rate)[ _-]limit|too_many_requests|model_cooldown|invalid_api_key|unauthorized|forbidden|authentication_error|permission_denied|source_model_unavailable|max_output_tokens|额度|配额|(?:^|\s)(?:401|403|429)(?:\s|$)/i.test(
+      evidence+' '+ingressMessageRemainder(message))) return null;
   return error && typeof error === 'object' ? error : {message};
 }
 
@@ -495,7 +540,8 @@ function errorDiagnostic(value) {
   // not a missing model. Keep the distinction narrow so genuine model_not_found
   // remain terminal; also recognize the corrected upstream shape.
   if (requestBodyCapacityError(value)) return {code:'request_body_buffering_capacity',kind:'availability'};
-  if (code === 'server_is_overloaded') return {code:'upstream_overloaded',kind:'availability'};
+  if (terminalRejectionEvidence(value)) return {code:code.replace(/[^a-z0-9_.-]/g,'').slice(0,80)||'other',kind:null};
+  if (code === 'server_is_overloaded' && !REQUEST_BODY_CAPACITY_PATTERN.test(message)) return {code:'upstream_overloaded',kind:'availability'};
   // Consult the rejecting envelope only. Generated output, the rest of the
   // conversation and unrelated usage numbers cannot establish a hard cap.
   // Only an explicit context-capacity statement is usable as a number. A
@@ -523,8 +569,11 @@ function errorDiagnostic(value) {
     ? turnLimitError(error) : null;
   if (code === 'session_turn_limit_exceeded' || turns || turnWindow || /session[_\s-]*turn[_\s-]*limit/i.test(message)) {
     const hardTurnLimit = turns ? Number(turns[1]) : turnWindow?.limit ?? null;
+    const countBy = turnWindow?.countBy || (code === 'session_turn_limit_exceeded'
+      || /\b(?:model\s+)?turns?\b|(?:model\s+)?calls?\s+(?:limit|reached)/i.test(message) ? 'assistant' : '');
     return {code: 'session_turn_limit_exceeded', kind: 'contextLimit',
-      hardTurnLimit: Number.isSafeInteger(hardTurnLimit) && hardTurnLimit > 0 ? hardTurnLimit : null};
+      hardTurnLimit: Number.isSafeInteger(hardTurnLimit) && hardTurnLimit > 0 ? hardTurnLimit : null,
+      ...(countBy ? {countBy} : {})};
   }
   const itemLimit = /maximum of\s*(\d+)\s*items allowed in input\b/i.exec(message)
     || /\binput(?: array)? (?:must (?:have|contain)|may contain|supports) (?:at most|no more than)\s*(\d+)\s*items?\b/i.exec(message)
@@ -842,7 +891,7 @@ module.exports = {DEFAULTS, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, S
   contextGuardScopeMatches,
   getThreadId, hasSessionHeader, hasCompactionState, historyReplies, isNativeCompactionRequest,
   evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseFrame, rewriteSseBody, createSseUsageTransform,
-  errorDiagnostic, requestBodyCapacityError, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
+  errorDiagnostic, requestBodyCapacityError, ingressMessageRemainder, terminalRejectionEvidence, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
   createContextGuardLoader};
 
 const ACCOUNT_HEADERS = ['x-cpa-route-id','x-cpa-account-fingerprint', 'x-sub2api-account-id', 'x-cpa-account-id',

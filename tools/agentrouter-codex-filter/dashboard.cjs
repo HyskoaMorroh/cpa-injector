@@ -3,6 +3,11 @@
 // Single-file dashboard served at /__codex_filter__/ui. No external assets:
 // charts are hand-rolled SVG and data arrives over a token-gated SSE stream.
 
+const rawTurnWindowPort = String(process.env.TURN_WINDOW_SERVICE_PORT || '').trim();
+const parsedTurnWindowPort = /^[0-9]{1,5}$/.test(rawTurnWindowPort) ? Number(rawTurnWindowPort) : 0;
+const turnWindowPort = parsedTurnWindowPort >= 1024 && parsedTurnWindowPort <= 65535 ? parsedTurnWindowPort : 3447;
+const turnWindowOrigin = 'http://127.0.0.1:' + turnWindowPort;
+
 module.exports = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -198,9 +203,9 @@ module.exports = `<!doctype html>
     <div class="sub">独立插件事件单独统计，不并入上方过滤器请求总数。插件离线时本机记录仍可用。</div>
     <div class="kpis">
       <div class="kpi" id="turnWindowStatusCard"><div class="v" id="turnWindowStatus">检测中</div><div class="l">轮次窗口本机服务</div></div>
-      <div class="kpi" id="turnWindowOpenCard" hidden><a id="turnWindowOpen" href="http://127.0.0.1:3447/" target="_blank" rel="noopener noreferrer">新标签页打开活动面板</a><div class="l">折叠、摘要、重试与已学上限</div></div>
+      <div class="kpi" id="turnWindowOpenCard" hidden><a id="turnWindowOpen" href="${turnWindowOrigin}/" target="_blank" rel="noopener noreferrer">新标签页打开活动面板</a><div class="l">折叠、摘要、重试与已学上限</div></div>
     </div>
-    <div class="hint" id="turnWindowHint" style="margin-top:8px">默认服务地址为 127.0.0.1:3447；自定义端口可用 CPA工具箱菜单 26 检查。</div>
+    <div class="hint" id="turnWindowHint" style="margin-top:8px">当前检查 127.0.0.1:${turnWindowPort}。可用 CPA工具箱菜单 26 检查轮次服务。</div>
     <details class="turn-window-details" id="turnWindowDetails">
       <summary>在过滤器观测台内嵌查看轮次窗口活动</summary>
       <iframe id="turnWindowFrame" class="turn-window-frame" title="Magpie 轮次窗口活动和已学上限" loading="lazy" referrerpolicy="no-referrer"></iframe>
@@ -256,6 +261,7 @@ module.exports = `<!doctype html>
     different_azure: '历史状态与上游资源不兼容', rate_limit: '上游限流', stream_incomplete: '断流/超时',
     'response_incomplete:max_output_tokens': 'incomplete / max_output_tokens（比较同请求预算与 usage）',
     upstream_turn_limit_rejected: '上游会话轮次硬限制（未换 ID 重放）',
+    request_body_buffering_capacity: '上游暂时无法缓冲请求体', server_is_overloaded: '上游过载',
     upstream_response_stream_interrupted: '上游响应流中断',
     upstream_http2_stream_error: '上游 HTTP/2 流错误',
     alb_bad_request: 'ALB 网关 HTML 400', gateway_error: '网关错误', ccswitch_unavailable: 'CC Switch 不可用',
@@ -297,9 +303,9 @@ module.exports = `<!doctype html>
     document.getElementById('token').addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('go').click(); });
   }
   var el = function (id) { return document.getElementById(id); };
-  var TURN_WINDOW_URL = 'http://127.0.0.1:3447';
+  var TURN_WINDOW_URL = '${turnWindowOrigin}';
   function updateTurnWindowPanel(loadFrame) {
-    return fetch(TURN_WINDOW_URL + '/health', {cache: 'no-store'}).then(function (response) {
+    return fetch(TURN_WINDOW_URL + '/health', {cache: 'no-store', redirect: 'error'}).then(function (response) {
       if (!response.ok) throw new Error('轮次窗口服务不可用');
       return response.json();
     }).then(function (health) {
@@ -474,6 +480,7 @@ module.exports = `<!doctype html>
     session_turn_limit: '回合上限', input_item_limit: '输入项上限', text_only: '仅接受文本',
     image_limit: '图片字节上限', native_compaction_rejected: '原生压缩被拒',
     compaction_unsupported: '不支持上下文压缩', source_model_unavailable: '账号缺少模型',
+    request_body_buffering_capacity: '请求体缓冲容量耗尽', max_output_tokens: '单次输出未完成',
     overloaded: '上游过载', auth_unavailable: '认证不可用', http2_stream_error: 'HTTP/2 断流',
     stream_interrupted: '响应流中断', stream_timeout: '响应流超时', stream_disconnected: '完成前断连',
     thinking_signature_invalid: '加密历史签名失效', invalid_encrypted_content: '加密历史内容无效',
@@ -541,6 +548,14 @@ module.exports = `<!doctype html>
     }
     var missingHosts = observer.localConfig && Array.isArray(observer.localConfig.observedHostsNotInLocal)
       ? observer.localConfig.observedHostsNotInLocal : [];
+    var retries = sources.codexRetries;
+    if (retries) hint += retries.available
+      ? ' · 客户端重试（近 ' + fmtInt(windowHours) + ' 小时留存' + (retries.truncated ? '，已截断' : '') + '）'
+        + fmtInt(retries.events) + ' 条，识别 ' + fmtInt(retries.turns) + ' 轮，生成 ' + fmtInt(retries.sampling)
+        + '，本地压缩 ' + fmtInt(retries.localCompaction) + '，其他 ' + fmtInt(retries.other)
+        + '，最高序号 ' + fmtInt(retries.highestRetry) + '，达到上限 ' + fmtInt(retries.atLimit) + ' 条'
+        + (retries.lastAt ? '，最近 ' + fmtClock(retries.lastAt) : '') + '。仅统计重试，无法判断最终结果。'
+      : ' · 客户端重试记录未采集或暂不可读';
     if (missingHosts.length) hint += ' · 本地 config/accounts 未包含已观测渠道：' + missingHosts.join(', ');
     el('observerHint').textContent = hint;
     var channelRows = Object.values(observer.channels || {}).sort(function (a, b) {

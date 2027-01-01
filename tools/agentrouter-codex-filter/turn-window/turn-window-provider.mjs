@@ -1050,12 +1050,31 @@ export function createTurnWindowPlugin(pluginOptions = {}) {
       const stateful = isStatefulRequest(protocol, body);
       const all = stateful ? [upstreamModel] : summaryCandidateModels(chCfg,upstreamModel);
       // The original model always goes first. Incomplete catalogue metadata must not cause a switch.
-      const models = [upstreamModel,...all.filter(m=>m!==upstreamModel && protocolFitsModel(m,protocol))];
+      const models = (async function* () {
+        yield upstreamModel;
+        if (all.length < 2 || !last || retries >= chCfg.maxRetries) return;
+        // Reuse the auth loader's in-flight catalogue request only when a fallback is actually needed.
+        combined.throwIfAborted();
+        let onAbort;
+        const canceled = new Promise((_, reject) => {
+          onAbort = () => reject(combined.reason);
+          combined.addEventListener("abort", onAbort, {once:true});
+        });
+        try {
+          const catalog = await Promise.race([refreshCatalog(false), canceled]);
+          if (!catalog.error) yield* all.filter(m=>m!==upstreamModel && protocolFitsModel(m,protocol));
+        } catch (error) {
+          void last.body?.cancel().catch(()=>{});
+          throw error;
+        } finally {
+          combined.removeEventListener("abort", onAbort);
+        }
+      })();
       const custom = stateful ? [] : compactionPromptVariants(chCfg);
       const variants = custom.length ? custom : [{id:"original",text:""}];
       const prepared = new Set();
       let retries = 0, last;
-      for (const model of models) for (const variant of variants) {
+      for await (const model of models) for (const variant of variants) {
         combined.throwIfAborted();
         const next = variant.text ? rewriteCompactionPrompt(protocol,body,variant.text) : body;
         const key = JSON.stringify([model,next===body ? null : variant.text]);
@@ -1131,7 +1150,7 @@ export function createTurnWindowPlugin(pluginOptions = {}) {
       if (res.ok) {
         const sseFailure = body.stream === true ? await inspectSseFailure(res) : "";
         const sseLimit = sseFailure ? turnLimitError(sseFailure) : null;
-        if (sseFailure && (!sseLimit || terminalRejection(sseFailure) || attempt >= maxRetries)) return res;
+        if (sseFailure && (!sseLimit || terminalRejection(sseFailure) || res.headers.has('retry-after') || attempt >= maxRetries)) return res;
         if (sseLimit && attempt < maxRetries) {
           if (sseLimit.countBy) currentCountBy = sseLimit.countBy;
           const retried = buildRetryBody(workingBody, protocol, currentCountBy, sseLimit, chCfg);

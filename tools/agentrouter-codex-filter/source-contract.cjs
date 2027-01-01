@@ -86,6 +86,38 @@ function validateCandidate(name, root) {
   return Number(check.stdout);
 }
 
+// Bind both HTTP and stream-aware overload responses to the same GitHub
+// revision. Extract only bounded data, never executable source or expressions.
+function parseIngressCapacity(texts) {
+  const select = name => {
+    const files = texts.filter(t=>t.includes(name));
+    if (files.length !== 1) throw new Error('ambiguous Sub2API ingress source: '+name);
+    return files[0].replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,'');
+  };
+  const invalid = () => { throw new Error('incompatible Sub2API ingress capacity contract'); };
+  const single = (body, pattern) => {
+    const rows = [...body.matchAll(pattern)];
+    if (rows.length !== 1) invalid();
+    return rows[0][1];
+  };
+  const budget = single(select('var ErrRequestBodyMemoryBudget'),
+    /^\s*var\s+ErrRequestBodyMemoryBudget\s*=\s*errors\.New\("([^"\\\r\n]{12,180})"\)\s*$/gm);
+  const bodies = ['handleForwardRequestBodyMemoryOverload','RejectRequestBodyMemoryOverload'].map(name=>{
+    const source = select(name+'(');
+    const body = single(source, new RegExp('^func [^\\n]*\\b'+name+'\\([^\\n]*\\) bool \\{([\\s\\S]*?)^\\}', 'gm'));
+    if (!body.includes('ErrRequestBodyMemoryBudget')) invalid();
+    const seconds = Number(single(body,/^\s*c\.Header\("Retry-After",\s*"([1-9]\d{0,5})"\)\s*$/gm));
+    const message = single(body,/http\.StatusServiceUnavailable,\s*(?:"service_unavailable",\s*)?"([^"\\\r\n]{12,180})"\s*[,)]/g);
+    if (seconds > 86400) invalid();
+    return {seconds,message};
+  });
+  if (bodies[0].seconds !== bodies[1].seconds || bodies[0].message !== bodies[1].message) invalid();
+  const messages = [budget,bodies[0].message];
+  if (!messages.every(s=>/^request body [\w ,.;:-]+$/i.test(s) && /capacity|memory/i.test(s)
+      && !/quota|billing|credit|subscription|auth|rate.limit/i.test(s))) invalid();
+  return {messages, retryAfterSeconds:bodies[0].seconds};
+}
+
 function parseReference(name, texts) {
   const reference = {};
   if (name === 'agentrouter') {
@@ -143,6 +175,9 @@ function parseReference(name, texts) {
     // gateway can override them. Never infer a channel for an individual request.
     const clean = s => String(s || '').replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,'');
     const invalid = () => { throw new Error('incompatible Sub2API response header contract'); };
+    if (texts.some(s=>s.includes('var ErrRequestBodyMemoryBudget'))) {
+      reference.ingressCapacity = parseIngressCapacity(texts);
+    }
     const readErrors = texts.find(text=>text.includes('OpenAIUpstreamStreamReadErrorCode'));
     if (readErrors) {
       const constants = clean(readErrors);
@@ -234,4 +269,4 @@ if (require.main === module && process.argv[2] === '--verify') {
     console.error(String(error.message || 'invalid module').replace(/[\r\n]/g, ' ').slice(0, 260)); process.exitCode = 1;
   });
 }
-module.exports = {validateCandidate, parseReference, checkReference, readGithubFile};
+module.exports = {validateCandidate, parseIngressCapacity, parseReference, checkReference, readGithubFile};

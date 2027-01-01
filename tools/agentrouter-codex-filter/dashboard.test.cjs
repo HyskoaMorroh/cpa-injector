@@ -27,11 +27,46 @@ test('turn tables label narrow rows and offline plugins leave no empty action ti
 
 test('dashboard exposes turn-window activity with separate request accounting', () => {
   assert.match(DASHBOARD_HTML, /id="turnWindowCard"/);
-  assert.match(DASHBOARD_HTML, /TURN_WINDOW_URL = 'http:\/\/127\.0\.0\.1:3447'/);
+  assert.match(DASHBOARD_HTML, /TURN_WINDOW_URL = 'http:\/\/127\.0\.0\.1:\d{4,5}'/);
   assert.match(DASHBOARD_HTML, /TURN_WINDOW_URL \+ '\/health'/);
   assert.match(DASHBOARD_HTML, /turnWindowFrame/);
   assert.match(DASHBOARD_HTML, /不并入上方过滤器请求总数/);
   assert.match(DASHBOARD_HTML, /菜单 26 可检查已加载插件/);
+});
+
+test('turn window check, link and frame use the same validated loopback port and stay out of the remote dashboard', async () => {
+  const {execFileSync} = require('node:child_process');
+  const render = value => JSON.parse(execFileSync(process.execPath, ['-e',
+    "process.stdout.write(JSON.stringify([require('./dashboard.cjs'),require('./remote-filter.cjs').remoteDashboardHtml()]))"],
+    {cwd:__dirname, encoding:'utf8', env:{...process.env,TURN_WINDOW_SERVICE_PORT:value}}));
+  for (const [value,port] of [[' 4567 ',4567],['1024',1024],['65535',65535],['1023',3447],['65536',3447],['3448/foo',3447],['1e4',3447]]) {
+    const [local,remote] = render(value);
+    const origin = 'http://127.0.0.1:' + port;
+    assert.ok(local.includes('id="turnWindowOpen" href="' + origin + '/"'));
+    assert.ok(local.includes("var TURN_WINDOW_URL = '" + origin + "'"));
+    assert.ok(local.includes('127.0.0.1:' + port));
+    assert.doesNotMatch(remote,/127\.0\.0\.1|TURN_WINDOW_URL|turnWindowFrame|turnWindowOpen|updateTurnWindowPanel/);
+    if (port !== 4567) continue;
+    const nodes = new Map(), calls = [];
+    const el = id => {
+      if (!nodes.has(id)) nodes.set(id,{dataset:{},addEventListener(name,fn){this[name]=fn;}});
+      return nodes.get(id);
+    };
+    const script=local.slice(local.indexOf('  var TURN_WINDOW_URL = '),local.indexOf('  function esc(value) {'));
+    let service = 'unrelated';
+    const sandbox = {el,setInterval(){},fetch:async (url,options)=>{
+      calls.push([url,options.redirect]);
+      return {ok:true,json:async()=>({ok:true,provider:service})};
+    }};
+    vm.runInNewContext(script,sandbox);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(el('turnWindowDetails').hidden,true);
+    assert.equal(el('turnWindowFrame').src,undefined);
+    service='turn-window';
+    assert.equal(await sandbox.updateTurnWindowPanel(true),true);
+    assert.equal(el('turnWindowFrame').src,origin+'/');
+    assert.deepEqual(calls,[[origin+'/health','error'],[origin+'/health','error']]);
+  }
 });
 
 test('local turn activity and reset evidence survive restart without external panel or raw errors', () => {
