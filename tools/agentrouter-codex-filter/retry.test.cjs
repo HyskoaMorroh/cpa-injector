@@ -3464,6 +3464,54 @@ test('Sub2API request-body buffering capacity is retried in buffered mode', asyn
   }
 });
 
+test('capacity retry rotates the upstream session into a fresh pool selection', async t => {
+  const guard = normalizeContextGuardOptions({enabled: false});
+  const seen = [];
+  const rows = [];
+  let calls = 0;
+  const {origin, health} = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push({sessionId: req.headers['session-id'], session: req.headers.session_id,
+      body: JSON.parse(Buffer.concat(chunks).toString('utf8'))});
+    calls++;
+    res.writeHead(200, {'content-type': 'text/event-stream'});
+    if (calls === 1) {
+      res.end(sse('response.failed', {response: {status: 'failed', error: {
+        type: 'invalid_request_error', code: 'model_not_found',
+        message: 'Request body buffering capacity is exhausted; retry later'}}}));
+    } else {
+      res.end(sse('response.output_text.delta', {delta: 'rotated capacity recovery'})
+        + sse('response.completed', {response: {status: 'completed', output: [], usage: {total_tokens: 1}}}));
+    }
+  }, (event, data) => rows.push({event, ...data}), {getContextGuardConfig: () => guard});
+  const input = [
+    {type: 'reasoning', id: 'rs_old_account', encrypted_content: 'bound-to-old-account', summary: []},
+    {type: 'message', role: 'user', content: 'keep visible history'}
+  ];
+  const response = await fetch(origin + '/responses', {method: 'POST',
+    headers: {'content-type': 'application/json', 'session-id': 'sticky-client-thread'},
+    body: JSON.stringify({model: 'capacity-rotate-model', stream: true, store: false, input})});
+  const text = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(text, /rotated capacity recovery/);
+  assert.equal(calls, 2);
+  assert.match(seen[0].sessionId, /^sticky-client-thread$/);
+  assert.match(seen[1].sessionId, /^cpa-rotated-/);
+  assert.notEqual(seen[1].sessionId, seen[0].sessionId);
+  assert.equal(seen[1].session, seen[1].sessionId, 'both OpenAI session headers must carry the fresh identity');
+  assert.equal(seen[1].body.input.some(item => item.encrypted_content), false,
+    'old-account encrypted history must not be replayed to the new upstream session');
+  assert.deepEqual(seen[1].body.input.filter(item => item.type === 'message'),
+    input.filter(item => item.type === 'message'), 'visible history must survive the rotation');
+  assert.ok(rows.some(row => row.event === 'availability-session-rotated'
+    && row.reason === 'request_body_buffering_capacity'));
+  assert.ok(rows.some(row => row.event === 'retry-scheduled' && row.kind === 'availability'));
+  const status = await health();
+  assert.equal(status.stats.availabilitySessionRotations, 1);
+  assert.equal(status.stats.availabilityRetries, 1);
+});
+
 test('buffering capacity exhaustion is returned as retryable overload, not model_not_found', async t => {
   const guard = {version: 1, enabled: true, turnLimit: 90, inputItemLimit: 800,
     contextWindowTokens: 1000000, autoCompactTokenLimit: 950000,

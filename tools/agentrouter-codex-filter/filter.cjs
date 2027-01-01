@@ -759,7 +759,7 @@ function formatLog(row) {
     case 'context-guard-skipped':
       message = 'COMPACT-SKIP ' + (row.reason || 'unknown') + ' turns=' + row.historyTurns + ' items=' + row.inputItems;
       note = '自动压缩未触发；原因 ' + (row.reason || 'unknown') + '，不会改写或丢弃会话输入'; break;
-    case 'context-guard-session-rotated':
+    case 'availability-session-rotated': case 'context-guard-session-rotated':
       message = 'SESSION-ROTATED reason=' + (row.reason || 'session_turn_limit_exceeded')
         + ' removed=' + (row.removed ?? 0) + ' encrypted=' + (row.removedEncrypted ?? 0);
       note = '仅轮换发往上游的会话标识并在原客户端会话内重试；客户端线程、可见消息与工具链保留，隐藏且不可移植的历史会被移除'; break;

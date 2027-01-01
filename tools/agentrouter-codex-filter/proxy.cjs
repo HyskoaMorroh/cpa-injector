@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 62;
+const FILTER_VERSION = 63;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -722,6 +722,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     rateLimitRetries: 0, rateLimitRetryAccepted: 0, rateLimitRetryExhausted: 0,
     transportRetries: 0, transportRetryAccepted: 0, transportRetryExhausted: 0,
     availabilityRetries: 0, availabilityRetryAccepted: 0, availabilityRetryExhausted: 0,
+    availabilitySessionRotations: 0,
     streamRetryErrors: 0, activeRequests: 0, bypassedRequests: 0, statePreservedRequests: 0,
     agentrouterRequests: 0, directRequests: 0, otherRequests: 0,
     authFallbacks: 0, authFallbackAccepted: 0,
@@ -1741,9 +1742,13 @@ await onStop({ifIdle, keepConfig});
       // v58 lets buffer-mode callers pass the v56 replay proof for generated,
       // undelivered output; without it, only content-free failures rotate.
       const trySessionRotation = (value, responseHeaders = {}, unsafe = false,
-          replayableGenerated = false) => {
-        if (!contextGuardDecision?.enabled || preserveOnly || boundRequest() || sessionRotated
-            || !sessionRotationKey) return false;
+          replayableGenerated = false, options = {}) => {
+        const allowWithoutGuard = options.allowWithoutGuard === true;
+        const countRetry = options.countRetry !== false;
+        const repeat = options.repeat === true;
+        const reason = options.reason || 'session_turn_limit_exceeded';
+        if ((!contextGuardDecision?.enabled && !allowWithoutGuard) || preserveOnly || boundRequest()
+            || (sessionRotated && !repeat) || !sessionRotationKey) return false;
         if (!isResponses || isCompactionEndpoint || contextGuardDecision.compactionRequest
             || everForwarded || stopped || res.destroyed) return false;
         // Buffer mode may already hold provider output that was never delivered.
@@ -1753,7 +1758,8 @@ await onStop({ifIdle, keepConfig});
         const generatedReplayAllowed = replayableGenerated && requestBufferMode === 'buffer'
           && !everForwarded;
         if ((unsafe || hasGeneratedContent(value)) && !generatedReplayAllowed) return false;
-        if (vetoRetry(upstreamResponse) || retries >= MAX_RETRIES || Date.now() >= deadlineAt) return false;
+        if (vetoRetry(upstreamResponse) || (!options.ignoreRetryBudget && retries >= MAX_RETRIES)
+            || Date.now() >= deadlineAt) return false;
         // A new upstream session cannot validate old encrypted reasoning. Strip
         // only hidden/unportable history; visible messages and tool pairs stay.
         let stripped;
@@ -1789,15 +1795,34 @@ await onStop({ifIdle, keepConfig});
         if (sessionThreadId && sessionAffinity) {
           try { sessionAffinity.set(sessionThreadId, fresh, tenantId); } catch {}
         }
-        stats.contextGuardSessionRotations = (stats.contextGuardSessionRotations || 0) + 1;
+        if (reason === 'session_turn_limit_exceeded') {
+          stats.contextGuardSessionRotations = (stats.contextGuardSessionRotations || 0) + 1;
+        } else {
+          stats.availabilitySessionRotations = (stats.availabilitySessionRotations || 0) + 1;
+        }
         stats.removedReasoningItems += stripped.removed;
         stats.removedItemIds += stripped.removedItemIds;
         stats.removedEncryptedParts = (stats.removedEncryptedParts || 0) + (stripped.removedEncrypted || 0);
-        retries++;
-        requestLog('context-guard-session-rotated', {reason: 'session_turn_limit_exceeded',
+        if (countRetry) retries++;
+        requestLog(reason === 'session_turn_limit_exceeded'
+          ? 'context-guard-session-rotated' : 'availability-session-rotated', {reason,
           removed: stripped.removed, removedItemIds: stripped.removedItemIds,
           removedEncrypted: stripped.removedEncrypted || 0});
         return true;
+      };
+      // A 200 SSE capacity failure can leave Sub2API's sticky session pinned to
+      // the failing account. Its EWMA error rate starts at 0.2 after one
+      // failure, below the default 0.5 escape threshold, so retrying with the
+      // same identity can replay the same bad channel. Rotate the synthetic
+      // upstream session on each capacity retry so selection re-enters the
+      // multi-account pool; strip hidden history only as already required for
+      // any cross-account rotation.
+      const rotateCapacitySession = (value, response, unsafe, replayableGenerated, diagnostic) => {
+        const code = diagnostic?.code;
+        if (diagnostic?.kind !== 'availability'
+            || !['request_body_buffering_capacity', 'upstream_overloaded'].includes(code)) return false;
+        return trySessionRotation(value, response?.headers, unsafe, replayableGenerated,
+          {allowWithoutGuard: true, countRetry: false, repeat: true, ignoreRetryBudget: true, reason: code});
       };
       const prepareContextLimitRecovery = (diagnostic, value, responseHeaders = {}, unsafe = false,
           replayableGenerated = false) => {
@@ -2881,6 +2906,7 @@ await onStop({ifIdle, keepConfig});
                   // No model/tool output has been delivered to the client. Discard
                   // the whole rejected response instead of repeating client tools.
                   if ((!serverAction || localOnly) && kind && schedule(kind, response, internal ? code : undefined)) {
+                    rotateCapacitySession(value, response, imageReplayUnsafe, bufferedContentReplayable, diagnostic);
                     settled = true; detach();
                     stats.streamRetryErrors++;
                     discard();
@@ -3306,7 +3332,10 @@ await onStop({ifIdle, keepConfig});
               dispatch();
               return;
             }
-            if (schedule(kind, response, errorCode)) { settled = true; discard(); return; }
+            if (schedule(kind, response, errorCode)) {
+              rotateCapacitySession(value, response, imageReplayUnsafe, false, diagnostic);
+              settled = true; discard(); return;
+            }
             settled = true;
             const capacityError = requestBodyCapacityError(value);
             if (capacityError) {
