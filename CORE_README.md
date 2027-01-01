@@ -664,7 +664,9 @@ token.
   `sha256:f11921c3dfab9d02f0daf8e53e0d7ecbc0da7abc0d06ec9dd1e7abd6686cde6c`
   records injector `2f2a99a` and cpa2sub2api `dac9e9b`; cpa-injector's own
   workflow does not push Docker Hub images. Local generator source fixes are
-  still not pushed; the old packaged EXE predates them.
+  still not pushed; the old packaged EXE predates them. At 2027-01-01T20:05Z
+  both ARM1 and ARM2 filter containers were running revision `dac9e9b` /
+  injector `2f2a99a` and healthy; runtime/config-sync remained `168f9c5`.
 - Details: `docs/只新增占位与模型矩阵补全-20270102.md`,
   `docs/过滤器v65-正向增量与发布-20270102.md`, and tutorial sections 74/75.
 
