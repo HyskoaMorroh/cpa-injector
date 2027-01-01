@@ -560,12 +560,41 @@ token.
   stream ends and served new requests from v64 meanwhile.
 - Boundaries: unsupported Pirten contract shapes still fail closed at build
   time; the filter still does not choose Sub2API accounts or own failover.
-  The runtime/config-sync updater was separately paused at `14:13:31Z`: its
-  300-second drain windows caused real 503 responses while long streams were
-  active, and the available `32d6d78` candidate contains documentation-only
-  changes relative to the running `97f89e5`. No billed probe was issued. See
-  the project `docs/自动更新故障复盘与Pirten1.17-v64-20270101.md` for the
-  operational timeline and the pending blue-green/idle-precheck decision.
+  The runtime/config-sync updater was temporarily paused at `14:13:31Z` to
+  stop a 503 storm caused by its 300-second drain windows while long streams
+  were active. That stop was a temporary downgrade and has since been
+  corrected: cpa2sub2api `c1a76b4` restored the updater with an admission
+  protocol that observes runtime idleness without taking the release lock and
+  uses a non-blocking atomic lease only for the actual switch. No billed probe
+  was issued. See `docs/自动更新恢复与空闲窗口晋级-20270101.md` for the
+  current receipts and `docs/自动更新故障复盘与Pirten1.17-v64-20270101.md`
+  for the earlier incident timeline.
+
+## Automatic dynamic delivery restored (2027-01-01)
+
+- The automatic delivery path is live again and remains dynamic: each
+  cpa2sub2api CI build resolves the current upstream CLIProxyAPI release,
+  CPAMP main and Sub2API main at build time, then binds and validates those
+  resolved commits. The image updater follows the immutable digest published
+  under `latest`; no upstream commit or version is pinned in production code.
+- The cpa2sub2api updater revision `c1a76b4` runs normally again. It first
+  observes runtime `active_requests` without holding the release lock; only an
+  idle window takes the non-blocking admission lease. Busy or racing requests
+  make it defer and retry automatically. Rollback keeps the existing bounded
+  drain behavior, and the runtime's shared-lock protocol, functions and
+  comments are unchanged.
+- Filter delivery remained automatic throughout the runtime-updater incident.
+  A fresh build at cpa2sub2api `c1a76b4` published filter digest
+  `sha256:07a8af4b…`; the host-level blue-green updater moved ARM1 at
+  `15:00:14Z` to image `sha256:c66de712…` and completed ARM2 at `15:00:37Z`
+  with injector `cfeae510…` and `filterVersion=64`. This confirms that
+  cpa-injector push → core CI → repository dispatch → filter image → both-arm
+  rollout still follows the latest published core.
+- At the time of this writing runtime/config-sync still served the healthy
+  `97f89e5` release while the updater waited for a real idle window; that is an
+  availability-safe deferral, not a disabled updater. Exact windows, tests,
+  digests and the remaining short lease window boundary are recorded in
+  `docs/自动更新恢复与空闲窗口晋级-20270101.md`.
 
 ## Continuity and heartbeat recovery (v52 baseline, retained through v64)
 
