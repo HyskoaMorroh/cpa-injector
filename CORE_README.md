@@ -578,8 +578,10 @@ token.
   table first, and `_normalize_legacy_provider_aliases()` maps residual
   `oauth.providers.*` / `upstream.*` / top-level `providers.*` leaves back to
   canonical top-level legacy sections (`claude`, `claude-code`, `codex`,
-  `xai`, etc.). Conflicts or unknown paths remain fail-closed; existing
-  converter functions, the layout guard and all prior safety checks remain.
+  `xai`, etc.). Known mapping conflicts fail closed; however the follow-up
+  audit found that unknown provider aliases can still pass the guard, so do
+  not claim all unknown paths are fail-closed yet. Existing converter
+  functions, the layout guard and all prior safety checks remain.
 - Verification on 2027-01-02: `tests.test_cli_proxy_v8_export` 11 passed,
   `tests.test_add_new_upstreams` 21 passed, and the actual CLI command
   exited 0 after 192.8 seconds for 129 accounts (no missing upstream, so no
@@ -590,6 +592,23 @@ token.
   rebuilt. Run the source GUI/CLI to use the fix.
 - Full receipts and boundaries are in
   `docs/V8凭据路径契约归一化修复-20270102.md` and tutorial section 74.
+
+### Follow-up audit findings (not fixed in this change)
+
+- V8 add-only (`--add-new-upstreams`) currently falls into normal migration
+  for V8 input and can rewrite existing entries (for example strip `prefix`),
+  despite the GUI/docs saying existing entries are unchanged.
+- V8 group inheritance is flattened with `entry.update(key)`: the official
+  ExpandV8Groups skips null key overrides and merges `connection-pool`; local
+  conversion can silently lose group defaults.
+- A legal explicit V8 config without `api-keys` is rejected; even this tool's
+  own empty-upstream roundtrip fails.
+- Unknown provider aliases (for example `upstream.unknownprovider`) and several
+  current group-field branches are not covered by the guard/parser. Canonical
+  vs historical alias conflicts fail closed while the official parser prefers
+  canonical. The simplified test fixtures do not cover these cases.
+- These are reported in `docs/V8凭据路径契约归一化修复-20270102.md`; the
+  original layout-error fix and its 11+21 tests passing do not close them.
 
 ## Automatic dynamic delivery restored (2027-01-01)
 
