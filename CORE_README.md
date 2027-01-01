@@ -570,6 +570,27 @@ token.
   current receipts and `docs/自动更新故障复盘与Pirten1.17-v64-20270101.md`
   for the earlier incident timeline.
 
+## V8 credential path normalization fixed locally (2027-01-02)
+
+- The `--add-new-upstreams` generator rejected a mixed V8 config after
+  converting it to legacy because the converter had not read the official
+  `CredentialConfigPaths()` table. `cli_proxy_v8._contract()` now parses that
+  table first, and `_normalize_legacy_provider_aliases()` maps residual
+  `oauth.providers.*` / `upstream.*` / top-level `providers.*` leaves back to
+  canonical top-level legacy sections (`claude`, `claude-code`, `codex`,
+  `xai`, etc.). Conflicts or unknown paths remain fail-closed; existing
+  converter functions, the layout guard and all prior safety checks remain.
+- Verification on 2027-01-02: `tests.test_cli_proxy_v8_export` 11 passed,
+  `tests.test_add_new_upstreams` 21 passed, and the actual CLI command
+  exited 0 after 192.8 seconds for 129 accounts (no missing upstream, so no
+  output file was written by design).
+- **Scope:** the injector generator files are excluded by
+  `.git/info/exclude`; this is a local source fix and has not been pushed to
+  any remote. The old `CPA配置生成器.exe` predates V8 support and was not
+  rebuilt. Run the source GUI/CLI to use the fix.
+- Full receipts and boundaries are in
+  `docs/V8凭据路径契约归一化修复-20270102.md` and tutorial section 74.
+
 ## Automatic dynamic delivery restored (2027-01-01)
 
 - The automatic delivery path is live again and remains dynamic: each
