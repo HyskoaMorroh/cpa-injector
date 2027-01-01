@@ -601,9 +601,11 @@ token.
   environment skips; CI `53173940487` (head `168f9c5`) succeeded at 17:40:11Z.
   Online resolve receipts at 17:33:34Z: CLIProxyAPI `96d7d7bb…` v8.2.0, CPAMP
   `0af1e8f4…`, Sub2API `3fee6b9a…`, injector `8c0c886…`.
-- At 17:53:31Z runtime/config-sync still served the healthy `97f89e5` release;
-  the final updater started its 1800-second lock-free observation at 17:41:02Z
-  and had not yet acquired the lease. This is an availability-safe pending
+- The first 1800-second observation window (17:41:02–18:11:02Z) ended with
+  94,723 non-blocking probes, all busy and zero released-after-readback, then
+  deferred. A second window started at 18:13:25Z; by 18:15:44Z it had not yet
+  acquired the lease. runtime/config-sync still served the healthy `97f89e5`
+  release. This is an availability-safe pending
   rollout, not a disabled updater and not a completed runtime promotion.
   Earlier filter delivery moved ARM1 to revision `ff5cbd7`, image
   `sha256:e80e3c06…`, healthy; the newest filter image continued through the
