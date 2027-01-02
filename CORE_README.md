@@ -800,6 +800,10 @@ token.
   true and the priority tab reported 3/27/4/21 hosts. CUA visual launch was
   blocked by an approval timeout, so no desktop screenshot was obtained; the
   source-level Tk and embedded-bytecode checks are the interface receipt.
+  The isolated build copy was taken from the then-current working tree and
+  therefore also contained other uncommitted parallel changes (the local
+  filter v68 work and browser/check-in modules); the packaged EXEs are not
+  reproducible from a single pushed commit.
 - CI/publication: `c91d561..a50281d` pushed to `main`; remote head
   `a50281de0d06912baa843c42dbd08d3e0ba23eee`; GitHub Generator core tests run
   `53304016827` succeeded at 2027-01-02T13:29:50Z. This path does not change
