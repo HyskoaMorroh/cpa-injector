@@ -63,6 +63,14 @@ READABLE = {
                        '\tdefaultClaudeFingerprintUserAgent = "claude-cli/9.9.9 (synthetic)"\n)\n'),
     "model_definitions": ('package registry\n\ntype staticModelsJSON struct {\n'
                           '\tClaude []string `json:"claude"`\n\tCodexPro []string `json:"codex-pro"`\n}\n'),
+    "codex_modelcatalog": ('package modelcatalog\n\n'
+                           'type CodexPlans[T any, M CodexPlanModel[T]] struct {\n'
+                           '\tCodexFree []M `json:"codex-free"`\n'
+                           '\tCodexTeam []M `json:"codex-team"`\n'
+                           '\tCodexPlus []M `json:"codex-plus"`\n'
+                           '\tCodexPro  []M `json:"codex-pro"`\n}\n\n'
+                           'func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {\n'
+                           '\treturn upsertModelInfos(models, &ModelInfo{ID: "gpt-image-2.6"})\n}\n'),
     "cooldown": ('package auth\n\nfunc isCloudflareChallengeErrorMessage(message string) bool {\n'
                  '\tlower := strings.ToLower(message)\n\treturn strings.Contains(lower, "just a moment")\n}\n'),
     "cloaking": ('package executor\n\nfunc resolveCloak(cloakMode string) {\n'

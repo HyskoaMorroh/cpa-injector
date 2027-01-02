@@ -4108,7 +4108,14 @@ def apply_contracts(contract: dict[str, Any]) -> list[str]:
     global CODEX_GROUPS, CLAUDE_GROUPS, GEMINI_GROUPS
     groups = set(contract.get("catalog_groups") or [])
     if groups:
-        want_codex = tuple(sorted(g for g in groups if g.startswith("codex-")))
+        # Codex 分组由 CodexPlans 的字段/JSON 标签动态给出，不能按 codex-*
+        # 名称前缀猜测；上游合法改名时仍按解析结果绑定。
+        codex_tags = contract.get("codex_plan_groups")
+        if isinstance(codex_tags, (list, tuple, set, frozenset)):
+            want_codex = tuple(sorted({g for g in codex_tags
+                                       if isinstance(g, str) and g in groups}))
+        else:
+            want_codex = ()
         want_claude = tuple(sorted(g for g in groups if g in ("claude", "antigravity")))
         want_gemini = tuple(
             sorted(g for g in groups if g in ("gemini", "vertex", "aistudio",

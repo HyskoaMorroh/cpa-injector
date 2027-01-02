@@ -16,6 +16,42 @@ import cpa_account_injector as injector
 LEGACY_SCHEMA = '\n'.join('type ' + name + ' struct {\n APIKey string `yaml:"api-key"`\n}'
                           for name in ('ClaudeKey', 'CodexKey', 'GeminiKey', 'OpenAICompatibility'))
 
+LATEST_MODEL_DEFINITIONS = '''package registry
+
+import "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
+
+type staticModelsJSON struct {
+	modelcatalog.CodexPlans[ModelInfo, *ModelInfo]
+	Copilot     []*ModelInfo `json:"copilot"`
+	Claude      []*ModelInfo `json:"claude"`
+	Gemini      []*ModelInfo `json:"gemini"`
+	GoogleUltra []*ModelInfo `json:"google-ultra"`
+}
+
+func defaultGoogleUltraModels() []*ModelInfo {
+	return []*ModelInfo{{ID: "gemini-runtime-builtin"}}
+}
+'''
+
+CODEX_PLANS_SOURCE = '''package modelcatalog
+
+type CodexPlanModel[T any] interface {
+	*T
+	CodexEffortFields() (string, *bool)
+}
+
+type CodexPlans[T any, M CodexPlanModel[T]] struct {
+	CodexFree []M `json:"codex-free"`
+	CodexTeam []M `json:"codex-team"`
+	CodexPlus []M `json:"codex-plus"`
+	CodexPro  []M `json:"codex-pro"`
+}
+
+func WithCodexBuiltins(models []*ModelInfo) []*ModelInfo {
+	return upsertModelInfos(models, &ModelInfo{ID: "gpt-image-runtime-builtin"})
+}
+'''
+
 
 class SourceFetchTests(unittest.TestCase):
     def test_expired_cache_remains_fallback_when_public_sources_fail(self):
@@ -130,6 +166,184 @@ class SourceFetchTests(unittest.TestCase):
 
 
 class SchemaParsingTests(unittest.TestCase):
+    def test_latest_embedded_codex_plans_fields_are_merged_into_catalog_groups(self):
+        parsed = contracts.parse_contracts({
+            "model_definitions": LATEST_MODEL_DEFINITIONS,
+            "codex_modelcatalog": CODEX_PLANS_SOURCE,
+        })
+        self.assertEqual(parsed["catalog_groups"], [
+            "codex-free", "codex-team", "codex-plus", "codex-pro",
+            "copilot", "claude", "gemini", "google-ultra",
+        ])
+        self.assertEqual(parsed["codex_plan_groups"], [
+            "codex-free", "codex-team", "codex-plus", "codex-pro",
+        ])
+        # Only JSON tags on the catalog structs are groups.  Runtime built-ins in
+        # function bodies are not part of the embedded models.json catalog.
+        self.assertNotIn("gemini-runtime-builtin", parsed["catalog_groups"])
+        self.assertNotIn("gpt-image-runtime-builtin", parsed["catalog_groups"])
+
+    def test_renamed_codex_plan_tags_are_bound_without_a_name_prefix(self):
+        renamed = CODEX_PLANS_SOURCE.replace("codex-", "studio-")
+        parsed = contracts.parse_contracts({
+            "model_definitions": LATEST_MODEL_DEFINITIONS,
+            "codex_modelcatalog": renamed,
+        })
+        self.assertEqual(parsed["codex_plan_groups"], [
+            "studio-free", "studio-team", "studio-plus", "studio-pro",
+        ])
+        self.assertEqual(parsed["catalog_groups"][:4], [
+            "studio-free", "studio-team", "studio-plus", "studio-pro",
+        ])
+        self.assertFalse(any(tag.startswith("codex-") for tag in parsed["catalog_groups"]))
+        self.assertNotIn("gpt-image-runtime-builtin", parsed["catalog_groups"])
+
+    def test_explicit_codex_fields_bind_renamed_tags_by_go_field_name(self):
+        explicit = '''package registry
+
+type staticModelsJSON struct {
+	CodexFree []*ModelInfo `json:"studio-free"`
+	CodexTeam []*ModelInfo `json:"studio-team"`
+	CodexPlus []*ModelInfo `json:"studio-plus"`
+	CodexPro  []*ModelInfo `json:"studio-pro"`
+	Claude    []*ModelInfo `json:"claude"`
+}
+'''
+        renamed = CODEX_PLANS_SOURCE.replace("codex-", "studio-")
+        parsed = contracts.parse_contracts({
+            "model_definitions": explicit,
+            "codex_modelcatalog": renamed,
+        })
+        self.assertEqual(parsed["codex_plan_groups"], [
+            "studio-free", "studio-team", "studio-plus", "studio-pro",
+        ])
+        self.assertNotIn("claude", parsed["codex_plan_groups"])
+
+    def test_invalid_duplicate_or_missing_catalog_tags_fail_closed(self):
+        cases = {
+            "invalid": CODEX_PLANS_SOURCE.replace('json:"codex-free"', 'json:"bad tag"'),
+            "duplicate": CODEX_PLANS_SOURCE.replace('json:"codex-team"', 'json:"codex-free"'),
+            "missing": CODEX_PLANS_SOURCE.replace(' `json:"codex-team"`', ""),
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name), self.assertRaises(contracts.ContractError):
+                contracts.parse_contracts({
+                    "model_definitions": LATEST_MODEL_DEFINITIONS,
+                    "codex_modelcatalog": source,
+                })
+        duplicate_static = LATEST_MODEL_DEFINITIONS.replace(
+            'Claude      []*ModelInfo `json:"claude"`',
+            'Claude      []*ModelInfo `json:"copilot"`',
+        )
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({
+                "model_definitions": duplicate_static,
+                "codex_modelcatalog": CODEX_PLANS_SOURCE,
+            })
+
+    def test_generator_binds_codex_groups_from_resolved_codex_plan_tags(self):
+        previous = {name: getattr(injector, name)
+                    for name in ("CODEX_GROUPS", "CLAUDE_GROUPS", "GEMINI_GROUPS")}
+        try:
+            parsed = contracts.parse_contracts({
+                "model_definitions": LATEST_MODEL_DEFINITIONS,
+                "codex_modelcatalog": CODEX_PLANS_SOURCE.replace("codex-", "studio-"),
+            })
+            injector.apply_contracts(parsed)
+            self.assertEqual(injector.CODEX_GROUPS,
+                             ("studio-free", "studio-plus", "studio-pro", "studio-team"))
+        finally:
+            for name, value in previous.items():
+                setattr(injector, name, value)
+
+    def test_explicit_codex_fields_remain_supported_without_the_embedded_source(self):
+        explicit = '''package registry
+
+type staticModelsJSON struct {
+	CodexFree []*ModelInfo `json:"codex-free"`
+	CodexTeam []*ModelInfo `json:"codex-team"`
+	CodexPlus []*ModelInfo `json:"codex-plus"`
+	CodexPro  []*ModelInfo `json:"codex-pro"`
+	Claude    []*ModelInfo `json:"claude"`
+}
+'''
+        parsed = contracts.parse_contracts({"model_definitions": explicit})
+        self.assertEqual(parsed["catalog_groups"],
+                         ["codex-free", "codex-team", "codex-plus", "codex-pro", "claude"])
+
+    def test_unknown_embedding_fails_closed(self):
+        unknown = '''package registry
+
+type staticModelsJSON struct {
+	otherpkg.Plans[ModelInfo]
+	Claude []*ModelInfo `json:"claude"`
+}
+'''
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({
+                "model_definitions": unknown,
+                "codex_modelcatalog": CODEX_PLANS_SOURCE,
+            })
+
+    def test_embedded_codex_plans_requires_its_dynamic_source(self):
+        old_explicit = '''package registry
+
+type staticModelsJSON struct {
+	CodexPro []*ModelInfo `json:"codex-pro"`
+}
+'''
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({"model_definitions": LATEST_MODEL_DEFINITIONS})
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({"model_definitions": LATEST_MODEL_DEFINITIONS},
+                                      {"model_definitions": old_explicit})
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({
+                "model_definitions": LATEST_MODEL_DEFINITIONS,
+                "codex_modelcatalog": "package modelcatalog\n\ntype Unrelated struct{}\n",
+            })
+
+    def test_explicit_codex_fields_reject_a_malformed_dynamic_source(self):
+        explicit = '''package registry
+
+type staticModelsJSON struct {
+	CodexFree []*ModelInfo `json:"studio-free"`
+	Claude    []*ModelInfo `json:"claude"`
+}
+'''
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse_contracts({
+                "model_definitions": explicit,
+                "codex_modelcatalog": "package modelcatalog\n\ntype Unrelated struct{}\n",
+            })
+
+    def test_codex_modelcatalog_is_fetched_through_the_parameter_source_pipeline(self):
+        calls = []
+
+        def get(url):
+            calls.append(url)
+            if url.endswith("/config_types.go"):
+                return LEGACY_SCHEMA
+            if url.endswith("/model_definitions.go"):
+                return LATEST_MODEL_DEFINITIONS
+            if url.endswith("/sdk/cliproxy/modelcatalog/codex.go"):
+                return CODEX_PLANS_SOURCE
+            if url.endswith(".ts"):
+                return "export const publicSource = true;"
+            return "package fixture\nconst publicSource = true\n"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(contracts, "_latest_release_tag", return_value="main"), \
+                mock.patch.object(contracts, "_get", side_effect=get):
+            files, _note = contracts.fetch_sources(str(pathlib.Path(tmp, "cache.json")))
+            parsed = contracts.parse_contracts(files)
+        self.assertEqual(contracts.CPA_FILES["codex_modelcatalog"],
+                         "sdk/cliproxy/modelcatalog/codex.go")
+        self.assertTrue(any(url.endswith("/main/sdk/cliproxy/modelcatalog/codex.go")
+                            for url in calls))
+        self.assertEqual(parsed["catalog_groups"][:4],
+                         ["codex-free", "codex-team", "codex-plus", "codex-pro"])
+
     def test_extracts_types_and_nested_schemas(self):
         source = '''type ClaudeKey struct {
  APIKey string `yaml:"api-key"`

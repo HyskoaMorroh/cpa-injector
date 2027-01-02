@@ -53,6 +53,9 @@ CPA_FILES = {
     "fingerprint": "internal/config/claude_fingerprint_profile.go",
     "rse": "sdk/cliproxy/auth/conductor_request_scoped_errors.go",
     "device_profile": "internal/runtime/executor/helps/claude_device_profile.go",
+    # models.json 的 Codex 分组由这个泛型结构体声明，staticModelsJSON 通过嵌入引用它。
+    # 与 model_definitions 一样按公开源码最新版本读取，不固定 commit/版本。
+    "codex_modelcatalog": "sdk/cliproxy/modelcatalog/codex.go",
     "model_definitions": "internal/registry/model_definitions.go",
     "cooldown": "sdk/cliproxy/auth/conductor_cooldown.go",
     "cloaking": "internal/runtime/executor/claude_executor_cloaking.go",
@@ -557,9 +560,22 @@ class SourceFiles(dict):
 _UNDERSTOOD_KEPT = 3
 
 
-def _unreadable_facts(alias: str, text: str) -> list[str]:
-    """这一份源码里，本工具要读却读不出来的项（给人看的名字）；全部读得出来时为空。"""
-    return list((parse_contracts({alias: text}).get('unreadable_source_facts') or {}).get(alias, []))
+def _unreadable_facts(alias: str, text: str,
+                      companions: dict[str, str] | None = None) -> list[str]:
+    """这一份源码里，本工具要读却读不出来的项（给人看的名字）；全部读得出来时为空。
+
+    companions 是同一轮里其它已取得的源码（缓存 + 已取到的新内容）。模型目录
+    分组需要 model_definitions 与 codex.go 两个文件才能判定，单独看一份文本无法
+    证明 CodexPlans 的字段；给齐companions 才不会把“旁边还有来源”误判成缺失。
+    """
+    context = dict(companions or {})
+    context[alias] = text
+    try:
+        return list((parse_contracts(context).get('unreadable_source_facts') or {}).get(alias, []))
+    except ContractError:
+        # 模型目录绑定失败是 fail-closed 的；逐文件检查阶段先保留旧文本，最终
+        # parse_contracts 会在完整文件集上再次判定并报错，不会静默回退默认分组。
+        return [_CATALOG_GROUPS_LABEL] if alias == "model_definitions" else []
 
 
 def last_source_issues() -> list[str]:
@@ -920,7 +936,10 @@ def fetch_sources(
             if alias in cached:
                 candidates.append((cached[alias], cached_times.get(alias, 0.0)))
             candidates.extend(zip(understood.get(alias, []), understood_times.get(alias, [])))
-            still_missing = _unreadable_facts(alias, text) if candidates else []
+            companion_files = dict(cached)
+            companion_files.update(files)
+            still_missing = (_unreadable_facts(alias, text, companion_files)
+                             if candidates else [])
             wanted: list[tuple[str, float]] = []
             for candidate, taken in candidates:
                 if not still_missing or len(wanted) >= _UNDERSTOOD_KEPT:
@@ -930,7 +949,7 @@ def fetch_sources(
                 if alias == 'config_types' and not (_supports_legacy_provider_schema(text)
                                                     and _supports_legacy_provider_schema(candidate)):
                     continue
-                unread_there = _unreadable_facts(alias, candidate)
+                unread_there = _unreadable_facts(alias, candidate, companion_files)
                 helped = [label for label in still_missing if label not in unread_there]
                 if helped:
                     wanted.append((candidate, taken))
@@ -1413,6 +1432,238 @@ def _go_struct_fields(text: str) -> dict[str, dict[str, str]]:
     return structs
 
 
+def _go_struct_body(text: str, name: str) -> str | None:
+    """Return the body of one named Go struct, including generic declarations.
+
+    The struct may carry type parameters (``CodexPlans[T any, M ...]``), so the
+    declaration is located by name and the body by brace matching rather than a
+    single regex over the type-parameter list.
+    """
+    match = re.search(rf"(?m)^\s*type\s+{re.escape(name)}\b", text)
+    if not match:
+        return None
+    struct_match = re.search(r"\bstruct\s*\{", text[match.end():])
+    if not struct_match:
+        return None
+    start = match.end() + struct_match.end()
+    depth = 1
+    for index in range(start, len(text)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index]
+    return None
+
+
+_CATALOG_GROUPS_LABEL = "模型目录的分组名（staticModelsJSON 的 json 标签）"
+# The canonical alias is registered in CPA_FILES.  The extra names keep direct
+# parse_contracts callers/tests compatible without pinning a repository version.
+_CODEX_PLANS_SOURCE_ALIASES = (
+    "codex_modelcatalog", "model_catalog_codex", "codex_plans", "codex_catalog",
+)
+
+
+def _go_json_struct_fields(
+        body: str) -> list[tuple[str | None, str, bool, str | None]]:
+    """Parse Go struct fields into (raw json name, declaration, embedded, Go name).
+
+    ``raw json name`` is None when the field has no ``json`` tag, ``"-"`` when
+    it is explicitly excluded, and the first tag option otherwise.  Only the
+    declaration itself is inspected.  Function bodies and runtime builtins in
+    the same source file are outside the struct body and therefore never become
+    catalog groups.
+    """
+    fields: list[tuple[str | None, str, bool, str | None]] = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("//") or line.startswith("/*"):
+            continue
+        tag_match = re.search(r"`([^`]*)`", line)
+        tag_text = ""
+        if tag_match:
+            tag_text = tag_match.group(1)
+            declaration = line[:tag_match.start()].strip()
+        else:
+            declaration = line.split("//", 1)[0].strip()
+        if not declaration:
+            continue
+        json_name = None
+        if tag_text:
+            tag = re.search(r'\bjson:"([^"]*)"', tag_text)
+            if tag:
+                json_name = tag.group(1).split(",", 1)[0].strip()
+        # A named field has a top-level identifier followed by whitespace and
+        # its type.  Embedded fields (including generic instantiations whose
+        # arguments contain spaces) have no top-level whitespace.
+        depth = 0
+        split = None
+        for index, char in enumerate(declaration):
+            if char in "[(":
+                depth += 1
+            elif char in "])":
+                depth = max(0, depth - 1)
+            elif char.isspace() and depth == 0:
+                head, tail = declaration[:index].strip(), declaration[index:].strip()
+                if head and tail:
+                    split = (head, tail)
+                    break
+        if split is None:
+            embedded_base = declaration.strip().lstrip("*").split("[", 1)[0]
+            embedded_base = embedded_base.strip().lstrip("*").strip()
+            fields.append((json_name, declaration, True,
+                           embedded_base.rpartition(".")[2] or None))
+        else:
+            fields.append((json_name, declaration, False,
+                           split[0].split(",", 1)[0].strip() or None))
+    return fields
+
+
+def _catalog_json_tag(raw_name: str | None, declaration: str,
+                      struct_name: str) -> str | None:
+    """Validate one catalog struct's JSON tag; ``json:"-"`` excludes the field."""
+    if raw_name is None:
+        raise ContractError(
+            f"{struct_name} 的字段缺少 json 标签: {declaration}"
+        )
+    if raw_name == "-":
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", raw_name):
+        raise ContractError(
+            f"{struct_name} 的 json 标签不合法: {raw_name!r}（字段: {declaration}）"
+        )
+    return raw_name
+
+
+def _codex_plans_members(source: str) -> dict[str, str]:
+    """Resolve CodexPlans' Go field name -> JSON catalog tag mapping."""
+    body = _go_struct_body(source, "CodexPlans") if isinstance(source, str) else None
+    if body is None:
+        raise ContractError(
+            "模型目录缺少 CodexPlans 定义：staticModelsJSON 嵌入了 CodexPlans，"
+            "但未能从 sdk/cliproxy/modelcatalog/codex.go 解析出 CodexPlans 结构体"
+        )
+    members: dict[str, str] = {}
+    seen_tags: set[str] = set()
+    for raw_name, declaration, embedded, go_name in _go_json_struct_fields(body):
+        if embedded:
+            raise ContractError(
+                "无法证明 CodexPlans 的内嵌模型目录来源: " + declaration
+            )
+        if not go_name or go_name[0].islower():
+            continue
+        tag = _catalog_json_tag(raw_name, declaration, "CodexPlans")
+        if tag is None:
+            continue
+        if tag in seen_tags:
+            raise ContractError(f"CodexPlans 存在重复的 json 标签: {tag}")
+        if go_name in members:
+            raise ContractError(f"CodexPlans 存在重复的字段: {go_name}")
+        seen_tags.add(tag)
+        members[go_name] = tag
+    if not members:
+        raise ContractError("CodexPlans 没有可绑定的模型目录字段")
+    return members
+
+
+def _codex_plans_tags(source: str) -> list[str]:
+    """Resolve CodexPlans' JSON catalog groups from its own source file."""
+    return list(_codex_plans_members(source).values())
+
+
+def _catalog_groups_from_sources(
+        files: dict[str, str]) -> tuple[list[str], list[str]] | None:
+    """Merge staticModelsJSON's fields/tags with an embedded CodexPlans type.
+
+    Both upstream shapes are supported:
+      * explicit fields on staticModelsJSON (CodexFree, CodexPro, ...);
+      * a generic embedded ``modelcatalog.CodexPlans[ModelInfo, *ModelInfo]``
+        whose JSON tags live in sdk/cliproxy/modelcatalog/codex.go.
+
+    An unknown embedding or a missing/unreadable CodexPlans source is fatal:
+    silently returning the remaining providers would make the generator fall
+    back to hard-coded codex groups.  The second returned list is the CodexPlans
+    tag set for downstream binding; it never assumes a codex-* prefix.
+    """
+    model_definitions = files.get("model_definitions", "")
+    if not isinstance(model_definitions, str):
+        return None
+    body = _go_struct_body(model_definitions, "staticModelsJSON")
+    if body is None:
+        return None
+    codex_source = ""
+    for alias in _CODEX_PLANS_SOURCE_ALIASES:
+        value = files.get(alias)
+        if isinstance(value, str) and value.strip():
+            codex_source = value
+            break
+    groups: list[str] = []
+    seen: set[str] = set()
+    codex_groups: list[str] = []
+    codex_seen: set[str] = set()
+
+    def add(tag: str, is_codex: bool = False) -> None:
+        if tag in seen:
+            raise ContractError(f"模型目录存在重复的 json 标签: {tag}")
+        seen.add(tag)
+        groups.append(tag)
+        if is_codex and tag not in codex_seen:
+            codex_seen.add(tag)
+            codex_groups.append(tag)
+
+    records = _go_json_struct_fields(body)
+    has_embedded_codex = any(embedded for _raw, _decl, embedded, _go in records)
+    codex_members: dict[str, str] | None = None
+    if codex_source:
+        # Once this source is present it must be readable. Silently treating a
+        # malformed CodexPlans as "legacy explicit shape" would drop the dynamic
+        # Codex binding and keep stale fallback groups.
+        codex_members = _codex_plans_members(codex_source)
+
+    for raw_name, declaration, embedded, go_name in records:
+        if not embedded:
+            if not go_name or go_name[0].islower():
+                continue
+            tag = _catalog_json_tag(raw_name, declaration, "staticModelsJSON")
+            if tag is None:
+                continue
+            add(tag, is_codex=bool(codex_members and go_name in codex_members))
+            continue
+        embedded_type = declaration.strip().lstrip("*").strip()
+        base = embedded_type.split("[", 1)[0].strip().lstrip("*").strip()
+        qualifier, _, name = base.rpartition(".")
+        if name != "CodexPlans" or qualifier not in ("", "modelcatalog"):
+            raise ContractError(
+                "无法证明 staticModelsJSON 的内嵌模型目录来源: " + declaration
+            )
+        if raw_name is not None:
+            raise ContractError(
+                "内嵌的 CodexPlans 不支持额外 json 标签: " + declaration
+            )
+        if not codex_source:
+            raise ContractError(
+                "模型目录缺少来源：staticModelsJSON 嵌入了 CodexPlans，"
+                "但未取得 sdk/cliproxy/modelcatalog/codex.go"
+            )
+        if codex_members is None:
+            # has_embedded_codex is true, so this only occurs if the source
+            # appeared empty while being checked above.
+            codex_members = _codex_plans_members(codex_source)
+        for tag in codex_members.values():
+            add(tag, is_codex=True)
+    if not groups:
+        raise ContractError("staticModelsJSON 没有可用的模型目录 JSON 标签")
+    if has_embedded_codex and not codex_groups:
+        raise ContractError("staticModelsJSON 的内嵌 CodexPlans 没有可绑定标签")
+    if codex_members is not None and not has_embedded_codex and not codex_groups:
+        raise ContractError(
+            "staticModelsJSON 的显式字段无法与 CodexPlans 字段名动态绑定"
+        )
+    return groups, codex_groups
+
+
 def _typescript_field_lists(text: str) -> dict[str, list[str]]:
     arrays = {m.group(1): m.group(2) for m in re.finditer(
         r'(?:export\s+)?const\s+(\w+)\s*=\s*\[(.*?)\]\s*as\s+const\s*;', text, re.S)}
@@ -1783,15 +2034,38 @@ def parse_contracts(files: dict[str, str], previous: dict[str, str] | None = Non
     md = files.get("model_definitions", "")
     if md:
         # models.json 的分组名。权威定义在 internal/registry/model_definitions.go 的
-        # staticModelsJSON struct —— CPA 自己按这些 json tag 反序列化 models.json，
-        # 所以这是分组名的唯一真相来源，不该在工具里硬编码。
-        m = re.search(r"type staticModelsJSON struct \{(.*?)\n\}", md, re.S)
-        if m:
-            groups = re.findall(r'json:"([a-z0-9-]+)"', m.group(1))
-            if groups:
-                c["catalog_groups"] = groups
+        # staticModelsJSON struct —— CPA 自己按这些 json tag 反序列化 models.json。
+        # 最新上游把 Codex 分组的字段/标签放在 sdk/cliproxy/modelcatalog/codex.go 的
+        # 泛型 CodexPlans 里，再由 staticModelsJSON 嵌入；两种形状都按源码合并。
+        # 未知嵌入或缺少 CodexPlans 来源会抛 ContractError，不能只留下其它 provider。
+        resolved = _catalog_groups_from_sources(files)
+        if resolved:
+            groups, codex_groups = resolved
+            c["catalog_groups"] = groups
+            if codex_groups:
+                # Downstream binds CODEX_GROUPS to this resolved CodexPlans tag
+                # set; it must not infer membership from a codex-* prefix.
+                c["codex_plan_groups"] = codex_groups
         if "catalog_groups" not in c:
-            unread("model_definitions", "模型目录的分组名（staticModelsJSON 的 json 标签）", take("catalog_groups"))
+            def carry_catalog(old: dict[str, Any], text: str) -> tuple[bool, bool]:
+                if not old.get("catalog_groups"):
+                    return False, True
+                c["catalog_groups"] = old["catalog_groups"]
+                if old.get("codex_plan_groups"):
+                    c["codex_plan_groups"] = old["codex_plan_groups"]
+                else:
+                    old_files = {alias: files[alias]
+                                 for alias in _CODEX_PLANS_SOURCE_ALIASES
+                                 if isinstance(files.get(alias), str)}
+                    old_files["model_definitions"] = text
+                    try:
+                        old_resolved = _catalog_groups_from_sources(old_files)
+                    except ContractError:
+                        old_resolved = None
+                    if old_resolved and old_resolved[1]:
+                        c["codex_plan_groups"] = old_resolved[1]
+                return True, False
+            unread("model_definitions", _CATALOG_GROUPS_LABEL, carry_catalog)
 
     gx = files.get("gemini_executor", "")
     if gx:
