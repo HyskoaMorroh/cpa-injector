@@ -6969,6 +6969,30 @@ class PriorityTab(ttk.Frame):
     def _read(self):
         return yaml.safe_load(Path(config_path()).read_text(encoding="utf-8")) or {}
 
+    @staticmethod
+    def _host_summary(doc, section):
+        """{host: {"priority": ..., "keys": n}} for legacy and V8 configs."""
+        if core.is_v8_document(doc):
+            return core.v8_priority_hosts(doc).get(section) or {}
+        groups = {}
+        for entry in doc.get(section) or []:
+            if not isinstance(entry, dict):
+                continue
+            base = entry.get("base-url") or ""
+            try:
+                host = core.host_of(core.normalize_base_url(base, section))
+            except Exception:
+                host = ""
+            if not host:
+                continue
+            keys = entry.get("api-key-entries") or []
+            count = len(keys) if isinstance(keys, list) else (1 if entry.get("api-key") else 0)
+            rec = groups.setdefault(host, {"priority": entry.get("priority"), "keys": 0})
+            rec["keys"] += count
+            if rec["priority"] is None:
+                rec["priority"] = entry.get("priority")
+        return groups
+
     def _load(self):
         try:
             doc = self._read()
@@ -6977,23 +7001,7 @@ class PriorityTab(ttk.Frame):
             return
         self.orders.clear()
         for _label, section in self.TYPES:
-            groups = {}
-            for entry in doc.get(section) or []:
-                if not isinstance(entry, dict):
-                    continue
-                base = entry.get("base-url") or ""
-                try:
-                    host = core.host_of(core.normalize_base_url(base, section))
-                except Exception:
-                    host = ""
-                if not host:
-                    continue
-                keys = entry.get("api-key-entries") or []
-                count = len(keys) if isinstance(keys, list) else (1 if entry.get("api-key") else 0)
-                rec = groups.setdefault(host, {"priority": entry.get("priority"), "keys": 0})
-                rec["keys"] += count
-                if rec["priority"] is None:
-                    rec["priority"] = entry.get("priority")
+            groups = self._host_summary(doc, section)
             ordered = sorted(groups.items(), key=lambda item: (
                 -(item[1]["priority"] if isinstance(item[1]["priority"], int) else -10**9),
                 item[0]))
@@ -7005,21 +7013,10 @@ class PriorityTab(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         order = self.orders.get(section) or []
         doc = self._read()
-        groups = {}
-        for entry in doc.get(section) or []:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                host = core.host_of(core.normalize_base_url(entry.get("base-url") or "", section))
-            except Exception:
-                host = ""
-            if host:
-                groups.setdefault(host, []).append(entry)
+        groups = self._host_summary(doc, section)
         total = len(order)
         for rank, host in enumerate(order, 1):
-            entries = groups.get(host, [])
-            keys = sum(len(e.get("api-key-entries") or []) if isinstance(e.get("api-key-entries"), list)
-                       else (1 if e.get("api-key") else 0) for e in entries)
+            keys = (groups.get(host) or {}).get("keys", 0)
             sub = 2 + (rank - 1) * 6
             cpa = 2 + (total - rank) * 6
             self.tree.insert("", "end", iid=host, values=(host, keys, rank, sub, cpa))

@@ -8970,6 +8970,306 @@ def _check_existing_site_priorities(document: dict) -> None:
             raise InjectorError(f"{section}/{host}: 同站 priority 不一致 {sorted(values)}，请统一后重试")
 
 
+# The four provider families exposed by the GUI priority tab.  Other official
+# V8 families (vertex/interactions/xai/meta) are left untouched by this pass.
+V8_PRIORITY_PROVIDERS = {
+    SECTION_CLAUDE: "claude",
+    SECTION_CODEX: "codex",
+    SECTION_GEMINI: "gemini",
+    SECTION_OPENAI: "openai-compatibility",
+}
+
+
+def is_v8_document(document: Any) -> bool:
+    """Return whether an already-loaded YAML document uses the V8 layout."""
+    return isinstance(document, dict) and (
+        document.get("config-version") == 8
+        or isinstance(document.get("api-keys"), dict)
+    )
+
+
+def _priority_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def v8_priority_hosts(document: dict) -> dict[str, dict[str, dict]]:
+    """Summarize V8 provider groups by host for display and validation.
+
+    CPA's ExpandV8Groups copies allowed group defaults (including priority)
+    into every key, then applies non-null per-key overrides.  For
+    openai-compatibility the provider group itself carries the priority; its
+    keys have no priority field.  A missing priority means Go's zero default,
+    but the legacy priority tools have always treated it as "no explicit
+    value", which is what the ordering here preserves.
+    """
+    summary: dict[str, dict[str, dict]] = {}
+    providers = document.get("api-keys") if isinstance(document, dict) else None
+    if not isinstance(providers, dict):
+        return summary
+    for section, provider in V8_PRIORITY_PROVIDERS.items():
+        groups = providers.get(provider)
+        if not isinstance(groups, list):
+            continue
+        hosts: dict[str, dict] = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            base = group.get("base-url")
+            if not isinstance(base, str) or not base.strip():
+                continue
+            try:
+                host = host_of(normalize_base_url(base, section))
+            except Exception:
+                continue
+            if not host:
+                continue
+            keys = group.get("keys")
+            keys = keys if isinstance(keys, list) else []
+            group_priority = _priority_int(group.get("priority"))
+            effective: set[int] = set()
+            if provider == "openai-compatibility":
+                if group_priority is not None:
+                    effective.add(group_priority)
+            else:
+                for key in keys:
+                    key_priority = _priority_int(key.get("priority")) if isinstance(key, dict) else None
+                    value = key_priority if key_priority is not None else group_priority
+                    if value is not None:
+                        effective.add(value)
+                if not keys and group_priority is not None:
+                    effective.add(group_priority)
+            rec = hosts.setdefault(host, {"priorities": set(), "keys": 0})
+            rec["priorities"].update(effective)
+            rec["keys"] += len(keys)
+        summary[section] = {
+            host: {"priority": max(rec["priorities"]) if rec["priorities"] else None,
+                   "priorities": sorted(rec["priorities"]), "keys": rec["keys"]}
+            for host, rec in hosts.items()
+        }
+    return summary
+
+
+def normalize_v8_priorities_in_lines(
+    lines: list[str],
+    order_by_section: dict[str, list[str]] | None = None,
+) -> tuple[list[str], list[dict]]:
+    """Rewrite V8 group priorities in place without reformatting the file.
+
+    A V8 priority lives on the credential group (keys may override it).  The
+    legacy normalizer cannot see those groups, so this adapter uses YAML node
+    marks to replace only the affected scalar lines.  Hosts are ranked with
+    the same policy and ordering rules as the legacy implementation; every
+    group and every explicit key override of a host receives the new number.
+    """
+    import priority_policy
+    import yaml
+
+    out = list(lines)
+    text = "\n".join(out)
+    try:
+        root = yaml.compose(text)
+    except yaml.YAMLError:
+        raise InjectorError("V8 配置解析失败，无法规范化优先级") from None
+    if not isinstance(root, yaml.MappingNode):
+        raise InjectorError("V8 配置根节点必须是映射")
+    api_node = next((value for key, value in root.value
+                     if isinstance(key, yaml.ScalarNode) and key.value == "api-keys"), None)
+    if not isinstance(api_node, yaml.MappingNode):
+        return out, []
+
+    line_edits: dict[int, list[tuple[int, int, str]]] = {}
+    line_inserts: list[tuple[int, str]] = []
+    report: list[dict] = []
+
+    def read_priority(pair, section, host, where):
+        if pair is None:
+            return None
+        key_node, value_node = pair
+        if not isinstance(value_node, yaml.ScalarNode):
+            raise InjectorError(
+                f"{section} 的 {host} {where} priority 不是标量，无法无损规范化，已保留正式配置")
+        start, end = value_node.start_mark, value_node.end_mark
+        if start.line != end.line or start.line != key_node.start_mark.line:
+            raise InjectorError(
+                f"{section} 的 {host} {where} priority 跨行或使用别名，无法无损规范化，已保留正式配置")
+        if start.line >= len(out) or end.column > len(out[start.line]):
+            raise InjectorError(
+                f"{section} 的 {host} {where} priority 位置无效，已保留正式配置")
+        segment = out[start.line][start.column:end.column]
+        if segment.lstrip().startswith(("&", "*")):
+            raise InjectorError(
+                f"{section} 的 {host} {where} priority 使用锚点或别名，无法无损规范化，已保留正式配置")
+        if value_node.tag == "tag:yaml.org,2002:null":
+            return None
+        if value_node.tag == "tag:yaml.org,2002:int":
+            try:
+                value = yaml.safe_load(value_node.value)
+            except Exception:
+                value = None
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        raise InjectorError(
+            f"{section} 的 {host} {where} priority 不是整数，无法无损规范化，已保留正式配置")
+
+    def schedule_write(pair, new_priority):
+        _key, value_node = pair
+        start, end = value_node.start_mark, value_node.end_mark
+        if value_node.tag == "tag:yaml.org,2002:null" and value_node.value == "":
+            # `priority:` followed by a comment/end-of-line has a zero-width
+            # value mark.  A leading space keeps the colon mapping separator.
+            replacement = " " + str(new_priority)
+            line_edits.setdefault(start.line, []).append(
+                (start.column, start.column, replacement))
+        else:
+            line_edits.setdefault(start.line, []).append(
+                (start.column, end.column, str(new_priority)))
+
+    def ordered_groups(groups, first_index, section):
+        current = sorted(
+            groups.items(),
+            key=lambda item: (
+                -max((value for row in item[1] for value in row["values"]), default=-10**9),
+                first_index[item[0]],
+            ),
+        )
+        wanted = (order_by_section or {}).get(section)
+        if not wanted:
+            return current
+        by_host = {host: (host, rows) for host, rows in current}
+        result = []
+        for host in wanted:
+            if host in by_host and by_host[host] not in result:
+                result.append(by_host[host])
+        result.extend(item for item in current if item not in result)
+        return result
+
+    for section, provider in V8_PRIORITY_PROVIDERS.items():
+        family_node = next((value for key, value in api_node.value
+                            if isinstance(key, yaml.ScalarNode) and key.value == provider), None)
+        if family_node is None:
+            continue
+        if not isinstance(family_node, yaml.SequenceNode):
+            raise InjectorError(
+                f"V8 api-keys.{provider} 必须是列表，无法规范化优先级，已保留正式配置")
+        groups: dict[str, list[dict]] = {}
+        first_index: dict[str, int] = {}
+        for sequence_index, group_node in enumerate(family_node.value):
+            if not isinstance(group_node, yaml.MappingNode):
+                raise InjectorError(
+                    f"V8 api-keys.{provider}[{sequence_index}] 不是映射，无法规范化优先级")
+            fields = {key.value: (key, value) for key, value in group_node.value
+                      if isinstance(key, yaml.ScalarNode)}
+            base_pair = fields.get("base-url")
+            if base_pair is None:
+                continue
+            base_node = base_pair[1]
+            if (not isinstance(base_node, yaml.ScalarNode)
+                    or not isinstance(base_node.value, str) or not base_node.value.strip()):
+                continue
+            try:
+                host = host_of(normalize_base_url(base_node.value, section))
+            except InjectorError:
+                continue
+            if not host:
+                continue
+            keys_pair = fields.get("keys")
+            if keys_pair is None or not isinstance(keys_pair[1], yaml.SequenceNode):
+                raise InjectorError(
+                    f"{section} 的 {host} 分组缺少 keys 列表，无法规范化优先级，已保留正式配置")
+            key_nodes = []
+            for key_index, key_node in enumerate(keys_pair[1].value):
+                if not isinstance(key_node, yaml.MappingNode):
+                    raise InjectorError(
+                        f"{section} 的 {host} 第 {key_index + 1} 把 Key 不是映射，无法规范化优先级")
+                key_nodes.append(key_node)
+            priority_pair = fields.get("priority")
+            group_priority = read_priority(priority_pair, section, host, "组级")
+            key_priority_pairs = []
+            values: list[int] = []
+            if provider == "openai-compatibility":
+                # The official OpenAI-compatible key struct has no priority;
+                # only the provider-group value participates.
+                if group_priority is not None:
+                    values.append(group_priority)
+            else:
+                for key_index, key_node in enumerate(key_nodes):
+                    key_fields = {key.value: (key, value) for key, value in key_node.value
+                                  if isinstance(key, yaml.ScalarNode)}
+                    key_pair = key_fields.get("priority")
+                    key_priority = read_priority(
+                        key_pair, section, host, f"第 {key_index + 1} 把 Key")
+                    if key_pair is not None and key_priority is not None:
+                        key_priority_pairs.append(key_pair)
+                    chosen = key_priority if key_priority is not None else group_priority
+                    if chosen is not None:
+                        values.append(chosen)
+                if not key_nodes and group_priority is not None:
+                    values.append(group_priority)
+            row = {
+                "node": group_node,
+                "base_pair": base_pair,
+                "priority_pair": priority_pair,
+                "key_pairs": key_priority_pairs,
+                "values": values,
+                "keys": len(key_nodes),
+            }
+            groups.setdefault(host, []).append(row)
+            first_index.setdefault(host, sequence_index)
+        ordered = ordered_groups(groups, first_index, section)
+        total = len(ordered)
+        for rank, (host, rows) in enumerate(ordered):
+            new_priority = priority_policy.cpa_priority(rank, total)
+            report.append({
+                "section": section,
+                "host": host,
+                "rank": rank + 1,
+                "old": sorted({value for row in rows for value in row["values"]}),
+                "new": new_priority,
+                "keys": sum(row["keys"] for row in rows),
+            })
+            for row in rows:
+                if row["priority_pair"] is not None:
+                    schedule_write(row["priority_pair"], new_priority)
+                elif row["node"].flow_style:
+                    end = row["node"].end_mark
+                    prefix = ", " if row["node"].value else ""
+                    line_edits.setdefault(end.line, []).append(
+                        (end.column - 1, end.column - 1,
+                         prefix + f"priority: {new_priority}"))
+                else:
+                    # Insert after base-url so the new field sits with the
+                    # group's other scalar defaults, at the same indentation.
+                    insert_at = row["base_pair"][1].end_mark.line + 1
+                    indent = " " * row["base_pair"][0].start_mark.column
+                    line_inserts.append((insert_at, indent + f"priority: {new_priority}"))
+                for pair in row["key_pairs"]:
+                    schedule_write(pair, new_priority)
+
+    for line_index, replacements in line_edits.items():
+        if line_index >= len(out):
+            raise InjectorError("V8 priority 位置越界，已保留正式配置")
+        for start, end, replacement in sorted(set(replacements), reverse=True):
+            current = out[line_index]
+            if start < 0 or end < start or end > len(current):
+                raise InjectorError("V8 priority 位置无效，已保留正式配置")
+            out[line_index] = current[:start] + replacement + current[end:]
+    for line_index, addition in sorted(line_inserts, reverse=True):
+        out.insert(line_index, addition)
+
+    document = yaml.safe_load("\n".join(out)) or {}
+    if not is_v8_document(document):
+        raise InjectorError("V8 priority 规范化后布局异常，已保留正式配置")
+    summary = v8_priority_hosts(document)
+    for section, hosts in summary.items():
+        for host, rec in hosts.items():
+            if len(rec["priorities"]) > 1:
+                raise InjectorError(
+                    f"{section}/{host}: 同站 priority 不一致 {rec['priorities']}，已保留正式配置")
+    return out, report
+
+
 def normalize_priorities_in_lines(lines: list[str], order_by_section: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict]]:
     """Rewrite CPA priorities to the canonical per-type upstream sequence.
 
@@ -8980,6 +9280,12 @@ def normalize_priorities_in_lines(lines: list[str], order_by_section: dict[str, 
     """
     import priority_policy
     import yaml
+    try:
+        document = yaml.safe_load("\n".join(lines)) or {}
+    except yaml.YAMLError:
+        document = {}
+    if is_v8_document(document):
+        return normalize_v8_priorities_in_lines(lines, order_by_section)
     out = list(lines)
     report: list[dict] = []
     sections = (SECTION_CLAUDE, SECTION_CODEX, SECTION_GEMINI)
@@ -9895,11 +10201,11 @@ def apply_plan(
         at = insertion_line_for_host(out, section, host)
         pending.append((at, section, host, accts))
 
-    if add_only:
+    if add_only or not regroup:
         # When a new host falls back to the end of a section and the last
         # existing host also receives a new key, both insertion points tie.
-        # Insert the completely-new host first so the continuation of the
-        # existing host stays adjacent to its original block (no regroup).
+        # In every no-regroup path, insert a new host first so continuation
+        # keys for existing hosts stay adjacent without changing source order.
         existing_hosts = set()
         for section_name in {row[1] for row in pending}:
             try:
