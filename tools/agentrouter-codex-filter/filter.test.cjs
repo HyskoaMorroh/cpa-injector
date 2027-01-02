@@ -777,7 +777,7 @@ test('filter shutdown ends dashboard SSE without consuming the request drain tim
   assert.match(logText, /"event":"stopped"/);
 });
 
-test('live logs follow real request outcomes without printing bodies or credentials', {timeout: 5000}, async t => {
+test('live logs follow real request outcomes without printing bodies or credentials', {timeout: 15000}, async t => {
   const directory = fixture(t), filename = path.join(directory, 'filter.log');
   fs.writeFileSync(filename, JSON.stringify({time: new Date().toISOString(), event: 'request-finished',
     requestId: 999, outcome: 'success', durationMs: 1}) + '\n');
@@ -801,7 +801,10 @@ test('live logs follow real request outcomes without printing bodies or credenti
   let text = '';
   child.stdout.on('data', chunk => { text += chunk; }); child.stderr.resume();
   t.after(async () => { child.kill(); await close(proxy); await close(upstream); });
-  const readyBy = Date.now() + 1500;
+  // The full suite starts several Node processes at once; module loading for
+  // the logs CLI can exceed a 1.5 s startup budget on a loaded runner. Wait
+  // for the prompt instead of treating scheduler delay as missing output.
+  const readyBy = Date.now() + 5000;
   while (!text.includes('仅显示本窗口打开后的新日志') && Date.now() < readyBy) await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(text, /仅显示本窗口打开后的新日志/);
   await call(origin, '/responses', {body: JSON.stringify({stream: true, input: 'do_not_log_body'}),

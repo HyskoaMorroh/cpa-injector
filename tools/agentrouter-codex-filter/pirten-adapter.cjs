@@ -7,11 +7,11 @@ const vm = require('node:vm');
 const NAME = 'magpie-pirten-turn-guard';
 const HANDOFF_ADVICE_SOURCE = String.raw`(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)`;
 const CALL_LIMIT_MESSAGE = new RegExp(
-  String.raw`(?:累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(\d+)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(\d+)\s*轮|当前会话已达\s*(\d+)\s*次)\s*上限\s*[，,。.]?\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?` +
+  String.raw`(?:累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(\d+)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(\d+)\s*轮|当前会话已达到?\s*(\d+)\s*次(?:调用)?)\s*上限\s*[，,。.]?\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?` +
   HANDOFF_ADVICE_SOURCE
 );
 const NEAR_CONTEXT_MESSAGE = new RegExp(
-  String.raw`(?:当前会话)?(?:输入)?上下文\s*(?:已接近|已达到?|达到)\s*(\d+)\s*([KM])\s*上限\s*[，,。.]?\s*` +
+  String.raw`(?:当前会话)?(?:输入)?上下文\s*(?:已接近|已达到或接近|已达到?|达到)\s*(\d+)\s*([KM])\s*上限\s*[，,。.]?\s*` +
   HANDOFF_ADVICE_SOURCE,
   'i'
 );
@@ -21,15 +21,22 @@ function contextThresholds(text, name) {
   }
   // Read threshold atoms only, including grouped alternatives such as
   // (?:(?:250|400)\s*K|1\s*M). Never compile or run the downloaded regex.
+  // Only a sequence of positive decimal alternatives may precede a unit.
+  // Flatten a single noncapturing numeric group, retaining the declared K/M.
+  const grouped = String(text).replace(/\(\?:([1-9]\d{0,5}(?:\|[1-9]\d{0,5}){1,15})\)\\s\*([KM])/g,
+    (_, values, unit) => values.split('|').map(value=>value+'\\s*'+unit).join('|'));
+  if (grouped.endsWith('上限') && !/^(?:\(\?:输入\)\?)?上下文\(\?:已接近\|(?:已达到或接近\|)?已达到\?\|达到\)\\s\*\(\?:[1-9]\d{0,5}\\s\*[KM](?:\|[1-9]\d{0,5}\\s\*[KM]){0,15}\)\\s\*上限$/.test(grouped)) {
+    throw new Error('incompatible Pirten context boundary');
+  }
   const atom = /\(?([0-9]+(?:\|[0-9]+)*)\)?\\s\*([KM])/g;
   const literals = [];
-  for (const match of String(text).matchAll(atom)) {
+  for (const match of grouped.matchAll(atom)) {
     for (const amount of match[1].split('|')) {
       literals.push([amount, match[2]]);
     }
   }
   if (!literals.length || literals.length > 16 ||
-      /\d/.test(String(text).replace(atom, ''))) {
+      /\d/.test(grouped.replace(atom, ''))) {
     throw new Error('incompatible Pirten context boundary');
   }
   const thresholds = [];
@@ -49,8 +56,26 @@ function contextThresholds(text, name) {
   return thresholds;
 }
 function extractSignals(source, version = '') {
+  // Strip comments without importing the source. Only complete top-level
+  // declarations survive. Neither an inert template nor a partial expression
+  // can stand in for a live policy when the reference changes.
+  const raw = source;
+  try { source = require('node:module').stripTypeScriptTypes(source,{mode:'transform'}); }
+  catch { throw new Error('incompatible Pirten source syntax'); }
+  const declarations = ['sessionLimit','contextLimit','contextLimitError','callLimitError','handoffAdvice'];
+  for (const name of declarations) {
+    const names = [...source.matchAll(new RegExp('^const '+name+' = ', 'gm'))];
+    if (names.length > 1) throw new Error('ambiguous Pirten signal ' + name);
+    if (!names.length) continue;
+    const start = names[0].index;
+    // A syntax error at the declaration distinguishes code from template text.
+    let rejected = false;
+    try { require('node:module').stripTypeScriptTypes(source.slice(0,start)+'const = ;'+source.slice(start),{mode:'transform'}); }
+    catch { rejected = true; }
+    if (!rejected) throw new Error('inert Pirten signal ' + name);
+  }
   const pattern = name => {
-    const matches = [...source.matchAll(new RegExp('^const '+name+' = /(.+)/i?\\s*$','gm'))];
+    const matches = [...source.matchAll(new RegExp('^const '+name+' = /(.+)/i?;[ \\t]*\\r?$','gm'))];
     if (matches.length > 1) throw new Error('ambiguous Pirten signal ' + name);
     return matches.length === 1 ? matches[0][1] : null;
   };
@@ -71,8 +96,8 @@ function extractSignals(source, version = '') {
   // the downloaded expressions here.
   const baseThresholds = contextBase ? contextThresholds(contextBase, 'contextLimitError') : null;
   const dynamicContext = !context && !!baseThresholds && handoffAdvice &&
-    [...source.matchAll(/^const contextLimitError\s*=\s*new RegExp\(contextLimit\.source\s*\+\s*\/\[，,。\.\]\\s\*\/\.source\s*\+\s*handoffAdvice\.source,\s*['"]i['"]\)\s*$/gm)].length === 1 &&
-    /^const callLimitError\s*=\s*new RegExp\(sessionLimit\.source\s*\+/m.test(source);
+    [...source.matchAll(/^const contextLimitError\s*=\s*new RegExp\(contextLimit\.source\s*\+\s*\/\[，,。\.\]\\s\*\/\.source\s*\+\s*handoffAdvice\.source,\s*['"]i['"]\);[ \t]*$/gm)].length === 1 &&
+    /^const callLimitError = new RegExp\(sessionLimit\.source \+ (?:\/[^\/\r\n]+\/\.source \+ )?handoffAdvice\.source\);$/m.test(source);
   if (dynamicContext && (!handoffAdvice.includes('新开') || !handoffAdvice.includes('会话') || !handoffAdvice.includes('继续'))) {
     throw new Error('incompatible Pirten handoff advice');
   }
@@ -80,6 +105,15 @@ function extractSignals(source, version = '') {
     // Pirten 1.14+ builds callLimitError from sessionLimit.source instead of a
     // literal regex. Extract only bounded numeric alternations from that
     // source; never execute the downloaded expression.
+    const units = {次:new Set(),轮:new Set()};
+    const byUnit = /\(\?:([1-9]\d{0,5}(?:\|[1-9]\d{0,5}){1,31})\)(?:\\s\*)?([次轮])/g;
+    if (/\d/.test(session.replace(byUnit,''))) throw new Error('incompatible Pirten session limit');
+    for (const group of session.matchAll(byUnit)) {
+      const values=group[1].split('|');
+      if (new Set(values).size!==values.length) throw new Error('ambiguous Pirten session limit');
+      for (const value of values) units[group[2]].add(Number(value));
+    }
+    if (!units.次.size || !units.轮.size) throw new Error('missing Pirten session unit');
     const limits = new Set();
     for (const group of session.matchAll(/\(\?:(\d+(?:\|\d+)+)\)/g)) {
       for (const value of group[1].split('|')) {
@@ -99,6 +133,11 @@ function extractSignals(source, version = '') {
     const parsed = [...limits].sort((left, right) => left - right);
     const signal = {calls: Math.max(...parsed), limits: parsed, nearK: Math.min(...near.map(entry => entry.nearK)),
       fallback: false, syntax: 'session-limit-v2'};
+    if (session.includes('次(?:调用)?')) {
+      signal.callLimits=[...units.次].sort((left,right)=>left-right);
+      signal.turnLimits=[...units.轮].sort((left,right)=>left-right);
+      signal.calls=Math.max(...signal.callLimits);
+    }
     if (near.length > 1) {
       signal.nearKs = near.map(entry => entry.nearK);
       signal.nearThresholds = near;
@@ -111,7 +150,7 @@ function extractSignals(source, version = '') {
     // and 250K warning messages; a changed boundary fails closed (not learned).
     const match = /^(\d+)\.(\d+)\./.exec(String(version || ''));
     const compatibleVersion = match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 10));
-    if (calls || context || !compatibleVersion) {
+    if (calls || context || !compatibleVersion || /\b(?:callLimitError|contextLimitError|sessionLimit|contextLimit)\b/.test(raw)) {
       throw new Error('missing Pirten signal ' + (!calls ? 'callLimitError' : 'contextLimitError'));
     }
     return {calls: 100, nearK: 250, fallback: true};
@@ -133,7 +172,8 @@ function recognizeSignal(message, signals) {
   const allowed = Array.isArray(signals.limits) && signals.limits.length
     ? signals.limits : (Number.isSafeInteger(signals.calls) ? [signals.calls] : []);
   const value = call ? Number(call[1] || call[2] || call[3]) : null;
-  if (call && allowed.includes(value)) return {code:'session_turn_limit_exceeded',kind:'contextLimit',hardTurnLimit:value};
+  const unitLimits = call?.[2] ? signals.turnLimits : signals.callLimits;
+  if (call && allowed.includes(value) && (!unitLimits || unitLimits.includes(value))) return {code:'session_turn_limit_exceeded',kind:'contextLimit',hardTurnLimit:value};
   const allowedNear = Array.isArray(signals.nearKs) && signals.nearKs.length
     ? signals.nearKs : (Number.isSafeInteger(signals.nearK) ? [signals.nearK] : []);
   const near = NEAR_CONTEXT_MESSAGE.exec(message);
@@ -172,9 +212,9 @@ function validatePirten(root) {
   const signals = extractSignals(handoff, meta.version);
   const limits = Array.isArray(signals.limits) && signals.limits.length ? signals.limits : [signals.calls];
   for (const limit of limits) {
-    if (!recognizeSignal('本会话累计调用已达 '+limit+' 次上限，请新开会话继续',signals) ||
-        !recognizeSignal('当前会话已达 '+limit+' 轮上限，请新开会话继续',signals)) throw new Error('Pirten signal mismatch');
-    if (signals.syntax === 'session-limit-v2' &&
+    if (Boolean(recognizeSignal('本会话累计调用已达 '+limit+' 次上限，请新开会话继续',signals)) !== (signals.callLimits || limits).includes(limit) ||
+        Boolean(recognizeSignal('当前会话已达 '+limit+' 轮上限，请新开会话继续',signals)) !== (signals.turnLimits || limits).includes(limit)) throw new Error('Pirten signal mismatch');
+    if (signals.syntax === 'session-limit-v2' && (signals.callLimits || limits).includes(limit) &&
         !recognizeSignal('本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续',signals)) {
       throw new Error('Pirten signal mismatch');
     }

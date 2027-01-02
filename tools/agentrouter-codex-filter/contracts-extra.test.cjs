@@ -66,10 +66,12 @@ test('Pirten counts require an actual rejection, approximate context never becom
   assert.equal(recognizeSignal(text,unsupported),null);
   if(signals.limits){
     for(const limit of signals.limits){
-      assert.equal(recognizeSignal('本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续',signals)?.hardTurnLimit,limit);
-      assert.equal(recognizeSignal('当前会话已达 '+limit+' 轮上限，请新开会话继续。',signals)?.hardTurnLimit,limit);
-      assert.equal(errorDiagnostic({error:{message:'当前会话已达 '+limit+' 轮上限，请新开会话继续。'}}).code,'session_turn_limit_exceeded');
-      assert.equal(errorDiagnostic({error:{message:'本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续'}}).hardTurnLimit,limit);
+      const callLimit=(signals.callLimits || signals.limits).includes(limit) ? limit : undefined;
+      const turnLimit=(signals.turnLimits || signals.limits).includes(limit) ? limit : undefined;
+      assert.equal(recognizeSignal('本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续',signals)?.hardTurnLimit,callLimit);
+      assert.equal(recognizeSignal('当前会话已达 '+limit+' 轮上限，请新开会话继续。',signals)?.hardTurnLimit,turnLimit);
+      if (turnLimit) assert.equal(errorDiagnostic({error:{message:'当前会话已达 '+limit+' 轮上限，请新开会话继续。'}}).code,'session_turn_limit_exceeded');
+      if (callLimit) assert.equal(errorDiagnostic({error:{message:'本会话累计调用已达 '+limit+' 次上限，跨日不清零，重发也可能计次。请新开会话继续'}}).hardTurnLimit,limit);
     }
   }
   assert.equal(errorDiagnostic({error:{message:'quota '+text}}).hardTurnLimit,undefined);
