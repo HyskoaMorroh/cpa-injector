@@ -470,6 +470,50 @@ def config_path():
     return os.path.join(core.program_dir(), "config.yaml")
 
 
+def config_is_v8(path=None):
+    """Return whether the on-disk config uses the official V8 layout (read-only)."""
+    target = path or config_path()
+    try:
+        with open(target, "r", encoding="utf-8-sig") as handle:
+            text = handle.read()
+        module = core._sibling_module("cli_proxy_v8")
+        return bool(module and module.is_v8_text(text))
+    except (OSError, UnicodeError, core.InjectorError):
+        return False
+    except Exception:  # noqa: BLE001 - GUI detection must not break startup
+        return False
+
+
+# CLIProxyAPI v8.2.1 v8KeyFamilies.  The GUI only needs this mapping for
+# read-only display and health checks; the generator/exporter still validates
+# the full official table before touching a file.
+_V8_PROVIDER_SECTIONS = {
+    "gemini": "gemini-api-key",
+    "interactions": "interactions-api-key",
+    "vertex": "vertex-api-key",
+    "codex": "codex-api-key",
+    "claude": "claude-api-key",
+    "xai": "xai-api-key",
+    "meta": "meta-api-key",
+    "openai-compatibility": "openai-compatibility",
+}
+
+
+def output_config_name(*, official, v8_export, input_v8, add_only=False):
+    """Mirror the generator's automatic legacy/V8 output naming.
+
+    ``--output-format auto`` preserves a V8 input layout for an official target
+    even when the V8 checkbox is off.  The GUI must show and remember the same
+    file the CLI actually writes.
+    """
+    use_v8 = bool(official and (v8_export or input_v8))
+    if add_only:
+        return "config.official.add-only.v8.yaml" if use_v8 else "config.official.add-only.yaml"
+    if official:
+        return "config.official.v8.yaml" if use_v8 else "config.official.yaml"
+    return "config.new.yaml"
+
+
 def _text_lines(path):
     """按行读文本（去掉行尾换行符，文件头的 BOM 不算内容）。文件不存在返回 []。"""
     if not os.path.isfile(path):
@@ -1810,6 +1854,49 @@ def load_config_hosts(path):
                 "proxy_url": entry.get("proxy-url") or "",
                 "models": models,
             })
+
+    # Official CLIProxyAPI V8 keeps API-key providers in api-keys.<family>
+    # groups.  Reading that layout here feeds the same host/model/property
+    # snapshot used by the account/site tabs, the generation preview and the
+    # read-only health check.  The generator itself still performs the strict
+    # versioned conversion; this is display data, never a write path.
+    api_keys = doc.get("api-keys")
+    if isinstance(api_keys, dict):
+        for provider, groups in api_keys.items():
+            section = _V8_PROVIDER_SECTIONS.get(str(provider))
+            if section is None or not isinstance(groups, list):
+                continue
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                keys = group.get("keys")
+                if not isinstance(keys, list):
+                    continue
+                host = host_of(group.get("base-url"))
+                if not host:
+                    continue
+                if provider == "openai-compatibility":
+                    for key in keys:
+                        if not isinstance(key, dict):
+                            continue
+                        entry = copy.deepcopy(group)
+                        entry.pop("keys", None)
+                        entry["api-key-entries"] = [copy.deepcopy(key)]
+                        put(host, section, entry)
+                    continue
+                shared = copy.deepcopy(group)
+                shared.pop("keys", None)
+                shared.pop("name", None)
+                for key in keys:
+                    if not isinstance(key, dict):
+                        continue
+                    entry = copy.deepcopy(shared)
+                    for field, value in key.items():
+                        if value is not None:
+                            entry[field] = copy.deepcopy(value)
+                    if "api-key" not in entry and "api_key" in entry:
+                        entry["api-key"] = entry.pop("api_key")
+                    put(host, section, entry)
 
     for sec in core.FLAT_KEY_SECTIONS:
         for e in (doc.get(sec) or []):
@@ -5162,9 +5249,12 @@ class GenerateTab(ttk.Frame):
 
         ttk.Label(self, text="生成配置", font=FONT_TITLE).pack(anchor="w")
         ttk.Label(self,
-                  text="点下面的按钮，工具会读上面的账号和模型，算出配置。\n"
-                       "默认写到 out\\config.new.yaml，源文件 config.yaml 不动。\n"
-                       "“只新增上游”是独立模式：只补原配置没有的上游，旧条目原文保留，另写 out\\config.official.add-only.yaml。",
+                  text=("点下面的按钮，工具会读上面的账号和模型，算出配置。\n"
+                        "默认写到 out\\config.new.yaml，源文件 config.yaml 不动；"
+                        "官方服务器为 out\\config.official.yaml，"
+                        "V8 输入或勾选 V8 时为 out\\config.official.v8.yaml。\n"
+                        "“只新增上游”是独立模式：只补原配置没有的上游，旧条目原文保留，"
+                        "另写 out\\config.official.add-only.yaml（V8 为 out\\config.official.add-only.v8.yaml）。"),
                   font=FONT_SMALL, foreground="#555", justify="left").pack(anchor="w", pady=(2, 8))
 
         opt = ttk.LabelFrame(self, text="选项", padding=8)
@@ -5182,12 +5272,14 @@ class GenerateTab(ttk.Frame):
                         variable=self.official_var,
                         command=self._toggle_policy).pack(anchor="w")
         ttk.Label(opt, text="勾选后不写 native-* 等本机专用字段，自动补齐首字前心跳、会话粘性、"
-                            "冷却持久化，输出 out\\config.official.yaml。",
+                            "冷却持久化，输出 out\\config.official.yaml；"
+                            "V8 输入或勾选 V8 时输出 out\\config.official.v8.yaml。",
                   font=FONT_SMALL, foreground="#666").pack(anchor="w", padx=(20, 0))
-        self.v8_export_var = tk.BooleanVar(value=False)
+        self.v8_export_var = tk.BooleanVar(value=config_is_v8())
         self.v8_export_check = ttk.Checkbutton(
             opt, text="输出 CLIProxyAPI 最新 V8 配置布局（联网读取官方发布转换规则）",
             variable=self.v8_export_var,
+            command=self._refresh_output_hint,
         )
         self.v8_export_check.pack(anchor="w", padx=(20, 0), pady=(2, 0))
 
@@ -5261,8 +5353,10 @@ class GenerateTab(ttk.Frame):
         self.out_var = tk.StringVar(value="")
         self.out_entry = ttk.Entry(op, textvariable=self.out_var, width=48, font=FONT)
         self.out_entry.pack(side="left", padx=(0, 6))
-        ttk.Label(op, text="留空 = out\\config.new.yaml（服务器配置为 out\\config.official.yaml）",
+        self.out_hint_var = tk.StringVar(value="")
+        ttk.Label(op, textvariable=self.out_hint_var,
                   font=FONT_SMALL, foreground="#666").pack(side="left")
+        self._refresh_output_hint()
 
         # --- 高级（默认折叠）---
         self.adv_open = tk.BooleanVar(value=False)
@@ -5491,6 +5585,25 @@ class GenerateTab(ttk.Frame):
     def _toggle_inplace(self):
         self.out_entry.configure(
             state="disabled" if self.inplace_var.get() else "normal")
+        self._refresh_output_hint()
+
+    def _refresh_output_hint(self):
+        """Show the filename the CLI will actually write for the current options."""
+        hint = getattr(self, "out_hint_var", None)
+        if hint is None:
+            return
+        if self.inplace_var.get():
+            if self.official_var.get() and (self.v8_export_var.get() or config_is_v8()):
+                hint.set("V8 输出必须写到独立文件，不能直接改写 config.yaml")
+            else:
+                hint.set("将直接改写 config.yaml（会先备份）")
+            return
+        name = output_config_name(
+            official=self.official_var.get(),
+            v8_export=self.v8_export_var.get(),
+            input_v8=config_is_v8(),
+        )
+        hint.set("留空 = " + os.path.join("out", name))
 
     def _toggle_policy(self):
         """服务器策略控件只在“生成服务器配置”勾选时可改；跳过全部策略时其余项置灰。"""
@@ -5500,6 +5613,7 @@ class GenerateTab(ttk.Frame):
         editable = official and not self.no_policy_var.get()
         for widget in self._policy_widgets:
             widget.state(["!disabled"] if editable else ["disabled"])
+        self._refresh_output_hint()
 
     def _policy_inputs_valid(self) -> bool:
         """生成前校验服务器策略输入；写错时在界面提示，不把坏参数交给生成器。"""
@@ -5521,6 +5635,17 @@ class GenerateTab(ttk.Frame):
                 messagebox.showwarning("格式不对", "冷却下限要填 0 或正整数（秒）。", parent=self)
                 return False
         return True
+
+    def _prepare_layout_choice(self, cfg):
+        """Keep the V8 checkbox truthful when the source config is V8."""
+        input_v8 = config_is_v8(cfg)
+        if input_v8 and self.official_var.get() and not self.v8_export_var.get():
+            # The CLI preserves a V8 input layout for official targets under
+            # --output-format auto. Keep the checkbox, output hint and finish
+            # path aligned with the file that will really be written.
+            self.v8_export_var.set(True)
+            self._refresh_output_hint()
+        return input_v8
 
     def _inventory_controls(self, parent):
         self.reference_directory = tk.StringVar(self, value=str(checkin_bridge.catalog_root()))
@@ -6463,6 +6588,16 @@ class GenerateTab(ttk.Frame):
         acc = accounts_path()
         st = sites_path()
         cfg = config_path()
+        input_v8 = self._prepare_layout_choice(cfg)
+        if self.inplace_var.get() and self.official_var.get() and (self.v8_export_var.get() or input_v8):
+            messagebox.showerror(
+                "不能直接改写",
+                "当前配置按 CLIProxyAPI V8 布局输出；V8 输出必须写到独立文件，"
+                "不能就地覆盖 config.yaml。请取消「直接改写 config.yaml」，"
+                "使用 out 目录或指定输出路径。",
+                parent=self,
+            )
+            return
 
         for var, name in ((self.codex_pri_var, "Codex 档位"),
                           (self.claude_pri_var, "Claude 档位")):
@@ -6546,13 +6681,15 @@ class GenerateTab(ttk.Frame):
         self._job_started = time.time()
         out_path = self.out_var.get().strip()
         if not out_path:
-            if add_only:
-                out_path = os.path.join(core.program_dir(), "out",
-                                        "config.official.add-only.v8.yaml"
-                                        if self.v8_export_var.get() else "config.official.add-only.yaml")
+            if self.inplace_var.get() and not add_only:
+                out_path = cfg
             else:
                 out_path = os.path.join(core.program_dir(), "out",
-                                        "config.official.yaml" if self.official_var.get() else "config.new.yaml")
+                                        output_config_name(
+                                            official=self.official_var.get(),
+                                            v8_export=self.v8_export_var.get(),
+                                            input_v8=config_is_v8(cfg),
+                                            add_only=add_only))
         self._job_output = out_path
         self._job_add_only = add_only
         self._q: queue.Queue = queue.Queue()
@@ -6713,7 +6850,9 @@ class GenerateTab(ttk.Frame):
                         target = match.group(1).strip()
                         break
             target = target or os.path.join(
-                core.program_dir(), "out", "config.official.add-only.yaml")
+                core.program_dir(), "out",
+                output_config_name(official=True, v8_export=self.v8_export_var.get(),
+                                   input_v8=config_is_v8(), add_only=True))
             messagebox.showinfo(
                 "完成",
                 "已生成只新增上游的完整配置：\n%s\n\n"
@@ -6734,9 +6873,10 @@ class GenerateTab(ttk.Frame):
         target = (self._cur_cfg if self.inplace_var.get()
                   else (self.out_var.get().strip()
                         or os.path.join(core.program_dir(), "out",
-                                        "config.official.v8.yaml" if self.official_var.get() and self.v8_export_var.get()
-                                        else "config.official.yaml" if self.official_var.get()
-                                        else "config.new.yaml")))
+                                        output_config_name(
+                                            official=self.official_var.get(),
+                                            v8_export=self.v8_export_var.get(),
+                                            input_v8=config_is_v8(self._cur_cfg)))))
         # 把计数带进提示 —— 原先数字只在下方日志里，用户看弹窗不知道改了多少
         stats = []
         for pat, label in (("新增条目 ", "新增"), ("更新既有条目 ", "更新"),
