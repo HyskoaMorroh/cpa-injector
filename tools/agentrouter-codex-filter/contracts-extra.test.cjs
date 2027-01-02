@@ -867,3 +867,30 @@ test('Pirten grouped context sizes and distinct turn and call units follow decla
     source.replace('contextLimit.source','other.source'), '/*\n'+source+'\n*/', 'const decoy='+String.fromCharCode(96)+'\n'+source+'\n'+String.fromCharCode(96)])
   assert.throws(()=>extractSignals(variant),/Pirten/);
 });
+
+
+test('Pirten 1.18.1 capturing call limits keep distinct turn and call units',()=>{
+ const {extractSignals,recognizeSignal}=require('./pirten-adapter.cjs');
+ const source=[
+  'const sessionLimit = /(?:(?:累计调用(?:次数)?\\s*(?:已达到?|达到)?|当前会话已达到?)\\s*(95|100|140)\\s*次(?:调用)?|(?:本|当前|单)会话\\s*(?:助手轮数)?\\s*(?:已达到?|达到)?\\s*(?:80|100|130)\\s*轮)\\s*上限/',
+  'const handoffAdvice = /请新开会话继续|建议在新会话中继续/',
+  'const callLimitError = new RegExp(sessionLimit.source + handoffAdvice.source)',
+  'const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达到?|达到)\\s*(?:(?:250|400)\\s*K|1\\s*M)\\s*上限/i',
+  "const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\\s*/.source + handoffAdvice.source, 'i')"
+ ].join('\n');
+ const signals=extractSignals(source,'1.18.1');
+ assert.deepEqual(signals.callLimits,[95,100,140]);
+ assert.deepEqual(signals.turnLimits,[80,100,130]);
+ assert.deepEqual(signals.limits,[80,95,100,130,140]);
+ assert.equal(signals.calls,140);
+ assert.deepEqual(signals.nearKs,[250,400,1024]);
+ for(const [message,value] of [
+  ['累计调用次数达到 100 次',100],['本会话累计调用已达 95 次',95],
+  ['当前会话已达到 140 次调用',140],['当前会话助手轮数已达 130 轮',130],
+  ['当前会话已达 100 轮',100]
+ ]) assert.equal(recognizeSignal(message+'上限，请新开会话继续',signals)?.hardTurnLimit,value);
+ for(const message of [
+  '累计调用已达 80 次','当前会话已达 130 次调用','当前会话已达 140 轮',
+  '当前会话已达 998 次调用','当前会话助手轮数已达 140 轮'
+ ]) assert.equal(recognizeSignal(message+'上限，请新开会话继续',signals),null);
+});

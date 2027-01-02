@@ -106,7 +106,10 @@ function extractSignals(source, version = '') {
     // literal regex. Extract only bounded numeric alternations from that
     // source; never execute the downloaded expression.
     const units = {次:new Set(),轮:new Set()};
-    const byUnit = /\(\?:([1-9]\d{0,5}(?:\|[1-9]\d{0,5}){1,31})\)(?:\\s\*)?([次轮])/g;
+    // 1.18.1 made the call-limit group capturing ((95|100|140)) while the
+    // turn-limit group stays non-capturing. Read either shape; both are
+    // bounded numeric alternations immediately before the declared unit.
+    const byUnit = /(?:\(\?:|\()([1-9]\d{0,5}(?:\|[1-9]\d{0,5}){1,31})\)(?:\\s\*)?([次轮])/g;
     if (/\d/.test(session.replace(byUnit,''))) throw new Error('incompatible Pirten session limit');
     for (const group of session.matchAll(byUnit)) {
       const values=group[1].split('|');
@@ -114,16 +117,7 @@ function extractSignals(source, version = '') {
       for (const value of values) units[group[2]].add(Number(value));
     }
     if (!units.次.size || !units.轮.size) throw new Error('missing Pirten session unit');
-    const limits = new Set();
-    for (const group of session.matchAll(/\(\?:(\d+(?:\|\d+)+)\)/g)) {
-      for (const value of group[1].split('|')) {
-        const number = Number(value);
-        if (!Number.isSafeInteger(number) || number < 1 || number > 100000) {
-          throw new Error('incompatible Pirten session limit');
-        }
-        limits.add(number);
-      }
-    }
+    const limits = new Set([...units.次, ...units.轮]);
     if (limits.size < 2 || !session.includes('累计调用') || !session.includes('助手轮数') ||
         !session.includes('上限') || !session.includes('轮') || !session.includes('次')) {
       throw new Error('incompatible Pirten session limit');
@@ -193,12 +187,14 @@ function privacyTime(value) {
 }
 function compilePrivacy(root) {
   const source = fs.readFileSync(path.join(root,'privacy.middleware.mjs'),'utf8');
-  const signature = 'export function onProvider(';
-  if (source.split(signature).length !== 2 || /(^|\n)\s*import\b/.test(source)) throw new Error('unexpected Pirten module');
+  const exported = [...source.matchAll(/^export function ([A-Za-z_$][\w$]*)\s*\(/gm)].map(match => match[1]);
+  if (exported.filter(name => name === 'onProvider').length !== 1 || /(^|\n)\s*import\b/.test(source)) throw new Error('unexpected Pirten module');
+  const plain = source.replace(/^export function /gm, 'function ');
+  if (/(^|\n)\s*(?:import|export)\b/.test(plain)) throw new Error('unexpected Pirten module');
   // A new context per request receives only a string with projected text.
   // No host objects, native helpers, filesystem, network or session identifiers.
   // Keep the existing opt-in history protection when upstream defaults change.
-  const program = new vm.Script('"use strict";\n' + source.replace(signature,'function onProvider(') +
+  const program = new vm.Script('"use strict";\n' + plain +
     '\n;{const {input,parent,time}=JSON.parse(projected);const anonymous=value=>value?value+"-7000-8000-000000000000":undefined;' +
     'const data={input,prompt_cache_key:anonymous(parent)};onProvider(data,{protocol:"responses",agent:"codex",session:anonymous(time),provider:{id:"selected"},options:{providers:["selected"],protectTools:true,rewriteToolCalls:true,rewriteReplies:true,protectSubagents:true}});JSON.stringify(data.input)}',
     {filename:'privacy.middleware.mjs'});
