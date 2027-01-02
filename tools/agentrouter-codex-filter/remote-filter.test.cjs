@@ -2215,3 +2215,30 @@ test('a transient metrics rename failure recovers without another client request
     await app.shutdown('test');await removeTemp(stateDir);
   }
 });
+
+test('a remote hot reload cannot activate a local-only CCR store and recovers after restoring the policy',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'remote-ccr-'));
+  t.after(()=>removeTemp(root));
+  const policyPath=path.join(root,'policy.json'), learnedPath=path.join(root,'learned.json');
+  const create=()=>remote.createRemotePolicyLoader({policyPath,learnedPath});
+  const write=spec=>fs.writeFileSync(policyPath,JSON.stringify({...SHIPPED_POLICY,compression:{enabled:true,...spec}}));
+  const safe={strategies:{ccr:{enabled:false},ultra:true},ccr:true};
+  write(safe);
+  const policy=create(), initial=policy.loadBase();
+  assert.ok(initial.compression.strategies.ultra);
+  for(const ccr of [true,{}, {enabled:true},{enabled:0},{requireRetrieveTool:false}]) {
+    for(const spec of [{strategies:{ccr}},{ccr}]) {
+      write(spec);
+      assert.throws(()=>create().loadBase(),/CCR/);
+      assert.equal(policy.loadBase(),initial);
+      assert.equal(policy.describe().error,'remote-ccr');
+      assert.equal(policy().compression.strategies.ccr.enabled,false);
+      write(safe);
+      assert.equal(policy.loadBase(),initial);
+      assert.equal(policy.describe().error,null);
+    }
+  }
+  for (const spec of [{strategies:{ccr:false}},{ccr:{enabled:false}},{strategies:{ultra:true}},{}]) {
+    write(spec); assert.equal(policy.loadBase().compression.enabled,true);
+  }
+});

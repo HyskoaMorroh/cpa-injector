@@ -509,6 +509,7 @@ function terminalRejectionEvidence(value, includeThrottling = false, build = ups
         || build.opsRejections?.auth.includes(text.toLowerCase()) || build.opsRejections?.business.includes(text.toLowerCase())
         || /^(?:payment[ _-](?:required|failed)|insufficient[ _-]funds|subscription_error|permission_error)$/i.test(text)
         || build.poolLimitTypes?.includes(text.toLowerCase())) return true;
+    if (/\bpayment[ _-]+(?:required|failed)\b|\binsufficient[ _-]+funds\b|(?:需要|要求|请先)(?:付款|付费|支付|充值)/i.test(text)) return true;
     const remainder = ingressMessageRemainder(text, build);
     return terminal.test(remainder) || (includeThrottling && throttle.test(remainder));
   };
@@ -522,8 +523,8 @@ function terminalRejectionEvidence(value, includeThrottling = false, build = ups
     } else if (typeof item === 'string') {
       if (inspect(item)) return true;
     } else if (item && typeof item === 'object') {
-      if (item.is_business_limited === true || ['code','type','message','reason','status','status_code','http_status','param','upstream_status_code','upstream_error_code'].some(key=>inspect(item[key]))) return true;
-      for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details']) {
+      if (item.is_business_limited === true || ['code','type','message','reason','status','status_code','http_status','param','upstream_status_code','upstream_error_code','http_status_code','upstream_error_message','error_message','codex_error_info'].some(key=>inspect(item[key]))) return true;
+      for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details','codex_error_info','upstream_error_message','error_message','upstream_message','upstream_error_detail']) {
         const child = item[key];
         if (child && (typeof child==='object' || typeof child==='string')) pending.push(child);
       }
@@ -546,7 +547,87 @@ function requestBodyCapacityError(value) {
   return error && typeof error === 'object' ? error : {message};
 }
 
+// A learned cap or a session change requires a single consistent rejection.
+// Compare only diagnostic members. Never infer limits from input, output, tools,
+// metadata, usage or the number of tokens the caller happened to request.
+// A diagnostic can quote a previous limit while explicitly withdrawing it.
+function limitDisclaimed(text) {
+  return /(?:\b(?:no|without)\s+(?:[a-z_-]+[ -]){0,5}(?:caps?|limits?|ceilings?|upper bounds?|maximums?)\b|\b(?:caps?|limits?|ceilings?|upper bounds?|maximums?)\s+(?:(?:is|are|was|were|has|have|been|now|no longer)\s+){0,4}(?:disabled|revoked|rescinded|lifted|removed|withdrawn|inactive|not applicable|not in effect)\b|\bno longer (?:limited|restricted|capped|enforced)\b|\b(?:per|each|every)\s+(?:account|user|api[ -]?key|tenant|client)s?\b|(?:未设(?:定|置)?|不存在|无|没有|不设|已解除|已取消)(?:单图|单张|图片|图像|大小|容量|字节数?|上游|硬性|强制|会话|轮数|轮次|次数|输入项|上下文|的){0,6}(?:上限|限制|封顶)|不再限(?:定|制)|不限(?:轮数|轮次|次数|大小|制)|(?:轮次|轮数|次数|大小|容量|字节数?)不限|不封顶|不受(?:此|该|本)?限制|(?:限制|上限)(?:已(?:经)?(?:被)?(?:解除|取消|移除|废止)|不适用|无效)|仅用于(?:说明|示例)|(?:可以|允许|可)(?:超过|大于)|\b(?:more|greater|larger) than\s+[\d.,]+\s*(?:bytes?|[KMGT]i?B)\s+(?:is|are)\s+(?:acceptable|allowed|permitted)\b)/i.test(text);
+}
+function limitEvidenceConflict(value, diagnostic) {
+  const fields=['hardTurnLimit','hardInputItemLimit','hardContextTokens','hardImageBytes','hardBodyBytes'];
+  const chosen=fields.find(key=>Number.isSafeInteger(diagnostic?.[key]) && diagnostic[key]>0);
+  const imageLimit=diagnostic?.kind==='imageLimit';
+  if (!chosen && !imageLimit && diagnostic?.kind!=='contextLimit') return false;
+  const {observedImageBytes,observedRequestBytes}=require('./image-recovery.cjs');
+  const found=new Map();
+  const add=(key,amount)=>{
+    if (!Number.isSafeInteger(amount) || amount<1) return;
+    if (found.has(key) && found.get(key)!==amount) found.set(key,null);
+    else found.set(key,amount);
+  };
+  if (chosen) add(chosen,diagnostic[chosen]);
+  const pending=[value], seen=new Set(), messages=new Set();
+  let remaining=65536;
+  for (let i=0;i<pending.length;i++) {
+    if (pending.length>64) return true;
+    const row=pending[i];
+    if (typeof row==='string') {
+      const text=row.trim();
+      if (!text || messages.has(text)) continue;
+      if (text.length>8192 || (remaining-=text.length)<0) return true;
+      messages.add(text);
+      if (/^[\[{]/.test(text)) {
+        try {
+          if (!uniqueJsonMembers(text)) return true;
+          pending.push(JSON.parse(text));
+        } catch { return true; }
+        continue;
+      }
+      if (/\b(?:per|each|every)\s+(?:\d+\s+)?(?:second|minute|hour|day|week|month)s?\b|每\s*(?:\d+\s*)?(?:秒|分钟|小时|天|日|周|月)|\b(?:no|without|not an?|not the)\s+(?:[a-z_-]+[ -]){0,5}(?:cap|limit|ceiling|maximum)\b|\b(?:unlimited|unrestricted|no longer enforced|not enforced|disabled limit)\b|(?:并无|没有|取消|不设|不限|无)(?:单张|图片|大小|上下文|会话|轮次|次数|字节|输入项|的){0,4}(?:限制|上限)|不限制/i.test(text)) return true;
+      if (terminalRejectionEvidence(text,true) || limitDisclaimed(text)) return true;
+      const singleImage=imageLimit && observedImageBytes(text);
+      if (singleImage) add('hardImageBytes',singleImage);
+      const parts=text.split(/(?:[;；。\r\n]|[.,，](?!\d)|\s+(?:and|but|while|or)\s+|(?:但是|但|或者))+/i);
+      if (parts.length>64) return true;
+      for (const part of parts.length>1?[text,...parts]:parts) {
+        if (!/\d/.test(part)) continue;
+        const other=primaryErrorDiagnostic({message:part});
+        for (const key of fields) add(key,other[key]);
+        if (!singleImage && /image|图片|图像|附件/i.test(part)) add('hardImageBytes',observedImageBytes(part));
+        if (/body|request|请求体/i.test(part)) add('hardBodyBytes',observedRequestBytes(part));
+      }
+      continue;
+    }
+    if (!row || typeof row!=='object' || seen.has(row)) continue;
+    seen.add(row);
+    if (Array.isArray(row)) {
+      if (row.length>64) return true;
+      pending.push(...row);continue;
+    }
+    for (const key of ['turn_limit','max_turns','maximum_turns']) add('hardTurnLimit',row[key]);
+    for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details',
+        'codex_error_info','message','reason','upstream_error_message','error_message','upstream_message','upstream_error_detail']) {
+      if (row[key]!=null) pending.push(row[key]);
+    }
+  }
+  if (found.size>1 || [...found.values()].includes(null)) return true;
+  if (imageLimit) return found.size>0 && !found.has('hardImageBytes');
+  if (!chosen && found.size) {
+    const key={session_turn_limit_exceeded:'hardTurnLimit',input_item_limit_exceeded:'hardInputItemLimit',
+      context_length_exceeded:'hardContextTokens'}[diagnostic.code];
+    if (!found.has(key)) return true;
+  }
+  return false;
+}
+
 function errorDiagnostic(value) {
+  const diagnostic=primaryErrorDiagnostic(value);
+  return diagnostic.kind==='contextLimit' && limitEvidenceConflict(value,diagnostic)
+    ? {code:'ambiguous_limit_evidence',kind:null} : diagnostic;
+}
+
+function primaryErrorDiagnostic(value) {
   const error = value?.error || value?.response?.error || value;
   const message = typeof error === 'string' ? error : String(error?.message || '');
   const code = String(error?.code || error?.type || '').toLowerCase();
@@ -900,13 +981,13 @@ class ContextWindowStore {
   }
 }
 
-module.exports = {DEFAULTS, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, SessionAffinityStore, ContextWindowStore,
+module.exports = {DEFAULTS, DEFAULT_COMPACTION_PROMPT, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, SessionAffinityStore, ContextWindowStore,
   normalizeContextGuardOptions, contextGuardBufferDecision, mergeLearnedBufferPolicies, compactionPausedModels,
   activeCompactionFailure, isCompactionRejection, contextWindowKey,
   contextGuardScopeMatches,
   getThreadId, hasSessionHeader, hasCompactionState, historyReplies, isNativeCompactionRequest,
   evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseFrame, rewriteSseBody, createSseUsageTransform,
-  errorDiagnostic, requestBodyCapacityError, ingressMessageRemainder, terminalRejectionEvidence, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
+  errorDiagnostic, limitEvidenceConflict, limitDisclaimed, requestBodyCapacityError, ingressMessageRemainder, terminalRejectionEvidence, observedLimitPolicy, mergeObservedLimitRule, extractAccountFingerprint, readCodexCompactLimits,
   createContextGuardLoader};
 
 const ACCOUNT_HEADERS = ['x-cpa-route-id','x-cpa-account-fingerprint', 'x-sub2api-account-id', 'x-cpa-account-id',

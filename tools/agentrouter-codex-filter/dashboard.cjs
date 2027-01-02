@@ -592,9 +592,13 @@ module.exports = `<!doctype html>
     var windowLinks = (observer.links || []).filter(inObserverWindow);
     el('observerLocalPanel').hidden = SHOW_CALLER;
     var localRows = SHOW_CALLER ? [] : windowErrors.slice(0,20).map(function (row) {
-      return [new Date(row.at).toLocaleString('zh-CN',{hour12:false}),row.model || '模型未知',OBS_KIND[row.kind] || '其他'];
+      var usage=row.kind==='max_output_tokens' && row.responseUsage;
+      var note=usage && [usage.input,usage.output,usage.total].every(Number.isSafeInteger)
+        ? '输入 '+fmtInt(usage.input)+' · 输出 '+fmtInt(usage.output)+' · 总计 '+fmtInt(usage.total)
+          +'（'+(usage.verifiedDelta?'与累计差一致':'单条记录')+'，未推定输出预算）' : '—';
+      return [new Date(row.at).toLocaleString('zh-CN',{hour12:false}),row.model || '模型未知',OBS_KIND[row.kind] || '其他',note];
     });
-    el('observerLocalErrors').innerHTML = SHOW_CALLER ? '' : obsTable(['本机时间','模型','类型'],localRows,'此窗口未留存本机错误');
+    el('observerLocalErrors').innerHTML = SHOW_CALLER ? '' : obsTable(['本机时间','模型','类型','本次响应用量'],localRows,'此窗口未留存本机错误');
     el('observerCodexErrors').textContent = fmtInt(windowErrors.length);
     el('observerLinks').textContent = fmtInt(windowLinks.length);
     el('observerChannelsCount').textContent = fmtInt(Object.keys(observer.channels || {}).length);

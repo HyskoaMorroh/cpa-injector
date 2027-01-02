@@ -59,6 +59,9 @@ async function checkModule(name, root) {
     context, identifier: pathToFileURL(path.join(root, '__contract__.mjs')).href
   });
   await validation.link(linker);
+  if (name === 'magpie-compress-core') {
+    compressionGuardMarker(fs.readFileSync(path.join(root,'compress-core.middleware.js'),'utf8'));
+  }
   // The sync adapter uses require(ESM) for this small, dependency-free policy.
   // A top-level await or a new dependency would break its synchronous contract.
   if (name === 'magpie-save-xingchi-100') {
@@ -142,11 +145,33 @@ function referenceCode(source, label) {
   try {
     const {stripTypeScriptTypes}=require('node:module');
     const code=stripTypeScriptTypes(source,{mode:'transform'});
-    return code.replace(/\x60(?:\\[\s\S]|[^\\\x60])*\x60/g,'""');
+    return code;
   } catch { throw new Error('incompatible '+label+' source syntax'); }
 }
+// Probe syntactic position rather than tokenizing nested templates with a regexp.
+// No reference code is imported. A deliberately invalid statement in quoted
+// example text still parses, whereas the same insertion in live code must fail.
+function livePolicyStatements(source, pattern, label) {
+  const matches=[...source.matchAll(pattern)];
+  if (matches.length > 1) throw new Error('ambiguous '+label);
+  for (const {index} of matches) {
+    let rejected = false;
+    try { require('node:module').stripTypeScriptTypes(source.slice(0,index)+'const = ;'+source.slice(index),{mode:'transform'}); }
+    catch { rejected = true; }
+    if (!rejected) throw new Error('inert '+label);
+  }
+  return matches;
+}
+function compressionGuardMarker(entry) {
+  const code=referenceCode(entry,'internal compression guard');
+  const functions=livePolicyStatements(code,/^export function onRequest\(body, ctx\) \{([^]*?)^\}/gm,'internal compression guard');
+  const body=functions[0]?.[1] || '';
+  const checks=[...body.matchAll(/\bif\s*\(\s*conversationView\(body,\s*ctx\?\.protocol\)\?\.segments\?\.some\(\(s\)\s*=>\s*s\.role\s*===\s*["']system["']\s*&&\s*typeof s\.text\s*===\s*["']string["']\s*&&\s*s\.text\.includes\(["'](\[[a-z0-9_-]{1,96}\])["']\)\)\)\s*\{\s*return body;\s*\}/g)];
+  if (checks.length!==1 || !/^\s*try\s*\{\s*$/.test(body.slice(0,checks[0].index))) throw new Error('unrecognized internal compression guard');
+  return checks[0][1];
+}
 function singlePolicyLiteral(source, prefix, name, label) {
-  const matches=[...source.matchAll(new RegExp('^'+prefix+name+'\\s*=\\s*([^;]+);[ \\t]*\\r?$','gm'))];
+  const matches=livePolicyStatements(source,new RegExp('^'+prefix+name+'\\s*=\\s*([^;]+);[ \\t]*\\r?$','gm'),label+' '+name);
   if (matches.length!==1) throw new Error('missing or ambiguous '+label+' '+name);
   return matches[0][1].trim();
 }
@@ -156,11 +181,23 @@ function assertRefillSemantics(source) {
     /const consecutiveRapidRefills = tracking\?\.compacted === true && tracking\.turnCounter < RAPID_REFILL_TURN_WINDOW && compactionLeftLittleRoom \? \(tracking\.consecutiveRapidRefills \?\? 0\) \+ 1 : 0;/g,
     /trip: consecutiveRapidRefills >= MAX_CONSECUTIVE_RAPID_REFILLS,/g
   ];
-  const functions=[...source.matchAll(/^export function getRapidRefillDecision\([^)]*\)\s*\{([^]*?)^\}/gm)];
-  const fn=functions.length===1 ? functions[0][1].replace(/\s+/g,' ') : '';
-  if (!clauses.every(pattern=>[...fn.matchAll(pattern)].length===1) ||
-      !source.includes('tracking.turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT') ||
-      !source.includes('(tracking?.consecutiveFailures ?? 0) >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES'))
+  const functions=livePolicyStatements(source,/^export function getRapidRefillDecision\(tracking, postCompactPromptTokens, autoCompactThreshold\)\s*\{([^]*?)^\}/gm,'compaction decision');
+  const fn=functions.length===1 ? functions[0][1].replace(/\s+/g,' ').trim() : '';
+  // Require the two actual initializers and their returned decision in order.
+  // Looking for isolated clauses would accept a reversed or bypassed guard.
+  let remainder=fn;
+  for (const [index,pattern] of clauses.entries()) {
+    if (index===2) {
+      if (!remainder.startsWith('return { ')) throw new Error('incompatible compaction decision semantics');
+      remainder=remainder.slice('return { '.length);
+    }
+    const match=[...remainder.matchAll(pattern)];
+    if (match.length!==1 || match[0].index!==0) throw new Error('incompatible compaction decision semantics');
+    remainder=remainder.slice(match[0][0].length).trim();
+  }
+  if (remainder!=='consecutiveRapidRefills };' ||
+      !livePolicyStatements(source,/^    return tracking\?\.compacted === true && tracking\.turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT;$/gm,'compaction turn window').length ||
+      !livePolicyStatements(source,/^    const circuitTripped = \(tracking\?\.consecutiveFailures \?\? 0\) >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES;$/gm,'compaction failure limit').length)
     throw new Error('incompatible compaction decision semantics');
 }
 
@@ -184,6 +221,9 @@ function parseReference(name, texts) {
         throw new Error('retry delays missing or invalid for ' + type);
       }
       delays[type] = values;
+    }
+    for (const pattern of [/^const MAX_RETRIES = /gm,/^const RETRY_LIMITS = /gm,/^function makeProxy\(\{/gm]) {
+      if (!livePolicyStatements(code,pattern,'retry policy').length) throw new Error('missing retry policy');
     }
     reference.retryDelays = delays;
     const {extractRetryPolicy}=require('./retry-contract.cjs');
@@ -210,12 +250,18 @@ function parseReference(name, texts) {
     if (![minTurns,failureLimit].every(n=>Number.isSafeInteger(n) && n>0 && n<=1000)) throw new Error('incompatible compaction backoff');
     assertRefillSemantics(active[0]);
     reference.rapidRefill = {window, consecutive, share, minTurns, failureLimit};
-    const budgets = active.flatMap(source => [...source.matchAll(/^export function getStreamTransientRetryBudgetMs\(\)\s*\{([^{}]+?)^\}/gm)]);
+    const budgets = active.flatMap(source => livePolicyStatements(source,/^export function getStreamTransientRetryBudgetMs\(\)\s*\{([^{}]+?)^\}/gm,'stream wait budget'));
     const fn = budgets.length === 1 ? budgets[0][1] : '';
-    const wait = /return\s+Number\.isFinite\(raw\)\s*&&\s*raw\s*>=\s*0\s*\?\s*raw\s*:\s*(\d+(?:_\d+)*)\s*;?\s*$/.exec(fn);
+    const wait = /^\s*const raw = parseInt\(process\.env\.CLAUDE_STREAM_TRANSIENT_RETRY_BUDGET_MS \|\| (?:''|""), 10\);\s+return\s+Number\.isFinite\(raw\)\s*&&\s*raw\s*>=\s*0\s*\?\s*raw\s*:\s*(\d+(?:_\d+)*)\s*;?\s*$/.exec(fn);
     const waitMs = Number(wait?.[1].replaceAll('_',''));
     if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 0x7fffffff ||
-        !active.some(s=>s.includes('const overBudget = budgetMs > 0 && waitedMs >= budgetMs') && s.includes('waitedMs += delayMs')))
+        !active.some(s=>[
+          /^ +const budgetMs = getStreamTransientRetryBudgetMs\(\);$/gm,
+          /^ +let waitedMs = 0;$/gm,
+          /^ +const overBudget = budgetMs > 0 && waitedMs >= budgetMs;$/gm,
+          /^ +if \(committedOutput \|\| retries >= maxRetries \|\| overBudget \|\| budgetSpent\) \{$/gm,
+          /^ +waitedMs \+= delayMs;$/gm
+        ].every(pattern=>livePolicyStatements(s,pattern,'stream wait budget').length===1)))
       throw new Error('incompatible stream wait budget');
     reference.streamWaitBudgetMs = waitMs;
   } else if (name === 'headroom') {
@@ -376,4 +422,4 @@ if (require.main === module && process.argv[2] === '--verify') {
     console.error(String(error.message || 'invalid module').replace(/[\r\n]/g, ' ').slice(0, 260)); process.exitCode = 1;
   });
 }
-module.exports = {validateCandidate, parseBodyLimit, parseIngressCapacity, parseReference, checkReference, readGithubFile};
+module.exports = {compressionGuardMarker, validateCandidate, parseBodyLimit, parseIngressCapacity, parseReference, checkReference, readGithubFile};

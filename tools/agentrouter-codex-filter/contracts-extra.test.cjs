@@ -865,7 +865,7 @@ test('Pirten grouped context sizes and distinct turn and call units follow decla
   assert.throws(()=>extractSignals(source.replace('313|487',bad)),/Pirten/);
  for(const variant of [source.replace('sessionLimit.source','other.source'),source.replace('126|167','126|167+1'),
     source.replace('contextLimit.source','other.source'), '/*\n'+source+'\n*/', 'const decoy='+String.fromCharCode(96)+'\n'+source+'\n'+String.fromCharCode(96)])
-  assert.throws(()=>extractSignals(variant),/Pirten/);
+ assert.throws(()=>extractSignals(variant),/Pirten/);
 });
 
 
@@ -893,4 +893,96 @@ test('Pirten 1.18.1 capturing call limits keep distinct turn and call units',()=
   '累计调用已达 80 次','当前会话已达 130 次调用','当前会话已达 140 轮',
   '当前会话已达 998 次调用','当前会话助手轮数已达 140 轮'
  ]) assert.equal(recognizeSignal(message+'上限，请新开会话继续',signals),null);
+});
+
+
+test('named secondary diagnostics veto retries and learning, never supply a missing rejection',()=>{
+  const {candidates,imageDiagnostic}=require('./image-recovery.cjs');
+  const {terminalRejectionEvidence,errorDiagnostic}=require('./context-guard.cjs');
+  const {classifyMessage,extractSessionErrors}=require('./codex-observer.cjs');
+  const input={input:[{role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,QUJD'}]}]};
+  const error={message:'Image exceeds 16384 bytes'};
+  const failure='Incomplete response returned, reason: max_output_tokens';
+  const vetoes=[{upstream_error_message:failure},{error_message:failure},{codex_error_info:{code:'max_output_tokens'}},
+    {upstream_error_message:'401 Unauthorized'},{error_message:'Rate limit exceeded'},{http_status_code:'403'},
+    {codex_error_info:{error_message:'payment required'}},{codex_error_info:'usage_limit_exceeded'}];
+  const all=[...vetoes,{upstream_error_message:'Image limit is 8 KiB'},{error_message:'No limit per image'}];
+  const caps=require('node:child_process').spawnSync(process.env.CPA_IMAGE_PYTHON || 'python',
+    ['-I','-B','-X','utf8','-c','import json,runpy,sys; f=runpy.run_path(sys.argv[1])["_image_limit_from_error"];print(json.dumps([f(json.dumps(row).encode(),for_retry=True) for row in json.load(sys.stdin)]))',
+      path.join(__dirname,'image-recovery.py')],{input:JSON.stringify(all.map(row=>({error,...row}))),encoding:'utf8',timeout:15000});
+  assert.equal(caps.status,0,caps.stderr);assert.deepEqual(JSON.parse(caps.stdout),all.map(()=>null));
+  const frame=o=>'data: '+JSON.stringify(o)+'\n\n';
+  for (const extra of all) {
+    assert.equal(candidates(input,{error,...extra}),null,JSON.stringify(extra));
+    const failed={type:'response.failed',response:{error,...extra}};
+    assert.equal(candidates(input,imageDiagnostic(frame(failed),'text/event-stream')),null);
+    assert.ok(candidates(input,{error,metadata:extra,input:[extra]}));
+  }
+  for (const extra of vetoes) {
+    assert.ok(terminalRejectionEvidence({error,...extra},true));
+    const hit={error:{message:'Reached 42 model turns'},...extra};
+    assert.ok(!errorDiagnostic(hit).hardTurnLimit);
+    const ev={type:'event_msg',timestamp:new Date().toISOString(),payload:{type:'task_complete',error:hit}};
+    assert.ok(!extractSessionErrors([ev],{sinceMs:0,nowMs:Date.now()}).errors[0]?.hardTurnLimit);
+    assert.equal(imageDiagnostic(frame({type:'response.created',response:extra})+frame({type:'error',error}),'text/event-stream'),null);
+  }
+  assert.equal(candidates(input,{error:{message:'Image rejected'},upstream_error_message:error.message}),null);
+  assert.ok(candidates(input,{error,upstream_error_message:'Image limit is 16 KiB'}));
+  assert.equal(classifyMessage(failure,429).kind,'rate_limit');
+});
+
+test('compaction budgets bind to live declarations and active decisions without executing TypeScript',()=>{
+ const source = [
+   'export const RAPID_REFILL_TURN_WINDOW = 7;',
+   'export const MAX_CONSECUTIVE_RAPID_REFILLS = 4;',
+   'export const RAPID_REFILL_MIN_POST_COMPACT_SHARE = 0.57;',
+   'const MIN_TURNS_BETWEEN_AUTO_COMPACT = 5;',
+   'const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 6;',
+   'export function getRapidRefillDecision(tracking,postCompactPromptTokens,autoCompactThreshold) {',
+   ' const compactionLeftLittleRoom=postCompactPromptTokens===undefined || postCompactPromptTokens>=autoCompactThreshold * RAPID_REFILL_MIN_POST_COMPACT_SHARE;',
+   ' const consecutiveRapidRefills=tracking?.compacted===true && tracking.turnCounter<RAPID_REFILL_TURN_WINDOW && compactionLeftLittleRoom ? (tracking.consecutiveRapidRefills ?? 0)+1:0;',
+   ' return {trip: consecutiveRapidRefills >= MAX_CONSECUTIVE_RAPID_REFILLS,consecutiveRapidRefills};',
+   '}',
+   'function delay(tracking){return tracking?.compacted === true && tracking.turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT;}',
+   'function failure(tracking){const circuitTripped = (tracking?.consecutiveFailures ?? 0) >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES;return circuitTripped;}',
+   'throw new Error("not executable");'
+ ];
+ const auto=source.join('\n');
+ const retry="export function getStreamTransientRetryBudgetMs(): number { const raw=parseInt(process.env.CLAUDE_STREAM_TRANSIENT_RETRY_BUDGET_MS||'',10); return Number.isFinite(raw) && raw >= 0 ? raw : 34_567; }";
+ const streaming='function retry(){const budgetMs = getStreamTransientRetryBudgetMs();let waitedMs=0;const overBudget = budgetMs > 0 && waitedMs >= budgetMs; if(committedOutput || retries>=maxRetries || overBudget || budgetSpent){return;} waitedMs += delayMs;}';
+ const parse=(a=auto,r=retry,s=streaming)=>parseReference('cc-haha',[a,r,s]);
+ const tick=String.fromCharCode(96);
+ const decoy=text=>'const note = '+tick+'outer $'+'{'+tick+'\n'+text+'\n'+tick+'}'+tick+';';
+ const expected={rapidRefill:{window:7,consecutive:4,share:0.57,minTurns:5,failureLimit:6},streamWaitBudgetMs:34567};
+ assert.deepEqual(parse(),expected);
+ assert.deepEqual(parse('/* '+source[0]+' */\n'+decoy('ordinary text')+'\n'+auto),expected);
+ for(const inert of [decoy(source[0]),'/*\n'+source[0]+'\n*/','// '+source[0],source[0]+'\n'+source[0],source[0].replace('7;', '7+1;')])
+   assert.throws(()=>parse(auto.replace(source[0],()=>inert)));
+ for(const changed of [auto.replace('>= MAX_CONSECUTIVE_RAPID_REFILLS','< MAX_CONSECUTIVE_RAPID_REFILLS'),
+   auto.replace(source[6],'return {};\n'+source[6]),auto.replace(source[8],decoy(source[8])),
+   auto.replace('return tracking?.compacted','return false && tracking?.compacted'),auto.replace('>= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES','< MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES')]) assert.throws(()=>parse(changed));
+ for(const bad of [decoy(retry),retry.replace('34_567','34_567 + 1'),retry.replace('const raw','return 1;const raw'),retry.replace('>= 0','< 0')]) assert.throws(()=>parse(auto,bad));
+ for(const bad of [decoy(streaming),streaming.replace('>= budgetMs','< budgetMs'),streaming.replace('|| overBudget','|| !overBudget'),streaming.replace('+=','-=')]) assert.throws(()=>parse(auto,retry,bad));
+ for(const bad of [streaming.replace('+= delayMs','+= delayMs*2'),streaming.replace('>= budgetMs','>= budgetMs*2'),
+   streaming.replace('|| overBudget ',''),streaming.replace('getStreamTransientRetryBudgetMs();','getStreamTransientRetryBudgetMs()*2;')])
+   assert.throws(()=>parse(auto,retry,bad));
+ assert.throws(()=>parse(auto.replace('turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT;', 'turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT-1;')));
+});
+
+test('only the first live onRequest guard may authorize the internal compression marker',()=>{
+ const {compressionGuardMarker}=require('./source-contract.cjs');
+ const guard='if (conversationView(body,ctx?.protocol)?.segments?.some((s) => s.role === "system" && typeof s.text === "string" && s.text.includes("[contract-marker]"))) { return body; }';
+ const wrap=s=>'export function onRequest(body,ctx){try{'+s+'\nreturn body;} catch(error){return;}}';
+ const tick=String.fromCharCode(96);
+ assert.equal(compressionGuardMarker('/* '+guard+' */\n'+wrap('/* safe */'+guard)),'[contract-marker]');
+ for (const bad of [wrap('// '+guard),wrap('/* '+guard+' */'),wrap('const note='+tick+guard+tick+';'),wrap('return body;'+guard),wrap(guard.replace('if (','if (!(').replace('))) {',')))) {')),
+  wrap(guard.replace('return body;','return body || {};')),wrap(guard.replace('=== "system"','!== "system"')),wrap(guard+guard),wrap('')+'\nfunction unused(body,ctx){'+guard+'}',
+  'const example='+tick+'outer $'+'{'+tick+'\n'+wrap(guard)+'\n'+tick+'}'+tick+';']) assert.throws(()=>compressionGuardMarker(bad));
+});
+
+test('the local v68 filter and its package declarations identify the same build',()=>{
+ const {FILTER_VERSION}=require('./proxy.cjs');
+ const pkg=require('./package.json'), lock=require('./package-lock.json');
+ assert.equal(FILTER_VERSION,68);
+ assert.equal(pkg.version,'12.28.0');assert.equal(lock.version,pkg.version);assert.equal(lock.packages[''].version,pkg.version);
 });

@@ -21,7 +21,7 @@ const http = require('node:http');
 const net = require('node:net');
 const {randomBytes} = require('node:crypto');
 const {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, makeProxy} = require('./proxy.cjs');
-const {loadCompression, loadSummaryPromptDefaults} = require('./compression.cjs');
+const {loadCompression, loadSummaryPromptDefaults, ccrStrategyConfig} = require('./compression.cjs');
 const {build: runningBuild} = require('./online-policy.cjs');
 const {SessionAffinityStore, ContextWindowStore, normalizeContextGuardOptions} = require('./context-guard.cjs');
 const {mergeLearnedContextGuardConfig} = require('./filter.cjs');
@@ -771,7 +771,10 @@ function createRemotePolicyLoader({policyPath, learnedPath, log = () => {}}) {
       return fail('read-' + String(error?.code || 'failed').toLowerCase(),
         'Remote context guard policy is not readable (' + (error?.code || 'read failed') + ').');
     }
-    if (cachedBase && text === cachedText) return cachedBase;
+    if (cachedBase && text === cachedText) {
+      if (lastError) { lastError = null; log('policy-restored', {enabled:cachedBase.enabled}); }
+      return cachedBase;
+    }
     let document;
     try { document = JSON.parse(text); }
     catch { return fail('invalid-json', 'Remote context guard policy is not valid JSON.'); }
@@ -781,6 +784,12 @@ function createRemotePolicyLoader({policyPath, learnedPath, log = () => {}}) {
     const normalized = normalizeContextGuardOptions(document);
     if (!normalized.configured || !normalized.enabled || normalized.status !== 'enabled') {
       return fail('disabled-or-invalid', 'Remote context guard policy must stay enabled with valid token settings.');
+    }
+    // The remote adapter has no tenant-bound retrieval service. A missing
+    // enabled property or a legacy flat option can also request a local store.
+    const ccr = ccrStrategyConfig(normalized.compression);
+    if (normalized.compression?.enabled === true && ccr && ccr.enabled !== false) {
+      return fail('remote-ccr', 'Remote context guard policy cannot enable a local CCR store.');
     }
     cachedText = text;
     cachedBase = normalized;

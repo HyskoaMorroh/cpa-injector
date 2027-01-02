@@ -18,7 +18,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const {observedImageBytes, uniqueJsonMembers, observedRequestBytes} = require('./image-recovery.cjs');
-const {errorDiagnostic} = require('./context-guard.cjs');
+const {errorDiagnostic,limitEvidenceConflict} = require('./context-guard.cjs');
 const {build: upstreamBuild} = require('./online-policy.cjs');
 
 const VERSION = 1;
@@ -262,6 +262,8 @@ function classifyMessage(message, status = null, type = '', selectedBuild = upst
 
   const denied = rejectionKind([httpStatus],[code]);
   if (denied) return noLimitEvidence(denied);
+  if (!truncated && ['', 'other', 'task_complete', 'error', 'response.incomplete', 'upstream_error'].includes(code) &&
+      /^Incomplete response returned,\s*reason:\s*max_output_tokens$/i.test(raw.trim())) return noLimitEvidence('max_output_tokens');
   if (!truncated && httpStatus===413) {
     const details={};
     const hardBodyBytes=observedRequestBytes(raw,selectedBuild,details);
@@ -430,6 +432,7 @@ function parseCodexError(error, metadata = {}) {
       if (typeof value !== 'string') return;
       if (value.length>65536) { metadata.ambiguous=true;return; }
       if (/^\s*[\[{]/.test(value)) return; // structured messages are decoded below
+      if (/^Incomplete response returned,\s*reason:\s*max_output_tokens$/i.test(value.trim())) codes.push('max_output_tokens');
       if (/\bpayment[ _-]+(?:required|failed)\b|\binsufficient[ _-]+(?:balance|funds|credits|quota)\b|(?:需要|要求|请先)(?:付款|付费|支付|充值)|余额不足/i.test(value)) businessLimited=true;
       if (/\b(?:too[ _-]many[ _-]requests|rate[ _-]limit(?:ed|[ _-]exceeded)?)\b|请求过于频繁/i.test(value)) statuses.push(429);
       if (/\b(?:unauthorized|invalid[ _-]api[ _-]key|authentication[ _-]failed|permission[ _-]denied)\b|鉴权失败/i.test(value)) statuses.push(401);
@@ -604,44 +607,174 @@ function maybeTimestamp(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+// Only numeric counters and opaque turn fingerprints may cross the read boundary.
+// A fork can re-emit an old completion at a new line timestamp. Prefer the
+// original second, preserving the original sub-second time when available.
+const RESPONSE_ACCOUNTING_WINDOW_MS = 4000;
+const sessionCompletionIdentity = Symbol('sessionCompletionIdentity');
+function completionTime(payload, timestamp) {
+  const seconds=positiveInt(payload.completed_at);
+  if (!seconds || !Number.isSafeInteger(seconds*1000) || seconds>8640000000000 ||
+      (positiveInt(payload.started_at) && payload.started_at>seconds)) return null;
+  return Number.isFinite(timestamp) && timestamp>=seconds*1000 && timestamp-seconds*1000<1000 ? timestamp : seconds*1000;
+}
+function turnFingerprint(value) {
+  return typeof value==='string' && /^[A-Za-z0-9_.:-]{1,192}$/.test(value)
+    ? crypto.createHash('sha256').update('turn_id='+value).digest('hex').slice(0,24) : '';
+}
+function responseCounters(row, cumulative=false) {
+  if (!isObject(row)) return null;
+  const {input_tokens:input,output_tokens:output,total_tokens:total,cached_input_tokens:cached,
+    reasoning_output_tokens:reasoning}=row;
+  if (![input,output,total].every(v=>Number.isSafeInteger(v)&&v>=0) ||
+      (!cumulative && input+output!==total)) return null;
+  for (const [value,limit] of [[cached,input],[reasoning,output]]) {
+    if (value!==undefined && !(Number.isSafeInteger(value)&&value>=0&&value<=limit)) return null;
+  }
+  return {input,output,total,...(cached===undefined?{}:{cached}),...(reasoning===undefined?{}:{reasoning})};
+}
+function observeUsageRecord(tracker, record, payload) {
+  const counts=responseCounters(payload.usage);
+  const calls=tracker.openCalls;
+  tracker.openCalls=null;
+  const turn=turnFingerprint(payload.turn_id),root=turnFingerprint(payload.root_turn_id);
+  const at=maybeTimestamp(record.timestamp);
+  const after=responseCounters(payload.thread_token_usage,true),before=tracker.cumulative;
+  // A malformed entry breaks adjacency, including when split across scans.
+  tracker.cumulative=after;
+  tracker.pending=null;
+  if (!turn || !counts || !Number.isFinite(at) || (payload.root_turn_id!=null && !root)) return;
+  const verifiedDelta=Boolean(before && after && Object.keys(counts).every(k=>after[k]-before[k]===counts[k]));
+  const response=turnFingerprint(payload.response_id);
+  if (payload.response_id!=null && !response) return;
+  tracker.pending={turn,root,at,model:cleanModel(payload.model),counts,verifiedDelta,response};
+  if (response && verifiedDelta && Array.isArray(calls) && calls.length && calls.every(call=>call.at<=at && at-call.at<=RESPONSE_ACCOUNTING_WINDOW_MS
+      && (!call.turn || call.turn===turn) && (!call.root || call.root===root))) tracker.pending.calls=calls;
+}
+function completionUsage(pending,payload,time) {
+  if (!pending || pending.turn!==turnFingerprint(payload.turn_id) ||
+      (pending.root && pending.root!==turnFingerprint(payload.root_turn_id))) return null;
+  // The final response's top-level accounting immediately precedes the terminal
+  // event. A previous tool's last_token_usage is not evidence of this response.
+  if (time==null || time<pending.at || time-pending.at>RESPONSE_ACCOUNTING_WINDOW_MS) return null;
+  if (pending.needConfirmation || (pending.lastOutputAt!=null && (time<pending.lastOutputAt || time<pending.confirmedAt))) return null;
+  for (const id of [payload.response_id,payload.response?.id,payload.response?.response_id]) {
+    if (id!=null && (!pending.response || turnFingerprint(id)!==pending.response)) return null;
+  }
+  for (const usage of [payload.usage,payload.response?.usage]) {
+    if (usage==null) continue;
+    const explicit=responseCounters(usage);
+    if (!explicit || Object.keys(explicit).some(key=>pending.counts[key]!==explicit[key])) return null;
+    for (const [amount,key] of [[usage.input_tokens_details?.cached_tokens,'cached'],[usage.output_tokens_details?.reasoning_tokens,'reasoning']]) {
+      if (amount!==undefined && amount!==pending.counts[key]) return null;
+    }
+  }
+  return {...pending.counts,verifiedDelta:pending.verifiedDelta===true};
+}
+
 function extractSessionErrors(lines, context) {
+  const tracker=context.sessionTokens || {};
+
   const errors = [];
   let model = context.model || '';
   let compactions = 0;
   for (const record of lines) {
     const type = String(record.type || '');
     const payload = isObject(record.payload) ? record.payload : {};
+    if (type === 'token_usage_record') {
+      observeUsageRecord(tracker,record,payload);
+      continue;
+    }
     if (type === 'turn_context') {
+      tracker.pending=null;tracker.openCalls=null;
       model = cleanModel(payload.model) || model;
       continue;
     }
     if (type === 'compacted') {
+      tracker.pending=null;tracker.cumulative=null;tracker.openCalls=null;
       compactions++;
       continue;
     }
+    if (type === 'response_item' && /(?:_call(?:_output)?|tool_result|mcp_approval_response)$/.test(payload.type)) {
+      // Local tools may finish between the response ledger and token_count. Only
+      // accept the same call, then require a matching cumulative confirmation.
+      const at=maybeTimestamp(record.timestamp), id=turnFingerprint(payload.call_id);
+      const turn=turnFingerprint(payload.turn_id), root=turnFingerprint(payload.root_turn_id);
+      const valid=id && at!=null && (payload.turn_id==null || turn) && (payload.root_turn_id==null || root);
+      if (/^(?:function|custom_tool|tool)_call$/.test(payload.type)) {
+        tracker.pending=null;
+        const calls=tracker.openCalls ?? [];
+        if (!valid || !Array.isArray(calls) || calls.length>=64 || calls.some(call=>call.id===id)) tracker.openCalls=false;
+        else tracker.openCalls=[...calls,{id,at,turn,root,type:payload.type}];
+      } else {
+        const entry=tracker.pending;
+        const index=valid && entry?.calls?.findIndex(call=>call.id===id && call.type+'_output'===payload.type);
+        if (!valid || !Number.isInteger(index) || index<0 || at<(entry.lastOutputAt??entry.at) || at-entry.at>RESPONSE_ACCOUNTING_WINDOW_MS
+            || (turn && turn!==entry.turn) || (root && root!==entry.root)) tracker.pending=null;
+        else {
+          entry.calls.splice(index,1);
+          entry.lastOutputAt=at;
+          entry.needConfirmation=true;
+        }
+        tracker.openCalls=null;
+      }
+    }
     if (type !== 'event_msg') continue;
     const eventType = String(payload.type || '');
+    if (eventType==='token_count') {
+      const total=responseCounters(payload.info?.total_token_usage,true);
+      if (tracker.pending && (!total || !tracker.cumulative ||
+          ['input','output','total','cached','reasoning'].some(k=>total[k]!==tracker.cumulative[k]))) tracker.pending=null;
+      if (tracker.pending?.needConfirmation) {
+        const at=maybeTimestamp(record.timestamp);
+        if (at==null || at<tracker.pending.lastOutputAt || at-tracker.pending.at>RESPONSE_ACCOUNTING_WINDOW_MS) tracker.pending=null;
+        else { tracker.pending.needConfirmation=false;tracker.pending.confirmedAt=at; }
+      }
+      tracker.openCalls=null;
+      tracker.cumulative=total;
+    }
+    const pending=tracker.pending;
+    if (['task_complete','task_started','turn_aborted','context_compacted'].includes(eventType)) {
+      tracker.pending=null;tracker.openCalls=null;
+    }
+    if (eventType==='context_compacted') tracker.cumulative=null;
     let rawError = null;
     if (eventType === 'task_complete' && payload.error) rawError = payload.error;
+    else if (eventType === 'task_complete' && payload.status!=='completed' && payload.response?.status!=='completed'
+        && (payload.incomplete_details?.reason || payload.response?.incomplete_details?.reason
+          || payload.codex_error_info==='max_output_tokens' || payload.response?.error)) {
+      // Never treat the last assistant message or an echoed request as an error.
+      rawError = payload.response?.error || {incomplete_details:payload.incomplete_details || payload.response?.incomplete_details,
+        codex_error_info:payload.codex_error_info};
+    }
     else if (eventType === 'error' && (payload.error || payload.message || payload.code || payload.codex_error_info || payload.incomplete_details || payload.response?.error || payload.response?.incomplete_details)) {
       rawError = payload.error || payload.message || {...payload,type:undefined};
     }
     if (!rawError) continue;
-    const atMs = maybeTimestamp(record.timestamp) ?? maybeTimestamp(payload.timestamp) ?? null;
+    const loggedAt = maybeTimestamp(record.timestamp) ?? maybeTimestamp(payload.timestamp) ?? null;
+    const completed=eventType==='task_complete'?completionTime(payload,loggedAt):null;
+    const atMs = completed ?? loggedAt;
     if (atMs == null || atMs < context.sinceMs || atMs > context.nowMs + 5 * 60 * 1000) continue;
     const metadata = {envelope:payload};
     const decoded = parseCodexError(rawError,metadata);
     if (!decoded.message && !metadata.hint && !metadata.status && !metadata.denied) continue;
     const info = metadata.denied ? noLimitEvidence(metadata.denied) : classifyMessage(decoded.message, metadata.status, metadata.hint);
+    if (!metadata.denied && limitEvidenceConflict(payload,info)) Object.assign(info,noLimitEvidence('upstream_error'),{hardBodyBytes:null});
+    const turn=turnFingerprint(payload.turn_id);
+    const responseUsage=info.kind==='max_output_tokens' && eventType==='task_complete'
+      ? completionUsage(pending,payload,atMs) : null;
+    if (info.kind==='max_output_tokens') metadata.hint=info.kind;
     errors.push({at: new Date(atMs).toISOString(), atMs,
-      session: context.session || '', model: model || null,
+      session: context.session || '', model: (responseUsage && pending.model) || model || null,
+      ...(responseUsage ? {responseUsage} : {}),
       kind: info.kind, errorType: (decoded.type || decoded.code || metadata.hint || '').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || null,
       hardTurnLimit: info.hardTurnLimit, hardInputItemLimit: info.hardInputItemLimit,
       hardContextTokens: info.hardContextTokens, hardImageBytes: info.hardImageBytes,
       ...(info.hardBodyBytes ? {hardBodyBytes:info.hardBodyBytes,bodyLimitFloor:info.bodyLimitFloor===true} : {})});
     Object.defineProperties(errors.at(-1),{
       [sessionRowOffset]:{value:record[sessionRowOffset]},
-      [sessionEventIdentity]:{value:sessionEventSuffix(payload,record)}
+      [sessionEventIdentity]:{value:sessionEventSuffix(payload,record)},
+      [sessionCompletionIdentity]:{value:completed!=null && turn ? 'completed:'+turn+':'+payload.completed_at+':'+info.kind : ''}
     });
   }
   return {errors, model, compactions};
@@ -1347,7 +1480,7 @@ function evidenceFromAdminRecord(record, nativeFailures) {
   if (!denied && (info.hardTurnLimit || info.hardInputItemLimit || info.hardContextTokens || info.hardImageBytes || info.hardBodyBytes)) {
     const other = detail?.message && detail.message!==message && classifyMessage(detail.message,
       detail.status || errorStatus(record.upstream_status_code) || metadata.status || status,detail.hint);
-    if (detail?.ambiguous || (other && ['hardTurnLimit','hardInputItemLimit','hardContextTokens','hardImageBytes','hardBodyBytes']
+    if (detail?.ambiguous || limitEvidenceConflict(record,info) || (other && ['hardTurnLimit','hardInputItemLimit','hardContextTokens','hardImageBytes','hardBodyBytes']
         .some(field=>other[field] && other[field]!==info[field]))) Object.assign(info,noLimitEvidence('upstream_error'));
   }
   const native = nativeCompactionEvidence(record, info, nativeFailures);
@@ -1723,13 +1856,26 @@ async function scanObserver(options = {}) {
       if (delta.oversized) oversizedLines++;
       const session = (!delta.reset && cursor && cursor.session) || sessionIdFromFile(file);
       const model = (!delta.reset && cursor && cursor.model) || '';
-      const extracted = extractSessionErrors(delta.lines, {sinceMs, nowMs, model, session});
+      const sessionTokens=(!delta.reset && cursor?.sessionTokens) || {};
+      const extracted = extractSessionErrors(delta.lines, {sinceMs, nowMs, model, session, sessionTokens});
       linesScanned += delta.lines.length;
       compactionsThisScan += extracted.compactions;
       for (const event of extracted.errors) {
         const legacyKey = `codex:${event.session}:${event.at}:${event.kind}:${event.errorType || ''}`;
-        const key = legacyKey + event[sessionEventIdentity];
-        if (seenCodex.has(key) || (key!==legacyKey && seenCodex.has(legacyKey)) ||
+        const rowKey=legacyKey + event[sessionEventIdentity];
+        const key = event[sessionCompletionIdentity] || rowKey;
+        const prior=event[sessionCompletionIdentity] && (newCodexErrors.find(row=>row.key===key || row.key===rowKey) ||
+          state.codexErrors.find(row=>row.key===key || row.key===rowKey));
+        if (prior) {
+          // Tail/backfill or fork/original may arrive in either order. Retain
+          // the best matched source without counting or teaching a second error.
+          if (event.responseUsage && (!prior.responseUsage || (!prior.responseUsage.verifiedDelta && event.responseUsage.verifiedDelta))) {
+            Object.assign(prior,event,{key});
+          }
+          if (!seenCodex.has(key)) {seenCodex.add(key);internal.seenCodex.push(key);}
+          continue;
+        }
+        if (seenCodex.has(key) || seenCodex.has(rowKey) || (key!==legacyKey && seenCodex.has(legacyKey)) ||
             (!delta.reset && cursor?.backfillUntil && delta.nextOffset<=cursor.backfillEnd &&
              event[sessionRowOffset]>=(cursor.backfillStart||0) && event.atMs>=cursor.backfillUntil)) continue;
         seenCodex.add(key);
@@ -1738,7 +1884,7 @@ async function scanObserver(options = {}) {
         codexErrorsThisScan++;
       }
       internal.sessions[file] = {offset: delta.nextOffset, size: delta.size, updatedAt: now.toISOString(),
-        session, model: extracted.model || model, mtimeMs:entry.mtimeMs, fileIdentity:delta.fileIdentity, discardUntilNewline:delta.discardUntilNewline,
+        session, sessionTokens, model: extracted.model || model, mtimeMs:entry.mtimeMs, fileIdentity:delta.fileIdentity, discardUntilNewline:delta.discardUntilNewline,
         coveredFrom:delta.reset ? sinceMs : (positiveInt(cursor?.coveredFrom) || (cursor && legacyStart) || sinceMs),
         ...(delta.seedStart>0 ? {seedStart:delta.seedStart} : {}),
         ...(!delta.reset && cursor?.backfillUntil && delta.nextOffset<cursor.backfillEnd ?
@@ -2015,6 +2161,10 @@ function formatObserverStatus(state, nowMs = Date.now()) {
   const windowStart=asOf-clampLookback(state.lookbackHours)*3600000;
   for (const row of (state.codexErrors||[]).filter(row=>Date.parse(row.at)>=windowStart && Date.parse(row.at)<=asOf).slice(0,20)) {
     lines.push('本机 ' + new Date(row.at).toISOString() + ' · ' + labelForKind(row.kind) + ' · ' + (cleanModel(row.model)||'模型未知'));
+    const usage=row.responseUsage;
+    if (row.kind==='max_output_tokens' && usage && [usage.input,usage.output,usage.total].every(Number.isSafeInteger)) {
+      lines.push('本次响应输入 '+usage.input+'，输出 '+usage.output+'，总计 '+usage.total+'（'+(usage.verifiedDelta?'与累计差一致':'单条记录')+'，未推定输出预算）。');
+    }
   }
   const cc = state.sources?.ccSwitch || {};
   const admin = state.sources?.sub2apiOps || {};

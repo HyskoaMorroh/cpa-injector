@@ -127,25 +127,32 @@ function compressionInternals(selection = null) {
   if (!snapshot) throw new Error('verified compression snapshot unavailable');
   if (compressionContractCache?.root === snapshot.root) return compressionContractCache;
   const entry = fs.readFileSync(path.join(snapshot.root,'compress-core.middleware.js'),'utf8');
-  const checks = [...entry.matchAll(/\bif\s*\(\s*conversationView\(body,\s*ctx\?\.protocol\)\?\.segments\?\.some\(\(s\)\s*=>\s*s\.role\s*===\s*["']system["']\s*&&\s*typeof s\.text\s*===\s*["']string["']\s*&&\s*s\.text\.includes\(["'](\[[a-z0-9_-]{1,96}\])["']\)\)\)\s*\{\s*return body\b/g)];
-  if (checks.length !== 1) throw new Error('unrecognized internal compression guard');
+  const marker = require('./source-contract.cjs').compressionGuardMarker(entry);
   const load = file => require(path.join(snapshot.root,file));
   const {conversationView} = load('adapter.js');
-  const catalog = load('catalog.js'), pipeline = load('pipeline.js'), registry = load('engines/index.js');
+  const pipeline = load('pipeline.js'), registry = load('engines/index.js');
   const {hasLlmCompressorBackend} = load('engines/llm.js');
-  const {ORDER,PRESET_NAMES,ENGINES} = catalog;
-  const valid = values => Array.isArray(values) && values.length > 0 && values.length <= 256 &&
-    new Set(values).size === values.length && values.every(value=>typeof value==='string' && /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(value));
-  if (!valid(ORDER) || !valid(PRESET_NAMES) || ORDER.length!==ENGINES.length ||
-      !ORDER.every(id=>catalog.engineById(id)?.id===id && typeof catalog.engineById(id).lossy==='boolean') ||
-      [conversationView,pipeline.strategyEnabled,pipeline.runPipelineAsync,registry.engineModule,catalog.detectPreset,hasLlmCompressorBackend].some(fn=>typeof fn!=='function'))
-    throw new Error('incompatible compression catalog');
-  compressionContractCache = {...snapshot,marker:checks[0][1],conversationView,catalog,pipeline,registry,hasLlmCompressorBackend};
+  if ([conversationView,pipeline.strategyEnabled,pipeline.runPipelineAsync,registry.engineModule,hasLlmCompressorBackend].some(fn=>typeof fn!=='function'))
+    throw new Error('incompatible compression runtime');
+  // Reporting metadata cannot veto the verified middleware or a CCR readback.
+  let catalog = null;
+  try {
+    catalog = load('catalog.js');
+    const {ORDER,PRESET_NAMES,ENGINES} = catalog;
+    const valid = values => Array.isArray(values) && values.length > 0 && values.length <= 256 &&
+      new Set(values).size === values.length && values.every(value=>typeof value==='string' && /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(value));
+    if (!valid(ORDER) || !valid(PRESET_NAMES) || ORDER.length!==ENGINES.length ||
+        !ORDER.every(id=>catalog.engineById(id)?.id===id && typeof catalog.engineById(id).lossy==='boolean') ||
+        [catalog.detectPreset].some(fn=>typeof fn!=='function'))
+      throw new Error('incompatible compression catalog');
+  } catch { catalog = null; }
+  compressionContractCache = {...snapshot,marker,conversationView,catalog,pipeline,registry,hasLlmCompressorBackend};
   return compressionContractCache;
 }
 function compressionCatalog(options = {}, selection = null) {
   try {
     const {commit,catalog,pipeline,registry,hasLlmCompressorBackend} = compressionInternals(selection);
+    if (!catalog) return null;
     const mode = ccrStrategyConfig(options);
     const flags = Object.create(null);
     const engines = catalog.ORDER.map(id=>{
@@ -179,13 +186,22 @@ function loadCompression(selection = null) {
   return modulePromise;
 }
 
+function ccrStorePath(env = process.env) {
+  const override = typeof env.CPA_CCR_STORE_PATH === 'string' && env.CPA_CCR_STORE_PATH.trim();
+  return override ? path.resolve(override) : path.join(__dirname, '.runtime', 'ccr-store.json');
+}
+function ccrBinding(selection, env = process.env) {
+  const commit = currentUpstreamCommit('magpie-compress-core',selection);
+  if (!commit) return null;
+  const file = ccrStorePath(env);
+  const storeId = require('node:crypto').createHash('sha256').update(process.platform==='win32' ? file.toLowerCase() : file).digest('hex');
+  return {commit,storeId};
+}
 function loadCcrRuntime(selection = null) {
   const commit = currentUpstreamCommit('magpie-compress-core',selection);
   // Optional override for isolated harnesses. Production keeps the default
   // `.runtime/ccr-store.json` that menu 23 points the retrieve MCP server at.
-  const storeOverride = typeof process.env.CPA_CCR_STORE_PATH === 'string'
-    && process.env.CPA_CCR_STORE_PATH.trim()
-    ? path.resolve(process.env.CPA_CCR_STORE_PATH.trim()) : '';
+  const storeOverride = ccrStorePath();
   const signature = commit + (storeOverride ? '|' + storeOverride : '');
   if (!ccrRuntimePromise || signature !== ccrRuntimeSignature) {
     const runtimeRoot = path.join(__dirname, '.runtime');
@@ -204,7 +220,7 @@ function loadCcrRuntime(selection = null) {
       // Upstream's authoritative retrieve-capability decision, used to decide
       // whether the Codex code-mode compatibility branch is needed at all.
       detectRetrieveCapability: harness.detectRetrieveCapability,
-      file: storeOverride || path.join(__dirname, '.runtime', 'ccr-store.json')
+      file: storeOverride
     })).catch(error => {
       if (ccrRuntimePromise === nextPromise && ccrRuntimeSignature === signature) {
         ccrRuntimePromise = null;
@@ -612,6 +628,6 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
   }
 }
 
-module.exports = {compressionCatalog, compressionInternals, loadCompression, loadSummaryPromptDefaults, upstreamCommitFromState, cacheBustedImportUrl,
+module.exports = {ccrStrategyConfig, ccrStorePath, ccrBinding, compressionCatalog, compressionInternals, loadCompression, loadSummaryPromptDefaults, upstreamCommitFromState, cacheBustedImportUrl,
   createVersionedUpstreamSnapshot, snapshotDigest, verifiedSnapshot, protectSummaryPromptQuotes,
   compressionSavingsDecision, createCompressionYieldGuard, compressionWasEvaluated, applyCompression};

@@ -3903,6 +3903,104 @@ test('nested encrypted content is stripped once on resource rejection and the or
   assert.ok(rows.some(row => row.event === 'history-degraded' && row.removedEncrypted === 1));
 });
 
+test('nested relay scheduling hints prevent repeated delivery and retain the larger allowed wait',async t=>{
+  const interrupted={code:'upstream_response_stream_interrupted',message:'Upstream response stream was interrupted.'};
+  for (const [mode,detail,expected] of [
+    ['stream',{...interrupted,retryable:false},1], ['json',{...interrupted,retryable:false},1],
+    ['http',{...interrupted,retryable:false},1],['nested',{...interrupted,cause:{retryable:false}},1],
+    ['stream',{code:'rate_limit_exceeded',message:'rate limit exceeded',retryable:false},1],
+    ['http',{code:'server_is_overloaded',message:'Servers are currently overloaded',retryable:false},1],
+    ['stream',{...interrupted,retry_after_ms:60000},1],['json',{...interrupted,retry_after_ms:60000},1],
+    ['stream',{...interrupted,retryable:true,retry_after_ms:27},2],
+    ['http',{...interrupted,retry_after_ms:19},2],['http',{...interrupted,retryable:'false'},2],
+    ['stream',{...interrupted,metadata:{retryable:false},input:[{retryable:false}]},2]
+  ]) await t.test(mode+' '+detail.code+' '+expected,async t=>{
+    const rows=[];let calls=0;
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume();calls++;
+      if(calls>1){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({status:'completed',output:[]}));return;}
+      const payload={object:'response',status:'failed',output:[],error:detail};
+      if(mode==='stream'||mode==='nested'){
+        res.writeHead(200,{'content-type':'text/event-stream'});
+        res.end(sse('response.failed',{response:payload}));
+      }else{
+        res.writeHead(mode==='http'?503:200,{'content-type':'application/json',...(detail.retry_after_ms===19?{'retry-after-ms':'31'}:{})});
+        res.end(JSON.stringify(payload));
+      }
+    },(event,data)=>rows.push({event,...data}),{retryDelay:()=>2,streamWaitBudgetMs:100,deadlineMs:3000});
+    const response=await fetch(origin+'/responses',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({model:'relay-fixture',stream:mode!=='json',store:false,input:'fixture'})});
+    await response.text();
+    assert.equal(calls,expected);
+    if(expected===2 && detail.retry_after_ms) assert.ok(rows.find(r=>r.event==='retry-scheduled')?.delayMs >= (mode==='http'?31:27));
+    if(expected===1 && detail.retryable===false) assert.equal(response.headers.get('x-should-retry'),'false');
+  });
+});
+
+test('native compact refuses local success for payment, throttling or generated work with real history', async t => {
+  const error = {message:'Unsupported compaction'};
+  const cases = [
+    [402, {}], [402, 'Payment Required'], [400, 'Insufficient quota', 'gzip'],
+    [400, 'Too many requests', 'br'], [429, {error:{message:'Too many requests'}}],
+    [400, {error, response:{error:{status_code:429}}}],
+    [400, {error, output:[{type:'function_call', name:'example'}]}],
+    [400, {error, output_text:'already generated'}],
+    [400, {error, response:{status:'incomplete',incomplete_details:{reason:'max_output_tokens'}}}],
+    [400, {error, usage:{output_tokens:1}}], [400, {error, response:{tool_calls:[{}]}}],
+    [400, {error, upstream_error_message:'Payment required'}],
+    [400, {error, response:{status:'incomplete'}}], [400, {error, incomplete_details:{reason:'content_filter'}}],
+    [400, {error, cause:{status:'completed',output_text:'do not hide'}}],
+    [400, {error, details:{error:{tool_call:{id:'fixture'}}}}],
+    [400, 'data: {"type":"response.completed","response":{"output_text":"work"}}\n\n', 'gzip'],
+    [400, {error, type:'response.function_call_arguments.done',arguments:'{}'}]
+  ];
+  const guard = normalizeContextGuardOptions({enabled:true,models:[],modelPolicies:{}});
+  const input = [0,1,2].flatMap(i=>['user','assistant'].map(role=>({role,content:role+' progress '+i})));
+  input.push({role:'user',content:'You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize.'});
+  for(const [i,[status,value,encoding]] of cases.entries()) await t.test('denial '+i, async t=>{
+    const rows=[];
+    const {origin,health}=await fixture(t, (req,res)=>{
+      req.resume();
+      const payload=typeof value==='string' ? value : JSON.stringify(value);
+      res.writeHead(status,{'content-type':typeof value==='string'?'text/plain':'application/json',
+        ...(encoding?{'content-encoding':encoding}:{}),'x-should-retry':'false'});
+      res.end(encoding==='gzip'?zlib.gzipSync(payload):encoding==='br'?zlib.brotliCompressSync(payload):payload);
+    }, event=>rows.push(event), {getContextGuardConfig:()=>guard,heartbeatMs:10000});
+    const response=await fetch(origin+(i%2?'/responses':'/responses/compact'),{method:'POST',
+      headers:{'content-type':'application/json','session-id':'no-mask-'+i},
+      body:JSON.stringify({model:'compact-denial',input,stream:false})});
+    const text=await response.text();
+    assert.equal(response.status,status);
+    assert.equal(text,typeof value==='string'?value:JSON.stringify(value));
+    assert.equal((await health()).stats.nativeCompactionLocalFallbacks,0);
+    assert.ok(!rows.includes('native-compaction-local-fallback'));
+    assert.ok(!rows.includes('context-guard-compaction-failed'));
+  });
+});
+
+test('native compact preserves quoted checkpoints and tool progress in the last real turn',()=>{
+  const {localCompactionSummary}=require('./turn-window.cjs');
+  const marker='You are performing a CONTEXT CHECKPOINT COMPACTION.';
+  const prefix=[{role:'user',content:'first task'},{role:'assistant',content:'first result'},
+    {role:'user',content:'second task'},{role:'assistant',content:'second result'}];
+  for(const last of [
+    [{role:'user',content:'MY_FINAL_REQUEST'},{role:'assistant',content:'I found '+marker+' in source.'}],
+    [{role:'user',content:'MY_FINAL_REQUEST review '+marker}],
+    [{role:'user',content:marker+' MY_FINAL_REQUEST'},{type:'function_call_output',call_id:'c',output:'tool progress'}],
+    [{role:'user',content:[{type:'input_text',text:'MY_FINAL_REQUEST'},{type:'input_text',text:marker}]}],
+    [{role:'user',content:[{type:'input_text',text:marker+' MY_FINAL_REQUEST'},{type:'input_image',image_url:'example'}]}]
+  ]) {
+    const result=localCompactionSummary({input:[...prefix,...last]});
+    assert.equal(result.turns,3);
+    assert.match(result.text,/MY_FINAL_REQUEST/);
+  }
+  for(const content of [marker+' Summarize.',[{type:'input_text',text:' '+marker+' Summarize.'}]]) {
+    const result=localCompactionSummary({input:[...prefix,{role:'user',content}]});
+    assert.equal(result.turns,2);
+    assert.doesNotMatch(result.text,/CONTEXT CHECKPOINT/);
+  }
+});
+
 test('a rejected prompt-based native compaction falls back to a bounded local summary and keeps the session', async t => {
   const rows = [];
   let upstreamCalls = 0;
@@ -4926,4 +5024,223 @@ test('Xingchi private counters are removed only from eligible requests and never
   assert.deepEqual(sent[0].client_metadata,['lazy','strip','direct'].includes(mode)?{visible:'keep'}:payload.client_metadata,mode);
   assert.equal(sent[0].model,'fixture');assert.equal(sent[0].max_output_tokens,37);assert.doesNotMatch(JSON.stringify(logs),/98766/);
  }
+});
+
+test('relay keeps payment refusals and nested executed work terminal across wire formats',async t=>{
+  for(const [name,status,extra,expected] of [
+    ['payment',402,{},1],['required',503,{required_action:{type:'submit_tool_outputs'}},1],
+    ['tool',503,{details:{output:[{type:'web_search_call',status:'completed'}]}},1],
+    ['inner',503,{cause:{errors:[{inner_error:{usage:{output_tokens:1}}}]}},1],
+    ['nested payment',503,{cause:{status_code:402}},1],['incomplete',503,{details:{incomplete_details:{reason:'max_output_tokens'}}},1],
+    ['required',200,{details:{required_action:{type:'submit_tool_outputs'}}},1],
+    ['tool',200,{details:{output:[{type:'mcp_call',status:'completed'}]}},1],
+    ['control',503,{metadata:{required_action:{type:'submit_tool_outputs'}},input:[{status:'completed'}]},2],
+    ['empty',503,{details:{output:[],usage:{output_tokens:0},required_action:null}},2]
+  ])await t.test(name+' '+status,async t=>{
+    let calls=0;const rows=[];
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume();calls++;
+      if(calls>1){res.writeHead(200,{'content-type':'application/json'});res.end('{"status":"completed","output":[]}');return;}
+      const error={code:'server_error',message:'server error',...extra};
+      res.writeHead(status,{'content-type':status===200?'text/event-stream':'application/json'});
+      res.end(status===200?sse('response.failed',{response:{status:'failed',error}}):JSON.stringify({error}));
+    },(event,data)=>rows.push({event,...data}),{retryDelay:()=>2,bufferMode:'buffer',deadlineMs:3000});
+    const reply=await fetch(origin+'/responses',{method:'POST',body:JSON.stringify({model:'relay-test',stream:status===200,store:false,input:'fixture'})});
+    await reply.text();assert.equal(calls,expected);
+    assert.equal(rows.some(row=>row.event==='retry-scheduled'),expected===2);
+    if(expected===1)assert.equal(reply.headers.get('x-should-retry'),'false');
+  });
+});
+
+test('relay forwards the strongest provider delay after rebuilding headers or committing a heartbeat',async t=>{
+  for(const heartbeat of [false,true]) for(const source of ['seconds','ms','body','combined','veto'])await t.test(source+' '+heartbeat,async t=>{
+    let calls=0;
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume();calls++;
+      const error={code:'upstream_response_stream_interrupted',message:'stream interrupted',
+        ...(['body','combined','veto'].includes(source)?{retry_after_ms:500000}:{}),...(source==='veto'?{retryable:false}:{})};
+      setTimeout(()=>{
+        res.writeHead(200,{'content-type':'text/event-stream',...(['seconds','combined'].includes(source)?{'retry-after':'550'}:{}),
+          ...(source==='ms'?{'x-ms-retry-after-ms':'510000'}:{})});
+        res.end(sse('response.failed',{response:{status:'failed',error}}));
+      },heartbeat?60:0);
+    },()=>{},{heartbeatMs:heartbeat?5:10000,retryDelay:retryDelayMs,streamWaitBudgetMs:1});
+    const reply=await fetch(origin+'/responses',{method:'POST',headers:{originator:'codex_cli_rs'},body:'{"stream":true,"input":"fixture"}'});
+    const raw=await reply.text();assert.equal(calls,1);
+    const expected=source==='veto'?undefined:source==='ms'?510000:source==='body'?500000:550000;
+    if(heartbeat){
+      const events=raw.split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+      assert.equal(events[0].type,'response.in_progress');assert.equal(events.at(-1).type,'response.failed');
+      const detail=events.at(-1).response.error;
+      assert.equal(detail.retryable,source==='veto'?false:undefined);assert.equal(detail.retry_after_ms,expected);
+    }else{
+      assert.equal(reply.headers.get('retry-after-ms'),expected?String(expected):null);
+      if(source==='veto')assert.equal(reply.headers.get('x-should-retry'),'false');
+    }
+  });
+});
+
+test('mixed image rejection fields or revoked limits never reach the codec',()=>{
+  const recovery=require('./image-recovery.cjs');
+  const input={input:[{role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,AA=='}]}]};
+  const message='Image size limit is 16 KiB';
+  const alternates=[
+ {
+  "upstream_message": "No size limit on images"
+ },
+ {
+  "upstream_error_detail": {
+   "error": {
+    "message": "No size limit on images"
+   }
+  }
+ },
+ {
+  "upstream_error_detail": "{\"error\":{\"message\":\"Image size limit is 8 KiB\"}}"
+ },
+ {
+  "cause": {
+   "message": "Maximum context length is 5000 tokens"
+  }
+ },
+ {
+  "cause": {
+   "message": "Reached 7 model turns"
+  }
+ },
+ {
+  "reason": "Maximum of 75 items allowed in input"
+ },
+ {
+  "details": {
+   "retryable": false
+  }
+ },
+ {
+  "cause": {
+   "retry_after_ms": 400
+  }
+ },
+ {
+  "required_action": {
+   "type": "submit_tool_outputs"
+  }
+ },
+ {
+  "status": "requires_action"
+ },
+ {
+  "cause": {
+   "type": "web_search_call"
+  }
+ },
+ {
+  "cause": {
+   "status": "completed"
+  }
+ },
+ {
+  "upstream_error_detail": "{\"error\":{\"required_action\":{}}}"
+ },
+ {
+  "upstream_error_detail": {
+   "error": {
+    "output": [
+     {
+      "type": "mcp_call"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "cause": {
+   "reason": "Image size limit is 8 KiB"
+  }
+ },
+ {
+  "cause": {
+   "turn_limit": 2
+  }
+ }
+];
+  const notes=[
+ "未设置图片大小上限",
+ "图片大小无硬性限制",
+ "不再限定单张图片大小",
+ "本模型不受此限制",
+ "该限制不适用于当前模型",
+ "单张图片可以超过 16 KiB",
+ "未设单图上限",
+ "不存在单图大小限制",
+ "图片容量不封顶",
+ "图片字节数没有硬性上限",
+ "仅用于说明",
+ "More than 16 KiB is acceptable",
+ "The byte cap was rescinded",
+ "No image limits apply",
+ "Image limits are disabled",
+ "No upper bound on images"
+];
+  for (const extra of [...alternates,...notes.map(message=>({cause:{message}})),...notes.map(s=>({message:message+'。'+s}))]) {
+    assert.equal(recovery.candidates(input,{error:{message,...extra}}),null,JSON.stringify(extra));
+  }
+  for (const positive of [message,'Maximum image size is 0.5 MiB','图片大小必须小于 16 KiB',
+      '此图片超过 20 KiB，实际限制为 16 KiB','Image size must not exceed 2.5 MB','Maximum image size is 16 KiB per image']) {
+    assert.ok(recovery.candidates(input,{error:{message:positive,details:{code:'invalid_request_error'}},metadata:{message:'No limits'}}),positive);
+  }
+});
+
+test('turn learning refuses conflicting reasons, account counters and revoked caps',()=>{
+  const {observedLimitPolicy}=require('./context-guard.cjs');
+  const message='Reached 7 model turns';
+  for(const reason of [
+ "当前会话不限轮次",
+ "会话轮次不限",
+ "未设置轮次上限",
+ "轮次限制已取消",
+ "无会话轮数限制",
+ "已解除限制",
+ "No turn limits apply",
+ "Turn limits are disabled",
+ "Session turns are no longer limited",
+ "No upper bound on model turns",
+ "The previous limit was removed",
+ "Reached 7 model turns per account",
+ "Reached 11 model turns",
+ "Maximum of 71 items allowed in input"
+]){
+    for(const cause of [{reason},{message:reason}])assert.equal(observedLimitPolicy('fixture',{error:{message,cause}}),null,reason);
+  }
+  assert.equal(observedLimitPolicy('fixture',{error:{message,cause:{reason:message+' per session'}}}).hardTurnLimit,7);
+});
+
+test('chained filters spend one retry allowance and preserve executed work at the outer layer', async t=>{
+  const {listenTestServer}=require('./test-loopback.cjs');
+  for(const mode of ['exhaust','short recovery','nested auth','payment','hosted','action','used','prior tool','nested payment','explicit veto','paid code'])await t.test(mode,async t=>{
+    let calls=0;const innerLogs=[],outerLogs=[];
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume();calls++;
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      if(calls>1 && mode!=='exhaust')return res.end(sse('response.completed',{response:{status:'completed',output:[]}}));
+      const error={code:'upstream_response_stream_interrupted',message:'stream was interrupted',...(mode==='explicit veto'?{retryable:false}:{})};
+      const extra=mode==='nested auth'?{cause:{status_code:401}}:mode==='payment'?{cause:{message:'Payment required'}}:
+        mode==='paid code'?{cause:{code:'invalid_api_key'}}:mode==='hosted'?{output:[{type:'web_search_call',status:'completed'}]}:
+        mode==='nested payment'?{upstream_error_detail:{error:{message:'Payment required'}}}:{};
+      if(mode==='action'||mode==='used')res.write(sse('response.in_progress',{response:mode==='action'?{required_action:{type:'submit_tool_outputs'}}:{usage:{output_tokens:7}}}));
+      if(mode==='prior tool')res.write(sse('response.output_item.done',{item:{type:'web_search_call',status:'completed'}}));
+      res.end(sse('response.failed',{response:{status:'failed',error,...extra}}));
+    },(event,data)=>innerLogs.push({event,...data}),{retryDelay:()=>1,bufferMode:'buffer'});
+    const outer=makeProxy({getUpstream:()=>origin,log:(event,data)=>outerLogs.push({event,...data}),retryDelay:()=>1,bufferMode:'buffer'});
+    const base=await listenTestServer(outer);
+    t.after(async()=>{outer.closeAllConnections();await new Promise(resolve=>outer.close(resolve));});
+    const reply=await fetch(base+'/responses',{method:'POST',headers:{originator:'codex_cli_rs'},body:'{"stream":true,"store":false,"input":"fixture"}'});
+    const body=await reply.text();
+    if(mode==='exhaust'){
+      const end=innerLogs.find(row=>row.event==='retry-exhausted');assert.ok(end);
+      assert.equal(calls,1+Math.min(end.maxRetries,end.maxKindRetries));
+    }else assert.equal(calls,mode==='short recovery'?2:1);
+    if(mode==='short recovery')assert.match(body,/response.completed/);
+    assert.ok(!outerLogs.some(row=>row.event==='retry-scheduled'));
+  });
 });

@@ -160,6 +160,7 @@ function imageDiagnostic(decoded, media) {
     if (!data) return null;
     if (['response.created','response.in_progress','response.queued'].includes(kind)) {
       if (value.response!=null && (typeof value.response!=='object'||Array.isArray(value.response))) return null;
+      if (require('./context-guard.cjs').terminalRejectionEvidence(value,true)) return null;
       if ([value,value.response].some(v=>v && (visibleImageOutput(v) || v.error || v.errors ||
           ['completed','failed','incomplete','cancelled','canceled','done'].includes(v.status)))) return null;
       continue;
@@ -174,6 +175,7 @@ function imageDiagnostic(decoded, media) {
 const conflicts = /payment[ _-]+required|payment[ _-]+failed|insufficient[ _-]+funds|(?:需要|要求|请先)(?:付款|付费|支付|充值)|(?:余额|费用)不足|(?:全部|所有|多个|多张|本批|本次)(?:的)?(?:附件|文件|图片|图像|上传内容)|(?:加起来|相加|合起来|累加|汇总|合算|总和|总量)|(?:现已|已经|已|现|本次)(?:放开|解除|不再执行|停用|撤销)(?:限制)?|仅(?:为|供)(?:举例|示意|演示)|(?:例子|举例|示例|范例|示意值)|(?:\b(?:per|for|each|every|within|over)[\s_-]+|\/\s*)(?:(?:the|this|that|all|a|an|both|each|entire|whole|single|api|file|last|next|rolling)[\s_-]+){0,4}(?:[0-9][0-9,.]{0,16}[\s_-]*(?:api[\s_-]+)?|(?:two|three|four|five|six|seven|eight|nine|ten)[\s_-]+)?(?:users?|organi[sz]ations?|orgs?|projects?|keys?|tenants?|workspaces?|teams?|devices?|ips?|groups?|messages?|requests?|batches|batch|accounts?|sessions?|conversations?|clients?|calls?|uploads?|payloads?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|ms|s|secs?|mins?|hrs?|h)(?![a-z])|(?:\b(?:per|for|each|every|within|over)[\s_-]+|\/\s*)(?:(?:the|this|that|a|an|each|entire|whole|single|api|file|last|next|rolling)[\s_-]+){0,4}(?:[0-9][0-9,.]{0,16}|two|three|four|five|six|seven|eight|nine|ten|multiple|several|all|both)[\s_-]*(?:images|files|pictures|attachments)(?![a-z])|\b(?:ignored|exempt(?:ed|ion)?|informational(?:[ _-]only)?|non[ _-]?binding|(?:enforcement|(?:this[ _-]+)?limit)[ _-]+(?:is[ _-]+)?off)\b|(?:\/\s*|每(?:隔)?\s*)(?![1一]\s*张)[0-9一二三四五六七八九十百千万两,.]{1,16}\s*(?:毫秒|秒|分(?:钟)?|小时|天|日|周|月|年|张|个请求|条消息|次|个用户)|(?:没有|无|不设|不受)(?:单张)?(?:图片|图像)?(?:文件)?(?:大小|容量|字节数)?(?:上限|限制)|不设限|豁免|仅作说明|仅供告知|(?:限制|上限)(?:已被|被|已)?忽略|too[ _-]many[ _-]requests|content[ _-](?:filter|policy|moderation)|safety[ _-](?:policy|filter|violation)|(?:auth[ _-])?token[ _-](?:expired|invalid|revoked)|(?:expired|invalid|revoked)[ _-](?:access[ _-])?token|unsupported[ _-](?:images?(?![ _-]size(?![a-z_]))|media[ _-]type)|(?:unsupported|invalid)[ _-](?:(?:mime|file)[ _-](?:type|format)|base64|image[ _-]data)|images?[ _-](?:(?:parse|decod(?:e|ing))[ _-](?:error|failed)|cannot[ _-]be[ _-]decoded)|corrupt(?:ed)?[ _-]image(?![a-z])|images?[ _-](?:(?:is|are)[ _-])?(?:corrupt(?:ed)?|damaged|malformed)(?![a-z])|(?:图片|图像)(?:文件)?(?:已|已经)?(?:损坏|破损|无效)|token[ _-]limit[ _-]exceeded|images?[ _-]too[ _-]small|(?:图片|图像)(?:尺寸|大小)?过小|invalid[ _-]image[ _-]format|image[ _-]moderation|images?[ _-](?:not[ _-]supported|unsupported)|does[ _-]not[ _-]support[ _-]images?|不支持(?:上传)?(?:图片|图像)|内容(?:安全|审核|违规)|访问令牌(?:过期|失效)|请求过于频繁|(?:\b(?:per|for|each|every)[\s_-]+|\/\s*)(?:(?:the|all|each|entire|whole|single|api|file)[\s_-]+){0,3}(?:users?|organi[sz]ations?|orgs?|projects?|keys?|tenants?|workspaces?|teams?|devices?|ips?|groups?|messages?|requests?|batches|batch|accounts?|sessions?|conversations?|clients?|calls?|uploads?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?![a-z])|\b(?:old|previous(?:ly)?|former(?:ly)?|revoked|abolished|obsolete|expired|historical|deprecated|suggest(?:ed|ion)?|across|including\s+(?:all|both|the\s+entire)|per\s+(?:[0-9,]+\s+)?tokens?)\b|\b(?:inactive|example|illustrative|together|(?:all|both)\s+(?:the\s+)?(?:images|files|attachments|pictures))\b|(?:\/\s*|\bper\s+)(?:ms|s|secs?|mins?|hrs?|min|h)(?![a-z])|(?:\/\s*|每)(?:毫秒|秒|分钟?|小时|天|日|周|月)|(?:已)?过期|没有(?:大小|容量)?上限|[示范]例|举例|废弃|已废|旧版|原先|从前|未生效|无上限|仅供参考|按量计费|合并计算|总共|所有图像|全部图像|\b(?:soft[ _-]+(?:limit|cap)|(?:can|may)\s+be\s+exceeded|(?:permitted|allowed)\s+to\s+exceed|lifted|waived|across\s+(?:the\s+|a\s+)?(?:batch|request|message|images|files|all))\b|不生效|不限(?:制|大小)|整批|软限制|允许超出|已(?:被)?(?:移除|去除|撤销|废止|失效|取消|关闭|放宽|废除)|不再(?:生效|限制|适用)|历史值|每(?:个|位|一)?(?:用户|组织|项目|账号|账户|密钥|团队|租户|工作区|客户端|设备|请求)|(?:只收|仅支持|只支持)(?:纯)?文本|(?:only (?:accepts?|supports?) (?:plain )?text|text[- ]only (?:model|input|endpoint))|unsupported_input_modality|model[ _-]not[ _-]found|\bmodel\s+[^\n]{1,128}\s+does not exist\b|upstream_stream_duration_exceeded|upstream response exceeded the maximum stream duration|upstream (?:http\/2|http2) stream failed|upstream_(?:idle_timeout|aborted)|stream disconnected|auth_unavailable|no auth available|invalid[ _-]api[ _-]key|authentication|unauthorized|forbidden|permission[ _-]denied|quota|billing|insufficient[ _-]balance|rate[ _-]limit|usage[ _-]limit|(?:session[ _-]turn|context[ _-]length|input[ _-]item)[ _-]limit|context_length_exceeded|model_cooldown|max_output_tokens|source_model_unavailable|额度不足|配额|鉴权失败|次数(?:已)?超限/i;
 
 function observedImageBytes(message, type = '', forRetry = false) {
+  if (typeof message==='string' && require('./context-guard.cjs').limitDisclaimed(message)) return null;
   if (typeof message !== 'string' || message.length > 8192 || conflicts.test(type) || conflicts.test(message)) return null;
   if (/\brequest[ _-]+(?:body|size|payload)\b|请求体|整包|请求总大小/i.test(message)) return null;
   const text = message.replace(/\b(?:must\s+not\s+exceed|no\s+more\s+than)\b/gi,'cannot exceed');
@@ -217,7 +219,8 @@ function candidates(input, rejection, selectedBuild = upstreamBuild) {
   // Check only the diagnostic envelope. A secondary throttle or account
   // denial takes precedence even when the primary message names a byte cap.
   const policy = verifiedOpsRejections(selectedBuild?.opsRejections);
-  if (require('./context-guard.cjs').terminalRejectionEvidence(rejection, true, selectedBuild)) return null;
+  const guard=require('./context-guard.cjs');
+  if (guard.terminalRejectionEvidence(rejection, true, selectedBuild) || guard.limitEvidenceConflict(rejection,{kind:'imageLimit'})) return null;
   const qualifiers = new Set();
   const pending = [rejection];
   for (let i=0; i<pending.length; ++i) {
@@ -228,18 +231,28 @@ function candidates(input, rejection, selectedBuild = upstreamBuild) {
       pending.push(...item);
       continue;
     }
-    if (typeof item === 'string') {qualifiers.add(item);continue;}
+    if (typeof item === 'string') {
+      if (/^\s*[\[{]/.test(item)) {
+        try {
+          if (!uniqueJsonMembers(item)) return null;
+          pending.push(JSON.parse(item));
+        } catch { return null; }
+      } else qualifiers.add(item);
+      continue;
+    }
     if (!item) continue;
-    for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details']) {
+    for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details','codex_error_info','upstream_error_message','error_message','upstream_message','upstream_error_detail','reason']) {
       const child = item[key];
       if (child && (typeof child === 'object' || typeof child === 'string')) pending.push(child);
     }
     if (['status','status_code','http_status','code'].some(key=>['401','402','403','429'].includes(String(item[key]))) ||
         (typeof item.type==='string' && item.type.startsWith('response.') && !['response.created','response.in_progress','response.queued','response.failed'].includes(item.type)) ||
-        ['completed','incomplete','cancelled','canceled','done'].includes(item.status) ||
+        ['completed','incomplete','cancelled','canceled','done','requires_action'].includes(item.status) ||
+        item.required_action!=null || item.incomplete_details!=null || item.retryable===false || item.retry_after_ms>0 ||
+        /(?:_call|_call_output|_tool_result)$/.test(item.type) ||
         /^response\.(?:completed|incomplete|done|cancelled|canceled)$/.test(item.type) ||
         visibleImageOutput(item)) return null;
-    for (const key of ['code','type','message','detail','reason','error']) {
+    for (const key of ['code','type','message','detail','reason','error','upstream_error_message','error_message','codex_error_info']) {
       if (typeof item[key] !== 'string') continue;
       if (conflicts.test(item[key])) return null;
       if (!['type','code'].includes(key)) qualifiers.add(item[key]);
@@ -251,6 +264,12 @@ function candidates(input, rejection, selectedBuild = upstreamBuild) {
       !/(?:\bimage(?:s)?\b|图像|图片)/i.test(message) || !/\d\s*(?:bytes?|[KMGT]i?B|字节)/i.test(message)) return null;
   // Secondary diagnostics may qualify or contradict the primary rejection.
   // Never send headers, metadata or the full request envelope to the codec.
+  const primary=observedImageBytes(message,'',true);
+  for (const text of qualifiers) {
+    if (text===message) continue;
+    const alternate=observedImageBytes(text,'',true);
+    if ((alternate && primary && alternate!==primary) || /\bno (?:size )?limit\b|无限制|无上限/i.test(text)) return null;
+  }
   const rejectionText = [...new Set([message,...qualifiers])].join('\n');
   if (Buffer.byteLength(rejectionText) > 65536 || conflicts.test(rejectionText)) return null;
   const pictures = [];

@@ -491,6 +491,45 @@ test('native diagnostics never link recycled numbers across service instances wi
 });
 
 
+test('conflicting limits cannot train the proxy, local session or operations observer',()=>{
+  const {observedLimitPolicy,errorDiagnostic}=require('./context-guard.cjs');
+  const ts='2027-01-01T12:00:00Z';
+  const admin=(a,b)=>observer.evidenceFromAdminRecord({id:61,status_code:400,phase:'upstream',model:'fixture',
+    upstream_error_message:a,error_message:b,created_at:ts},[]);
+  const local=(a,b)=>observer.extractSessionErrors([{timestamp:ts,type:'event_msg',payload:{type:'task_complete',
+    error:{message:a,status:400},response:{error:{message:b}}}}],{sinceMs:0,nowMs:Date.parse(ts),session:'fixture'}).errors[0];
+  for (const [a,b,field] of [
+    ['Reached 7 model turns','Reached 11 model turns','hardTurnLimit'],
+    ['Reached 7 model turns','No session turn limit','hardTurnLimit'],
+    ['Reached 7 model turns','每分钟最多允许 7 次请求','hardTurnLimit'],
+    ['Maximum context length is 5000 tokens','Maximum context length is 9000 tokens','hardContextTokens'],
+    ['Maximum of 75 items allowed in input','Maximum of 79 items allowed in input','hardInputItemLimit'],
+    ['Reached 7 model turns','Maximum of 75 items allowed in input','hardTurnLimit'],
+    ['Image size limit is 16 KiB','Image size limit is 8 KiB','hardImageBytes'],
+    ['Image size limit is 16 KiB','No size limit on images','hardImageBytes'],
+    ['Image size limit is 16 KiB','Maximum context length is 5000 tokens','hardImageBytes']
+  ]) {
+    for (const route of [local,admin]) {
+      assert.ok(route(a,a)[field],field+' repeat');
+      assert.ok(route(a,'Upstream request failed')[field],field+' generic wrapper');
+      assert.equal(route(a,b)[field],null,route.name+' '+a+' / '+b);
+    }
+    if(field!=='hardImageBytes') {
+      for(const extra of [{error_message:b},{response:{error:{message:b}}},{errors:[{detail:b}]},{cause:{message:b}}]){
+        const envelope={error:{message:a},...extra};
+        assert.equal(observedLimitPolicy('fixture',envelope),null,b);
+        assert.notEqual(errorDiagnostic(envelope).kind,'contextLimit');
+      }
+      assert.ok(observedLimitPolicy('fixture',{error:{message:a},metadata:{error:b},input:[{message:b}],output:[{message:b}]}));
+    }
+  }
+  for(const message of ['Reached 7 model turns; reached 11 model turns','Session turn limit: 7, session turn limit: 9',
+    'Reached 7 model turns. Maximum of 75 items allowed in input', '已回复 7 轮，但当前会话最多支持 17 轮'])
+    assert.equal(observedLimitPolicy('fixture',{error:{message}}),null,message);
+  assert.equal(observedLimitPolicy('fixture',{error:{message:'Reached 7 model turns',turn_limit:8}}),null);
+  assert.equal(observedLimitPolicy('fixture',{error:{message:'Reached 7 model turns'},error_message:'{"error":{"message":"Reached 8 model turns"}}'}),null);
+});
+
 test('session metadata preserves terminal rejections, typed output reasons and numeric codes without guessing caps',()=>{
   const ts='2027-01-01T12:00:00Z';
   const classify=(error, extra={})=>observer.extractSessionErrors([{timestamp:ts,type:'event_msg',payload:{type:'task_complete',error,...extra}}],
@@ -1156,4 +1195,134 @@ test('body formatter reports a lower bound across observer and dashboard without
   assert.equal(state.channels['fixture.example.com'].bodyLimitBytes,654);
   assert.ok(!state.channels['fixture.example.com'].bodyLimitFloor);
   assert.equal(state.channels['fixture.example.com'].imageLimitBytes,null);
+});
+
+
+function completionUsageFixture(when,turn='never-store-this-turn') {
+  const at=ms=>new Date(+when+ms).toISOString();
+  const completion={timestamp:at(0),type:'event_msg',payload:{type:'task_complete',turn_id:turn,root_turn_id:turn,
+    started_at:Math.floor(+when/1000)-900,completed_at:Math.floor(+when/1000),
+    error:{codex_error_info:'other',message:'Incomplete response returned, reason: max_output_tokens'}}};
+  const numbers=(i,o,c,r)=>({input_tokens:i,output_tokens:o,total_tokens:i+o,cached_input_tokens:c,reasoning_output_tokens:r});
+  const prior=numbers(1001,200,150,17),current=numbers(1322,900,380,47);
+  const counts=(time,total)=>({timestamp:at(time),type:'event_msg',payload:{type:'token_count',
+    info:{total_token_usage:total,last_token_usage:numbers(8,12,0,0)}}});
+  const record={timestamp:at(-20),type:'token_usage_record',payload:{turn_id:turn,root_turn_id:turn,model:'sample',
+    response_id:'private-res-id',thread_token_usage:current,usage:{...numbers(321,700,230,30),private:'not-for-disk'}}};
+  return {completion,record,before:counts(-360000,prior),after:counts(-10,current)};
+}
+
+test('structured incomplete terminal errors survive while tools or broken ledgers invalidate usage',()=>{
+  const now=new Date('2027-01-02T01:02:03.450Z');
+  const {before,record,after,completion}=completionUsageFixture(now);
+  const read=lines=>observer.extractSessionErrors(lines,{sinceMs:0,nowMs:+now}).errors[0];
+  const end=fields=>({...completion,payload:{...completion.payload,error:undefined,...fields}});
+  const incomplete_details={reason:'max_output_tokens'};
+  for (const fields of [{response:{status:'incomplete',incomplete_details}}, {incomplete_details},
+      {codex_error_info:'max_output_tokens'}, {response:{status:'failed',error:{code:'max_output_tokens'}}}]) {
+    const event=read([before,record,after,end(fields)]);
+    assert.equal(event?.kind,'max_output_tokens');
+    assert.equal(event.responseUsage.verifiedDelta,true);
+    assert.equal(event.hardContextTokens,null);
+  }
+  for (const fields of [{response:{status:'completed',output:[{message:'max_output_tokens'}]}},
+      {codex_error_info:'other'}, {message:'max_output_tokens'}, {output_text:'Incomplete response returned, reason: max_output_tokens'},
+      {response:{status:'completed',incomplete_details}}]) assert.equal(read([before,record,after,end(fields)]),undefined);
+  for(const extra of [
+    {type:'response_item',payload:{type:'function_call_output',output:'fixture'}},
+    {type:'response_item',payload:{type:'custom_tool_call_output'}},
+    {type:'event_msg',payload:{type:'token_count',info:null}},
+    {type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{...record.payload.thread_token_usage,cached_input_tokens:0}}}},
+    {type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{...record.payload.thread_token_usage,output_tokens:-1}}}}
+  ]) {
+    extra.payload.turn_id=completion.payload.turn_id;
+    const event=read([before,record,after,extra,completion]);
+    assert.equal(event.kind,'max_output_tokens');
+    assert.ok(!event.responseUsage);
+  }
+});
+
+test('native output ceiling diagnostics use the finished response, never the stale previous tool usage',()=>{
+  const now=new Date('2027-01-02T01:02:03.450Z');
+  const {before,record,after,completion}=completionUsageFixture(now);
+  const read=lines=>observer.extractSessionErrors(lines,{sinceMs:0,nowMs:+now}).errors[0];
+  const event=read([before,record,after,completion]);
+  assert.equal(event.kind,'max_output_tokens');assert.equal(event.errorType,'max_output_tokens');
+  assert.deepEqual(event.responseUsage,{input:321,output:700,total:1021,cached:230,reasoning:30,verifiedDelta:true});
+  assert.equal(event.hardContextTokens,null);assert.equal(event.hardTurnLimit,null);
+  assert.equal(read([record,completion]).responseUsage.verifiedDelta,false);
+  assert.ok(!read([before,after,completion]).responseUsage);
+  for(const variation of [{turn_id:'other'},{root_turn_id:'other'},{usage:{...record.payload.usage,output_tokens:-1}},
+    {usage:{...record.payload.usage,total_tokens:1000}},{usage:{...record.payload.usage,cached_input_tokens:322}},
+    {usage:{...record.payload.usage,reasoning_output_tokens:701}},{usage:{...record.payload.usage,output_tokens:'700'}}]) {
+    assert.ok(!read([{...record,payload:{...record.payload,...variation}},completion]).responseUsage);
+  }
+  assert.ok(!read([{...record,timestamp:before.timestamp},completion]).responseUsage);
+  assert.ok(!read([record,{type:'compacted'},completion]).responseUsage);
+  const wrong=structuredClone(before);wrong.payload.info.total_token_usage.output_tokens++;
+  assert.equal(read([wrong,record,after,completion]).responseUsage.verifiedDelta,false);
+  const alternate=structuredClone(completion);alternate.payload.status_code=429;
+  assert.equal(read([record,alternate]).kind,'rate_limit');assert.ok(!read([record,alternate]).responseUsage);
+  for(const text of ['max_output_tokens', 'example: '+completion.payload.error.message,completion.payload.error.message+' is invalid']) {
+    assert.notEqual(observer.classifyMessage(text).kind,'max_output_tokens');
+  }
+  assert.ok(!JSON.stringify(event).includes('never-store-this-turn'));
+});
+
+test('fork copies retain original completion time and cannot inflate errors or learn a model limit',async t=>{
+  const {options,readInternal}=observerReplayFixture(t);options.now=new Date();
+  const at=new Date(+options.now-120000),{before,record,after,completion}=completionUsageFixture(at);
+  const dir=path.join(options.runtime,'sessions');fs.mkdirSync(dir);
+  const file=id=>path.join(dir,'fixture-'+id.repeat(8)+'-1111-4111-8111-111111111111.jsonl');
+  const scan=async step=>(await observer.scanObserver({...options,lookbackHours:1,now:new Date(+options.now+step*1000),adminFetcher:async()=>[]})).state;
+  fs.writeFileSync(file('a'),jsonl([before,record,after]));assert.equal((await scan(1)).counts.codexErrors,0);
+  const copy={...completion,timestamp:options.now.toISOString()};fs.writeFileSync(file('b'),jsonl([copy]));
+  const first=await scan(2);assert.equal(first.counts.codexErrors,1);
+  assert.equal(Math.floor(Date.parse(first.codexErrors[0].at)/1000),completion.payload.completed_at);
+  fs.appendFileSync(file('a'),jsonl([completion]));const state=await scan(3);
+  assert.equal(state.counts.codexErrors,1);assert.equal(state.sources.codexSessions.errorsThisScan,0);
+  assert.equal(state.codexErrors[0].responseUsage.verifiedDelta,true);assert.equal(state.codexErrors[0].model,'sample');
+  assert.match(observer.formatObserverStatus(state,+options.now+3000),/输出 700.*累计差/);
+  assert.ok(!state.models.sample?.hardContextTokens&&!state.models.sample?.hardTurnLimit);
+  const other=completionUsageFixture(at,'other-private-turn').completion;
+  const stale=completionUsageFixture(new Date(+at-7200000),'stale-private-turn').completion;
+  fs.appendFileSync(file('b'),jsonl([{...stale,timestamp:copy.timestamp},other,copy]));
+  const end=await scan(4);assert.equal(end.counts.codexErrors,2);assert.equal(end.sources.codexSessions.recentErrors,2);
+  for(const data of [end,readInternal()])assert.doesNotMatch(JSON.stringify(data),/private-turn|never-store-this-turn|not-for-disk|private-res-id|last_token_usage/);
+});
+
+test('usage follows only matched tool completions bracketed by consistent counters across scans',()=>{
+  const now=new Date('2027-01-02T01:02:03.450Z');
+  const {before,record,after,completion}=completionUsageFixture(now);
+  const item=(type,ms,call_id='private-matched-id')=>({timestamp:new Date(+now+ms).toISOString(),type:'response_item',payload:{type,call_id}});
+  const start=item('custom_tool_call',-25),out=item('custom_tool_call_output',-11);
+  const read=(lines,sessionTokens={})=>observer.extractSessionErrors(lines,{sinceMs:0,nowMs:+now,sessionTokens}).errors[0];
+  for(const type of ['function_call','custom_tool_call','tool_call']){
+    const sessionTokens={};read([before,item(type,-25),record],sessionTokens);
+    read([item(type+'_output',-11)],sessionTokens);
+    assert.doesNotMatch(JSON.stringify(sessionTokens),/private-matched-id|private-res-id|not-for-disk|never-store-this-turn/);
+    const event=read([after,completion],JSON.parse(JSON.stringify(sessionTokens)));
+    assert.deepEqual(event.responseUsage,{input:321,output:700,total:1021,cached:230,reasoning:30,verifiedDelta:true});
+  }
+  const end=extra=>({...completion,payload:{...completion.payload,...extra}});
+  assert.equal(read([before,start,record,out,after,end({response:{id:record.payload.response_id,usage:record.payload.usage}})]).responseUsage.verifiedDelta,true);
+  for(const lines of [
+    [before,start,record,out],[before,start,record,after,out],[before,record,out,after],[start,record,out,after],
+    [before,start,record,out,out,after],[before,start,start,record,out,after],
+    [before,start,record,item('custom_tool_call_output',-11,'other'),after],
+    [before,start,record,item('function_call_output',-11),after],
+    [before,start,record,item('custom_tool_call_output',-30),after],
+    [before,start,record,item('web_search_call',-11),after],
+    [before,start,record,item('mcp_call',-11),after],
+    [before,start,record,item('function_call',-14,'next'),out,after],
+    [before,start,record,{...out,payload:{...out.payload,turn_id:'different'}},after],
+    [before,start,{...record,payload:{...record.payload,response_id:null}},out,after]
+  ]){
+    const event=read([...lines,completion]);assert.equal(event.kind,'max_output_tokens');assert.ok(!event.responseUsage);
+  }
+  for(const extra of [{response_id:'different'},{response:{id:'different'}},{response:{usage:{input_tokens:1}}},
+    {response:{usage:{...record.payload.usage,reasoning_output_tokens:1}}},{usage:{...record.payload.usage,cached_input_tokens:1}},
+    {response:{usage:{...record.payload.usage,output_tokens_details:{reasoning_tokens:5}}}}]){
+    const event=read([before,record,after,end(extra)]);assert.equal(event.kind,'max_output_tokens');assert.ok(!event.responseUsage);
+  }
 });

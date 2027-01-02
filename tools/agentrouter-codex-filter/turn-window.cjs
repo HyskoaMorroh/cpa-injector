@@ -148,6 +148,7 @@ function localCompactionSummary(body, options = {}) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.input)) return null;
   const {normalizeChannelConfig} = require('./turn-window/provider-config.mjs');
   const compactionPrompt = /(?:^|\b)You are performing a CONTEXT CHECKPOINT COMPACTION\b/i;
+  const {DEFAULT_COMPACTION_PROMPT: compactionPromptText} = require('./context-guard.cjs');
   let parsed;
   try { parsed = parseTurns('responses', body, 'user'); } catch { return null; }
   if (!parsed || !Array.isArray(parsed.turns) || !parsed.turns.length) return null;
@@ -155,7 +156,14 @@ function localCompactionSummary(body, options = {}) {
   const turnText = turn => [turn?.user, turn?.next, turn?.assistant].filter(Boolean).join('\n');
   // The final user turn is Codex's synthetic compaction instruction, not part
   // of the task progress to preserve.
-  if (turns.length > 1 && compactionPrompt.test(turnText(turns[turns.length - 1]))) turns.pop();
+  const lastTurn = turns[turns.length - 1];
+  const lastItem = lastTurn?.items?.length === 1 ? lastTurn.items[0] : null;
+  const content = textOnlyContent(lastItem?.content);
+  const prompt = typeof content === 'string' ? content : content?.length === 1 && content[0].type !== 'output_text'
+    ? content[0].text : '';
+  if (turns.length > 1 && lastItem?.role === 'user' && (!lastItem.type || lastItem.type === 'message')
+      && !lastItem.tool_calls && !lastItem.function_call && !lastItem.call_id
+      && compactionPrompt.test(turnText(lastTurn)) && prompt.trimStart().startsWith(compactionPromptText)) turns.pop();
   if (!turns.length) return null;
   const digestBudget = Number.isSafeInteger(options.digestBudget)
     ? Math.max(512, Math.min(60000, options.digestBudget)) : 12000;

@@ -617,3 +617,35 @@ test('successful flush without individually recoverable stored originals restore
     assert.equal(result.ccrStoreDurable,false);assert.deepEqual(input,original);
   }
 });
+
+
+test('CCR MCP binds the selected immutable snapshot and resolves the same persistent store',t=>{
+  const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+  const {spawnSync}=require('node:child_process');
+  const base=fs.mkdtempSync(path.join(os.tmpdir(),'ccr paths '));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const helper=path.join(__dirname,'ccr-retrieve.cjs');
+  const store=path.join(base,'synthetic 空间.json');
+  const env={...process.env,CPA_CCR_STORE_PATH:'  '+store+'  ',CCR_STORE_PATH:path.join(base,'ignored.json')};
+  const invoke=(args,extra={},input='')=>spawnSync(process.execPath,[helper,...args],{
+    cwd:base,env:{...env,...extra},input,encoding:'utf8',timeout:15000,windowsHide:true});
+  const result=invoke(['--describe']);
+  assert.equal(result.status,0,result.stderr);
+  const value=JSON.parse(result.stdout);
+  const {build}=require('./online-policy.cjs');
+  const {verifiedSnapshot,ccrStorePath}=require('./compression.cjs');
+  const picked=verifiedSnapshot(path.join(__dirname,'.runtime'),'magpie-compress-core',build.snapshotSelection);
+  assert.equal(value.commit,picked.commit);assert.equal(value.source,build.snapshotSelection.file);
+  assert.equal(value.server,path.join(picked.root,'mcp','ccr-retrieve-server.mjs'));
+  assert.equal(value.store,ccrStorePath(env));assert.equal(value.store,store);
+  assert.equal(ccrStorePath({}),path.join(__dirname,'.runtime','ccr-store.json'));
+  assert.equal(fs.existsSync(store),false);
+  assert.notEqual(invoke([store]).status,0,'a second path must not override CCR_STORE_PATH');
+  assert.notEqual(invoke([]).status,0,'a conflicting store must not be served');
+  const list=JSON.stringify({jsonrpc:'2.0',id:17,method:'tools/list'})+'\n';
+  const boot=invoke([],{CCR_STORE_PATH:store},list);
+  assert.equal(boot.status,0,boot.stderr);
+  const reply=JSON.parse(boot.stdout);assert.equal(reply.id,17);
+  assert.ok(reply.result.tools.some(tool=>tool.name==='omniroute_ccr_retrieve'));
+  assert.equal(fs.existsSync(store),false);
+});

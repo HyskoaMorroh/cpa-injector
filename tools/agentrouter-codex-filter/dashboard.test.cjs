@@ -685,6 +685,9 @@ test('learning table shows local errors without attribution and warns for stale 
   scope.renderObserver(observer,snapshot);assert.match(el('observerStatus').textContent,/快照过期/);
   assert.match(el('observerHint').textContent,/2026-01-01.*待续读.*503/);
   assert.match(el('observerLocalErrors').innerHTML,/demo.*单次输出未完成/);
+  observer.codexErrors[0].responseUsage={input:321,output:700,total:1021,verifiedDelta:true};
+  scope.renderObserver(observer,snapshot);
+  assert.match(el('observerLocalErrors').innerHTML,/输入 321.*输出 700.*与累计差一致.*未推定输出预算/);
   assert.doesNotMatch(el('observerLocalErrors').innerHTML,/private-body|secret-name/);
   scope.renderObserver(observer,{...snapshot,generatedAt});assert.match(el('observerStatus').textContent,/待续读/);
   scope.renderObserver(null,snapshot);assert.doesNotMatch(el('observerLocalErrors').innerHTML,/demo/);

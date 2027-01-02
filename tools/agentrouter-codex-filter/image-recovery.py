@@ -43,6 +43,7 @@ _IMAGE_LIMIT_FACTORS = {
 
 
 _COMPETING_REJECTION = re.compile(
+    r'\bpayment[ _-]+(?:required|failed)\b|\binsufficient[ _-]+funds\b|(?:需要|要求|请先)(?:付款|付费|支付|充值)|'
     r'too[ _-]many[ _-]requests|content[ _-](?:filter|policy|moderation)|safety[ _-](?:policy|filter|violation)|'
     r'(?:auth[ _-])?token[ _-](?:expired|invalid|revoked)|(?:expired|invalid|revoked)[ _-](?:access[ _-])?token|'
     r'unsupported[ _-](?:images?(?![ _-]size(?![a-z_]))|media[ _-]type)|(?:unsupported|invalid)[ _-](?:(?:mime|file)[ _-](?:type|format)|base64|image[ _-]data)|images?[ _-](?:(?:parse|decod(?:e|ing))[ _-](?:error|failed)|cannot[ _-]be[ _-]decoded)|corrupt(?:ed)?[ _-]image(?![a-z])|images?[ _-](?:(?:is|are)[ _-])?(?:corrupt(?:ed)?|damaged|malformed)(?![a-z])|(?:图片|图像)(?:文件)?(?:已|已经)?(?:损坏|破损|无效)|token[ _-]limit[ _-]exceeded|images?[ _-]too[ _-]small|(?:图片|图像)(?:尺寸|大小)?过小|invalid[ _-]image[ _-]format|image[ _-]moderation|'
@@ -83,8 +84,29 @@ _IMAGE_AMBIGUOUS = re.compile(
     r'每(?:条消息|条信息|批|账户|用户|次调用|个会话|秒|分钟|小时|天|日|周|月))', re.I)
 
 
+_DISCLAIMED_IMAGE_LIMIT = re.compile(
+    r'(?:\b(?:no|without)\s+(?:[a-z_-]+[ -]){0,5}(?:caps?|limits?|ceilings?|upper bounds?|maximums?)\b|\b(?:caps?|limits?|ceilings?|upper bounds?|maximums?)\s+(?:(?:is|are|was|were|has|have|been|now|no longer)\s+){0,4}(?:disabled|revoked|rescinded|lifted|removed|withdrawn|inactive|not applicable|not in effect)\b|\bno longer (?:limited|restricted|capped|enforced)\b|\b(?:per|each|every)\s+(?:account|user|api[ -]?key|tenant|client)s?\b|(?:未设(?:定|置)?|不存在|无|没有|不设|已解除|已取消)(?:单图|单张|图片|图像|大小|容量|字节数?|上游|硬性|强制|会话|轮数|轮次|次数|输入项|上下文|的){0,6}(?:上限|限制|封顶)|不再限(?:定|制)|不限(?:轮数|轮次|次数|大小|制)|(?:轮次|轮数|次数|大小|容量|字节数?)不限|不封顶|不受(?:此|该|本)?限制|(?:限制|上限)(?:已(?:经)?(?:被)?(?:解除|取消|移除|废止)|不适用|无效)|仅用于(?:说明|示例)|(?:可以|允许|可)(?:超过|大于)|\b(?:more|greater|larger) than\s+[\d.,]+\s*(?:bytes?|[KMGT]i?B)\s+(?:is|are)\s+(?:acceptable|allowed|permitted)\b)'
+    r'|(?:\b(?:maximum|max)\s+(?:context\s+(?:length|size|window)|of\s+[\d,]+\s+items\s+allowed\s+in\s+input)\b|\breached\s+[\d,]+\s+model turns?\b|上下文(?:长度|窗口)?(?:的)?(?:限制|上限|最大长度)|已(?:回复|达)\s*\d+\s*轮)', re.I)
+
+
 def _ambiguous_image_scope(text):
+    if _DISCLAIMED_IMAGE_LIMIT.search(text):
+        return True
     return _IMAGE_AMBIGUOUS.search(re.sub(r'\b(?:must\s+not\s+exceed|no\s+more\s+than)\b', '', text, flags=re.I))
+
+
+def _replay_json(raw):
+    """A duplicate key can hide an action, a competing limit or a refusal."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('ambiguous JSON members')
+        return result
+
+    def reject_constant(_):
+        raise ValueError('invalid JSON constant')
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
 
 
 def _ops_rejection_codes(policy):
@@ -104,14 +126,14 @@ def _ops_rejection_codes(policy):
 def _provider_rejection(item, rejection_codes):
     if item.get('is_business_limited') is True:
         return True
-    for key in ('upstream_status_code', 'upstream_error_code', 'code', 'type', 'status', 'http_status', 'status_code', 'reason'):
+    for key in ('upstream_status_code', 'upstream_error_code', 'code', 'type', 'status', 'http_status', 'status_code', 'http_status_code', 'reason', 'codex_error_info'):
         code = item.get(key)
         if not isinstance(code, (int, str)):
             continue
         code = str(code).lower().strip()
         if (code in rejection_codes or code in ('401', '402', '403', '429')
                 or re.fullmatch(r'payment[ _-](?:required|failed)|insufficient[ _-]funds|subscription_error|permission_error', code)
-                or (key == 'upstream_error_code' and _COMPETING_REJECTION.search(code))):
+                or _COMPETING_REJECTION.search(code)):
             return True
     return False
 
@@ -122,6 +144,7 @@ def _replay_conflict(value, *, image=False, rejection_codes=frozenset()):
         return True
     # Follow diagnostic containers only. Do not inspect prompts, history or echoed requests.
     pending = [value]
+    diagnostics = set()
     for index, item in enumerate(pending):
         if index >= 64:
             return True
@@ -131,18 +154,34 @@ def _replay_conflict(value, *, image=False, rejection_codes=frozenset()):
             pending.extend(item)
             continue
         if isinstance(item, str):
+            if item.lstrip().startswith(('{', '[')):
+                try:
+                    pending.append(_replay_json(item))
+                except (ValueError, RecursionError):
+                    return True
+                continue
             if _COMPETING_REJECTION.search(item) or (image and _ambiguous_image_scope(item)):
                 return True
+            if image:
+                diagnostics.add(item)
             continue
         if not isinstance(item, dict):
             continue
-        pending.extend(item[key] for key in ('response', 'error', 'errors', 'cause', 'detail', 'details', 'inner_error', 'incomplete_details')
+        pending.extend(item[key] for key in ('response', 'error', 'errors', 'cause', 'detail', 'details', 'inner_error', 'incomplete_details',
+                                              'upstream_error_message', 'error_message', 'codex_error_info',
+                                              'reason', 'upstream_message', 'upstream_error_detail')
                        if isinstance(item.get(key), (list, dict, str)))
         if _provider_rejection(item, rejection_codes):
             return True
         if any(str(item.get(key)) in ('401', '402', '403', '429') for key in ('status', 'status_code', 'http_status', 'code')):
             return True
         event_type = item.get('type')
+        if (item.get('required_action') is not None or item.get('incomplete_details') is not None
+                or item.get('status') == 'requires_action' or item.get('retryable') is False
+                or item.get('retry_after_ms') not in (None, 0, '0')
+                or (isinstance(event_type, str) and event_type.endswith(('_call', '_call_output', '_tool_result')))
+                or (image and any(item.get(key) is not None for key in ('turn_limit', 'max_turns', 'maximum_turns')))):
+            return True
         if isinstance(event_type, str) and event_type.startswith('response.') and event_type not in (
                 'response.created', 'response.in_progress', 'response.failed'):
             return True
@@ -154,10 +193,19 @@ def _replay_conflict(value, *, image=False, rejection_codes=frozenset()):
                 or (isinstance(usage, dict) and any(usage.get(key) not in (None, 0, '0')
                                                     for key in ('output_tokens', 'completion_tokens')))):
             return True
-        for field in ('code', 'type', 'message', 'detail', 'reason', 'error'):
+        for field in ('code', 'type', 'message', 'detail', 'reason', 'error', 'upstream_error_message', 'error_message', 'codex_error_info'):
             text = item.get(field)
             if isinstance(text, str) and (_COMPETING_REJECTION.search(text) or (image and _ambiguous_image_scope(text))):
                 return True
+            if image and isinstance(text, str):
+                diagnostics.add(text)
+    figures = set()
+    for text in diagnostics:
+        if re.search(r'[\ud800-\udfff]', text):
+            return True
+        figures.update(_image_size_evidence(text)[1])
+        if len(figures) > 1:
+            return True
     return False
 
 
@@ -188,24 +236,7 @@ def _scaled_image_bytes(number, unit):
         return number * _IMAGE_LIMIT_FACTORS[unit]
 
 
-def _image_limit_from_error(body: bytes, *, for_retry=False, ops_rejections=None) -> int | None:
-    """Read only an explicitly rejected per-image byte cap, never an observed size."""
-    rejection_codes = frozenset() if ops_rejections is None else _ops_rejection_codes(ops_rejections)
-    if rejection_codes is None:
-        return None
-    if not isinstance(body, bytes) or len(body) > _ERROR_PREFIX_BYTES:
-        return None
-    text = body.decode('utf-8-sig', 'replace').strip()
-    if text.startswith('<'):
-        return None
-    if text.startswith(('{', '[')):
-        try:
-            text = _error_message_text(json.loads(text), rejection_codes=rejection_codes)
-        except (ValueError, RecursionError):
-            return None
-    # A qualification in a following sentence still applies to this rejection.
-    if not text or _COMPETING_REJECTION.search(text) or _ambiguous_image_scope(text):
-        return None
+def _image_size_evidence(text):
     # Distinguish a reported file size from a separately identified actual cap.
     explicit = re.fullmatch(
         rf"(?:此|该)?(?:图片|图像)(?:大小)?(?:超过|大于|为)\s*{_IMAGE_LIMIT_NUMBER}\s*(?:{_IMAGE_LIMIT_UNIT}|字节)"
@@ -223,6 +254,28 @@ def _image_limit_from_error(body: bytes, *, for_retry=False, ops_rejections=None
         '', text, flags=re.I)
     figures = {_scaled_image_bytes(Decimal(match['number'].replace(',', '')), match['unit'].lower())
                for match in re.finditer(_IMAGE_LIMIT_VALUE, stripped, re.I)}
+    return text, figures
+
+
+def _image_limit_from_error(body: bytes, *, for_retry=False, ops_rejections=None) -> int | None:
+    """Read only an explicitly rejected per-image byte cap, never an observed size."""
+    rejection_codes = frozenset() if ops_rejections is None else _ops_rejection_codes(ops_rejections)
+    if rejection_codes is None:
+        return None
+    if not isinstance(body, bytes) or len(body) > _ERROR_PREFIX_BYTES:
+        return None
+    text = body.decode('utf-8-sig', 'replace').strip()
+    if text.startswith('<'):
+        return None
+    if text.startswith(('{', '[')):
+        try:
+            text = _error_message_text(_replay_json(text), rejection_codes=rejection_codes)
+        except (ValueError, RecursionError):
+            return None
+    # A qualification in a following sentence still applies to this rejection.
+    if not text or _COMPETING_REJECTION.search(text) or _ambiguous_image_scope(text):
+        return None
+    text, figures = _image_size_evidence(text)
     if len(figures) != 1:
         return None
     limits = set()
