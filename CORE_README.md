@@ -592,10 +592,11 @@ token.
   `tests.test_add_new_upstreams` 21 passed, and the actual CLI command
   exited 0 after 192.8 seconds for 129 accounts (no missing upstream, so no
   output file was written by design).
-- **Scope:** the injector generator files are excluded by
-  `.git/info/exclude`; this is a local source fix and has not been pushed to
-  any remote. The old `CPA配置生成器.exe` predates V8 support and was not
-  rebuilt. Run the source GUI/CLI to use the fix.
+- **Scope update (later 2027-01-02):** the generator core source was
+  subsequently published, and the GUI V8 fixes are in pushed commits
+  `8237a94…` / `a50281d…`. The desktop EXEs were rebuilt and replaced locally
+  (see "V8 GUI generation and group-priority fixes" below). The old statement
+  that the GUI EXE was not rebuilt no longer applies.
 - Full receipts and boundaries are in
   `docs/V8凭据路径契约归一化修复-20270102.md` and tutorial section 74.
 
@@ -749,6 +750,66 @@ token.
   generator `92b0685…` passed Generator run `53248765009`; filter integration `e4c2983…` was superseded after its core run failed on the new Pirten 1.17.1 unit fixture, and fix `584bbf8…` passed core run `53249865050` (core + dispatch, updated 2027-01-02T04:47:40Z). Downstream cpa2 run `53250168135` succeeded and published filter index `sha256:b3a0b6155b9a1d3593af904af0031f45d5f58004f5997b2902f027fcf3cde460` (revision `60fd576…`, source.injector `584bbf8…`). Read-only VPS checks at 2027-01-02T06:03:23Z/06:03:30Z found ARM1 and ARM2 filter v66 with injector `584bbf8…`, both healthy. ARM1 runtime/config-sync were automatically promoted by the updater to revision `60fd576…` at 05:33:51Z (containers restarted 05:32:01Z); runtime returned `ready` with binary/expected/consumer `96d7d7bb…` and activeRequests=4. The updater at `60fd576…` acquired idle admission at 05:31:36Z after 77590 non-blocking probes, was not stopped or pinned, and no manual drain was performed. README/使用说明/AGENTS/docs are excluded by this checkout's `.git/info/exclude`; they were synchronized locally but not force-added, so this tracked CORE_README is the repository-visible documentation receipt.
 - Workspace boundary: the publication receipt covers committed revision `584bbf8…` only. Other sessions continued writing uncommitted filter changes and new files in this checkout after that commit; they were intentionally left untouched, are not included here, and require separate audit, tests and a commit.
 - Details: `docs/未提交增量整合与过滤器v66-20270102.md` and tutorial section 77, including the newly added figure 77-2 `docs/images/runtime-promotion-final-20270102.svg` (publication and automatic-promotion timeline).
+
+## V8 GUI generation and group-priority fixes (2027-01-02)
+
+- The operator's `config.yaml` is already V8: `config-version: 8`, provider
+  groups under `api-keys.<family>`, plus `oauth.providers` and `upstream`.
+  Official CLIProxyAPI v8.2.1 (commit `42fa467…`) saves V8 through the
+  management `SaveConfigPreserveComments(..., migrateV8)` path when
+  `ConfigV8ContextKey` is set, and CPAMP's V8 writer emits the same layout.
+  This is not a load-time rename; a V8 input must be auto-detected.
+- Pushed commits `8237a94…` and `a50281d…` make the GUI detect V8 input,
+  default-check the V8 export box, and use `config.official.v8.yaml` /
+  `config.official.add-only.v8.yaml` for output naming. The previous
+  packaged EXE (2026-12-19) embedded an older converter that left
+  `oauth.providers` residual and was rejected by the layout guard; the new
+  build was verified against the real config in read-only dry-run mode.
+- The `PriorityTab` previously read only legacy top-level sections, so a V8
+  config showed zero upstreams for all four types. Core now provides
+  `is_v8_document()`, `v8_priority_hosts()`, and
+  `normalize_v8_priorities_in_lines()`, with
+  `normalize_priorities_in_lines()` dispatching to the V8 path. Groups are
+  aggregated by host; group-level priority is the default, explicit non-null
+  key-level priority values are rewritten too, and null key values inherit.
+  `openai-compatibility` uses the provider-group priority (its official key
+  struct has no priority field). Missing group priorities are inserted after
+  `base-url`; edits use PyYAML `compose()` marks so comments and all
+  non-priority lines remain byte-for-byte unchanged. Anchors/aliases,
+  multiline scalars, non-integers and missing `keys` lists fail closed.
+- Verification on the real 13,183-line config: 13,186 lines after in-memory
+  normalization (3 missing codex group priorities inserted); 165 priority
+  lines rewritten; 454 comments unchanged; zero non-priority line changes;
+  top-level/provider/group/key shapes unchanged. The four GUI types resolve
+  to Claude 3 hosts/12 keys, Codex 27/127, Gemini 4/27, OpenAI-compatible
+  21/89 — 55 hosts and 255 keys total. `tests.test_v8_priority` has 9 new
+  passing tests; related Python regressions 33 passed. The full 2284-test
+  Windows run had 7 errors: 5 pre-existing Chrome/Playwright timeouts and 2
+  full-suite temporary-state errors in a parallel-added
+  `test_entry_rebuild_lossless` case that passed 26/26 in isolation; no V8/GUI
+  test failed.
+- Packaged EXEs rebuilt from an isolated copy of the worktree: GUI
+  `2CF4E2745728DADCCDD26A13438D6C2D9658379D2A97E27EA377D180FBE1F0E9`,
+  console `63F7710ED93A91C82F73D9B4C08FAE76725C2E1BA0F68C1CA47729F52873FC4E`,
+  inventory `FD1CAE9E5A368AB2EDB5E90A4A2BDA12782CA8BFD515D3BD6E304F422EB525A6`.
+  Root and `dist` copies were replaced after backing up the old files under
+  `_work-backups/exe-backup-20270102-priority/`. The new GUI entry code
+  contains `PriorityTab._host_summary` and the PYZ contains the V8 helpers;
+  the new console EXE dry-run exited 0 with "V8 input normalized" and
+  "self-check passed". Real Tk instantiation confirmed the V8 checkbox was
+  true and the priority tab reported 3/27/4/21 hosts. CUA visual launch was
+  blocked by an approval timeout, so no desktop screenshot was obtained; the
+  source-level Tk and embedded-bytecode checks are the interface receipt.
+- CI/publication: `c91d561..a50281d` pushed to `main`; remote head
+  `a50281de0d06912baa843c42dbd08d3e0ba23eee`; GitHub Generator core tests run
+  `53304016827` succeeded at 2027-01-02T13:29:50Z. This path does not change
+  the filter, so filter v66's published image was not touched. Our local
+  Pirten 1.18.1 capturing-group compatibility fix and its test remain
+  uncommitted with the parallel v68 filter worktree and were not pushed; the
+  desktop build snapshot includes that local worktree, not a released v66
+  filter commit.
+- Details: `docs/GUI配置生成器V8生成与优先级修复-20270102.md`, tutorial
+  section 78, and figure `docs/images/gui-v8-priority-fix-20270102.svg`.
 
 ## Automatic dynamic delivery restored (2027-01-01)
 
