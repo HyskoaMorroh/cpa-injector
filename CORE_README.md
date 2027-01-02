@@ -696,6 +696,60 @@ token.
 - Details: `docs/只新增占位与模型矩阵补全-20270102.md`,
   `docs/过滤器v65-正向增量与发布-20270102.md`, and tutorial sections 74/75.
 
+## Uncommitted integration, filter v66 and dynamic Codex catalogue (2027-01-02)
+
+- Filter `FILTER_VERSION=66`, package `12.26.0`: the previously uncommitted
+  worktree changes are integrated with the selected-policy proofs. The active
+  manifest must declare complete verified modules; an incomplete active build
+  falls back only to the verified previous snapshot and binds every consumer to
+  the same `snapshotSelection`. The Python image worker no longer reads a
+  second manifest: it consumes the parent-selected rejection policy, validates
+  it, and fails closed when it is missing or malformed.
+- Image retry remains bounded to a proven strict single-image byte limit
+  (`under/below/less than`, exact Decimal conversion, one-byte reduction at a
+  strict integral equality). Provider denials and aggregate/time-window/
+  released/exempt ambiguities veto replay. Successful/failed terminal states
+  and completion evidence cannot be forged by later events; duplicate JSON
+  keys/NaN are not learned, and `error:{}`/`incomplete_details:{}` are
+  distinguished from absent values. Heartbeats, compaction reply caps, tiny
+  windows, paused rapid refill and urgent window protection are covered.
+- The Sub2API body-limit formatter is parsed from source (quotient branch and
+  exact-byte branch), and an explicit whole-request 413 can receive one
+  no-image-reencode reduction retry at the proven lower bound, guarded by the
+  body-retry marker and the same replay/side-effect boundaries. Compression
+  catalog/async pipeline/CCR selection follows the verified build; internal
+  compression requests cannot recursively compress themselves. The
+  turn-window panel preserves inherited/hidden settings, explicit background
+  summary consent, multiline prompts and ordered custom presets, and clears
+  saved authentication only on explicit request without revealing its value.
+- Observer pagination/time-window expiry, bounded detail backlog, lock
+  ownership, UTF-8 across read boundaries, long lines, session/page cursors,
+  instance isolation, log instance metrics retry, read-only quality diagnostics
+  and Pirten privacy are included. The default Sub2API Ops `errors` view is
+  deliberately retained: business-limited/429/529 rows are excluded and the
+  observer does not request `view=all`.
+- Pirten 1.17.1 separates call limits (`次`/`次调用`: 95/100/140) from turn
+  limits (`轮`: 80/100/130/140) in `sessionLimit`. The adapter records
+  `callLimits` and `turnLimits` independently, accepts a limit only for its
+  declared unit, keeps the legacy shared-limit shape, and supports the new
+  "当前会话已达到 N 次调用"/"累计调用次数已达 N 次" messages. Parsing first
+  proves complete top-level declarations with the local syntax stripper;
+  comment/template decoys, unknown wrappers or edited expressions fail closed
+  without executing downloaded code.
+- Generator: `sdk/cliproxy/modelcatalog/codex.go` is now a dynamic source.
+  `staticModelsJSON` is parsed for explicit fields or a unique generic
+  `CodexPlans` embedding; the Go field names map to that struct's actual JSON
+  tags into `codex_plan_groups`, which `apply_contracts` binds to
+  `CODEX_GROUPS` without a `codex-*` prefix assumption. Runtime builtins remain
+  outside the embedded catalogue. Unknown/missing/malformed sources, invalid/
+  duplicate/missing tags and field conflicts fail closed.
+- Verification: filter `npm test` 621/621 (35 targeted contract tests), `npm run check` and online
+  `npm run build` exit 0; `tests.test_contracts` 27 pass; full generator
+  regression on Windows ran 2259 tests (45 skipped) and ended with 1 failure + 4 errors, all in pre-existing Windows Chrome/Playwright UI automation modules rather than generator/contract/offline-build code; the Ubuntu Generator CI run 53248765009 passed, and the theme record documents the isolated UI rechecks. Publication receipts:
+  generator `92b0685…` passed Generator run `53248765009`; filter integration `e4c2983…` was superseded after its core run failed on the new Pirten 1.17.1 unit fixture, and fix `584bbf8…` passed core run `53249865050` (core + dispatch, updated 2027-01-02T04:47:40Z). Downstream cpa2 run `53250168135` succeeded and published filter index `sha256:b3a0b6155b9a1d3593af904af0031f45d5f58004f5997b2902f027fcf3cde460` (revision `60fd576…`, source.injector `584bbf8…`). Read-only VPS checks at 2027-01-02T05:21:55Z/05:22:09Z found ARM1 and ARM2 filter v66 with injector `584bbf8…`, both healthy; ARM1 runtime returned `ready` with binary/expected/consumer `96d7d7bb…`, runtime/config-sync containers remained at revision `d9d1e29…`, and the updater at `60fd576…` was still waiting inside its non-blocking idle-window observation for runtime/config-sync promotion (not stopped, not pinned, no manual drain). README/使用说明/AGENTS/docs are excluded by this checkout's `.git/info/exclude`; they were synchronized locally but not force-added, so this tracked CORE_README is the repository-visible documentation receipt.
+- Workspace boundary: the publication receipt covers committed revision `584bbf8…` only. Other sessions continued writing uncommitted filter changes and new files in this checkout after that commit; they were intentionally left untouched, are not included here, and require separate audit, tests and a commit.
+- Details: `docs/未提交增量整合与过滤器v66-20270102.md` and tutorial section 77.
+
 ## Automatic dynamic delivery restored (2027-01-01)
 
 - The automatic delivery path is live again and remains dynamic: each
