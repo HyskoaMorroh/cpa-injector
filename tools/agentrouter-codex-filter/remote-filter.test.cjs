@@ -18,7 +18,7 @@ const {createHash} = require('node:crypto');
 const remote = require('./remote-filter.cjs');
 const {normalizeContextGuardOptions} = require('./context-guard.cjs');
 const {Recorder} = require('./metrics.cjs');
-const {isProxyLoopTarget} = require('./proxy.cjs');
+const {isProxyLoopTarget, FILTER_VERSION} = require('./proxy.cjs');
 const {listenTestServer} = require('./test-loopback.cjs');
 
 const ROOT = __dirname;
@@ -670,7 +670,7 @@ test('remote service streams SSE, preserves Host, allows browser Origin, passes 
   assert.equal(health.status, 200);
   assert.equal(health.json.ok, true);
   assert.equal(health.json.service, remote.REMOTE_SERVICE);
-  assert.equal(health.json.filterVersion, 65);
+  assert.equal(health.json.filterVersion, FILTER_VERSION);
   assert.equal(health.json.upstream, stub.origin);
   assert.equal(health.json.guard.enabled, true);
   assert.equal(health.json.guard.turnLimit, 90);
@@ -846,7 +846,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
   });
   assert.equal(snapshot.status, 200);
   assert.ok(snapshot.json.snapshot.totals.requests >= 1);
-  assert.equal(snapshot.json.state.filterVersion, 65);
+  assert.equal(snapshot.json.state.filterVersion, FILTER_VERSION);
   assert.equal(snapshot.json.state.state, 'filtering');
   assert.equal(snapshot.json.state.upstream, stub.origin);
   assert.equal(snapshot.json.state.contextGuard.enabled, true);
@@ -904,7 +904,7 @@ test('remote observatory serves the Sub2API login page, protects live data and r
     assert.ok(dataLine, 'SSE frame carries a snapshot');
     return JSON.parse(dataLine.slice(6));
   });
-  assert.equal(payloads[0].state.filterVersion, 65);
+  assert.equal(payloads[0].state.filterVersion, FILTER_VERSION);
   assert.ok(payloads[1].snapshot.totals.requests >= 1);
   assert.equal(payloads[1].state.observer.status, 'ready');
   assert.equal(payloads[1].state.observer.counts.channels, 0);
@@ -1978,6 +1978,10 @@ test('two tenants with identical thread/session/body keep isolated session and w
     [keyA, keyB, 'shared-thread', 'identical private body', routeId], 'tenant health/metrics');
   assertNoSecrets({'stdout.log': service.rawStdout.join('\n')}, [keyA, keyB, 'shared-thread', 'identical private body', routeId], 'tenant logs');
   assert.equal(service.rawStdout.join('\n').includes('Bearer '), false, 'Authorization must never be logged');
+  const loggedRequests = service.logs.filter(row => row.requestId != null);
+  assert.ok(loggedRequests.length > 0);
+  assert.match(loggedRequests[0].logInstance, /^[a-f0-9]{24}$/);
+  assert.equal(new Set(loggedRequests.map(row => row.logInstance)).size, 1);
 });
 
 test('x-cpa-route-id limit evidence is learned into hashed accounts and no raw id is persisted', {timeout: 30000}, async t => {
@@ -2084,7 +2088,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const selfJson = JSON.parse(selfCheck.stdout.trim().split(/\r?\n/).pop());
   assert.equal(selfJson.event, 'self-check');
   assert.equal(selfJson.ok, true);
-  assert.equal(selfJson.filterVersion, 65);
+  assert.equal(selfJson.filterVersion, FILTER_VERSION);
   assert.equal(selfJson.upstream, stub.origin);
   assert.equal(selfJson.policyPath, policyPath);
   assert.equal(selfJson.guard.enabled, true);
@@ -2117,7 +2121,7 @@ test('CLI --self-check and --healthcheck succeed on valid configuration and fail
   const healthJson = JSON.parse(healthy.stdout.trim().split(/\r?\n/).pop());
   assert.equal(healthJson.event, 'healthcheck');
   assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.filterVersion, 65);
+  assert.equal(healthJson.filterVersion, FILTER_VERSION);
   assert.equal(healthJson.upstream, stub.origin);
 
   // A closed loopback port must make --healthcheck fail.
@@ -2179,4 +2183,35 @@ test('proxy loop guard is host-aware when a Docker service shares the local nume
   assert.equal(isProxyLoopTarget(new URL('http://[::1]:8080'), localPort), true);
   assert.equal(isProxyLoopTarget(new URL('http://127.0.0.1:8081'), localPort), false);
   assert.equal(isProxyLoopTarget(new URL('https://127.0.0.1:443'), 443), true);
+});
+
+
+test('a transient metrics rename failure recovers without another client request', {timeout:15000}, async t=>{
+  const stub=await startSseStub(t);
+  const stateDir=fs.mkdtempSync(path.join(os.tmpdir(),'cpa-flush-test-'));
+  const rows=[];
+  const app=await remote.startRemoteFilter(cleanEnv({REMOTE_FILTER_PORT:'0',REMOTE_FILTER_HOST:'127.0.0.1',
+    REMOTE_FILTER_METRICS_FLUSH_MS:'60000',REMOTE_FILTER_UPSTREAM:stub.origin,REMOTE_FILTER_STATE_DIR:stateDir}),
+    {output:{write:line=>rows.push(JSON.parse(line))}});
+  const rename=fs.renameSync;
+  let busy=2;
+  try {
+    fs.renameSync=function(source,target) {
+      if (target===app.files.metrics && busy>0) {
+        busy--;
+        throw Object.assign(new Error('temporary file contention'),{code:'EBUSY'});
+      }
+      return rename.call(fs,source,target);
+    };
+    const response=await requestRaw('http://127.0.0.1:'+app.port,'/v1/responses',{
+      headers:{authorization:'Bearer test-key','content-type':'application/json'},body:{model:'fixture',input:'test'}});
+    assert.equal(response.status,200);
+    await waitFor(()=>rows.some(row=>row.event==='metrics-flush-error'));
+    await waitFor(()=>readJsonFile(app.files.metrics)?.totals.requests===1);
+    assert.equal(busy,0);assert.equal(stub.requests.length,1);
+    assert.equal(rows.filter(x=>x.event==='metrics-flush-error').length,2);
+  } finally {
+    fs.renameSync=rename;
+    await app.shutdown('test');await removeTemp(stateDir);
+  }
 });

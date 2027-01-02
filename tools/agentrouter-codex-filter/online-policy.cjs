@@ -8,7 +8,7 @@ const {verifiedSnapshot} = require('./compression.cjs');
 
 function readBuild(runtime = path.join(__dirname, '.runtime')) {
   const active = loadManifest(runtime, 'upstream-sync.json');
-  const ready = manifest => manifest.delays && manifest.retryPolicy && manifest.replay &&
+  const ready = manifest => manifest.modulesReady===true && manifest.delays && manifest.retryPolicy && manifest.replay &&
     manifest.rapidRefill && Number.isSafeInteger(manifest.streamWaitBudgetMs);
   if (ready(active)) return {...active,retrySource:'active'};
   const backup = loadManifest(runtime, 'upstream-sync.previous.json');
@@ -25,12 +25,51 @@ function loadManifest(runtime, filename) {
   let state;
   try { state = JSON.parse(fs.readFileSync(path.join(runtime, filename), 'utf8')); }
   catch { return {}; }
-  if (state.version !== 2 || !Array.isArray(state.references) || !Array.isArray(state.results)) return {};
+  if (state?.version !== 2 || !Array.isArray(state.references) || !Array.isArray(state.results)) return {};
   const verified = row => row?.ok === true && /^[a-f0-9]{40}$/i.test(row.commit);
   const refs = state.references.filter(verified);
   const result = {verifiedSources: refs.length + state.results.filter(verified).length, verifiedAt: state.lastSuccessfulAt};
+  // Bind the selected policy to its verified module revisions, even if a
+  // later online sync replaces the active manifest between two reads.
+  const manifest = Object.freeze({version:state.version,
+    injectorCommit:state.injectorCommit || state.buildCommit || state.injector || state.commit,
+    updatedAt:state.updatedAt,lastSuccessfulAt:state.lastSuccessfulAt,
+    references:Object.freeze(state.references.map(row=>Object.freeze({name:row?.name,ok:row?.ok,commit:row?.commit}))),
+    results:Object.freeze(state.results.map(row=>Object.freeze({
+    name:row?.name, ok:row?.ok, commit:row?.commit, checkedModules:row?.checkedModules, snapshotSha256:row?.snapshotSha256
+  })))});
+  const selection=result.snapshotSelection=Object.freeze({file:filename,manifest});
+  // A subset (including an empty array) cannot make a complete build. Use
+  // the same declaration as the synchronizer, not a parallel list of versions.
+  result.modulesReady = false;
+  try {
+    const declaration = require('./upstream-sources.json');
+    const complete = (rows,required) => Array.isArray(required) && required.length>0 &&
+      new Set(required.map(r=>r.name)).size===required.length && rows.length===required.length &&
+      required.every(spec=>rows.filter(row=>row.name===spec.name && verified(row)).length===1);
+    result.modulesReady = complete(manifest.results,declaration.sources) &&
+      complete(manifest.references,declaration.references) &&
+      manifest.results.every(row=>verifiedSnapshot(runtime,row.name,selection));
+  } catch { /* A missing declaration must not disable status or stop. */ }
   const ingressSources = state.references.filter(row => row?.name === 'sub2api');
   const ingress = ingressSources.length===1 && verified(ingressSources[0]) && ingressSources[0].ingressCapacity;
+  const bodySource=ingressSources.length===1 && verified(ingressSources[0]) && ingressSources[0];
+  const bodyLimit=bodySource?.bodyLimit;
+  if (bodyLimit && Array.isArray(bodySource.files) && bodySource.files.filter(file=>
+      file?.path==='backend/internal/pkg/httputil/body_read_error.go' && /^[a-f0-9]{64}$/.test(file.sha256)).length===1 &&
+      typeof bodyLimit.prefix==='string' && /^Request body (?:is )?too large[,;:.]? (?:limit|maximum)(?: is|:| of)? $/.test(bodyLimit.prefix) &&
+      typeof bodyLimit.unit==='string' && /^[KMGT]i?B$/.test(bodyLimit.unit) &&
+      Number.isSafeInteger(bodyLimit.factor) && bodyLimit.factor>1 && bodyLimit.factor<=2**40) {
+    result.bodyLimit=Object.freeze({prefix:bodyLimit.prefix,unit:bodyLimit.unit,factor:bodyLimit.factor});
+  }
+  const pageSize = ingressSources.length===1 && verified(ingressSources[0]) && ingressSources[0].opsPageSize;
+  if (Number.isSafeInteger(pageSize) && pageSize>0 && pageSize<=10000) result.opsPageSize=pageSize;
+  const rejections = ingressSources.length===1 && verified(ingressSources[0]) && ingressSources[0].opsRejections;
+  if (rejections && ['auth','business'].every(key=>Array.isArray(rejections[key]) && rejections[key].length>0 &&
+      rejections[key].length<=256 && rejections[key].every(code=>typeof code==='string' && /^[a-z0-9_]{1,80}$/.test(code))) &&
+      new Set([...rejections.auth,...rejections.business]).size===rejections.auth.length+rejections.business.length) {
+    result.opsRejections = Object.freeze({auth:Object.freeze([...rejections.auth]),business:Object.freeze([...rejections.business])});
+  }
   if (ingress && Number.isSafeInteger(ingress.retryAfterSeconds) && ingress.retryAfterSeconds > 0
       && ingress.retryAfterSeconds <= 86400 && Array.isArray(ingress.messages) && ingress.messages.length === 2
       && ingress.messages.every(s=>typeof s==='string' && /^request body [\w ,.;:-]{1,180}$/i.test(s)
@@ -62,7 +101,7 @@ function loadManifest(runtime, filename) {
     result.retryCommit = retry.commit;
     if (policy) result.retryPolicy = policy;
   }
-  try { result.pirten = require('./pirten-adapter.cjs').loadPirten(runtime); }
+  try { result.pirten = require('./pirten-adapter.cjs').loadPirten(runtime,selection); }
   catch { result.pirten = null; }
   const replay = refs.find(row=>row.name==='headroom')?.replay;
   if (replay?.checkSent === true && /^[a-z0-9-]{1,80}$/.test(replay.veto) && Array.isArray(replay.overloads)
@@ -74,14 +113,22 @@ function loadManifest(runtime, filename) {
   const config = cc?.rapidRefill;
   if (config && [config.window, config.consecutive, config.minTurns, config.failureLimit].every(n => Number.isSafeInteger(n) && n > 0 && n <= 1000)
       && config.share > 0 && config.share <= 1) result.rapidRefill = config;
-  const source = state.results.find(row => row.name === 'magpie-save-xingchi-100');
+  const source = state.results.find(row => row?.name === 'magpie-save-xingchi-100');
   if (verified(source) && source.checkedModules > 0) {
     try {
-      const root = verifiedSnapshot(runtime,source.name)?.root;
-      if (!root) return result;
+      const root = verifiedSnapshot(runtime,source.name,selection)?.root;
+      if (!root) { result.modulesReady=false;return result; }
       const policy = require(path.join(root, 'src', 'policy.js'));
       if (typeof policy.compacting === 'function' && typeof policy.historyReplies === 'function') result.policy = policy;
     } catch { /* The local compatibility guard stays available while a build is repaired. */ }
+  }
+  result.modulesReady = Boolean(result.modulesReady && result.pirten?.privacy && result.policy);
+  if (result.modulesReady) {
+    try {
+      const compression = verifiedSnapshot(runtime,'magpie-compress-core',selection);
+      const entry = require(path.join(compression.root,'compress-core.middleware.js'));
+      result.modulesReady = typeof entry.onRequest === 'function';
+    } catch { result.modulesReady = false; }
   }
   return result;
 }

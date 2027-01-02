@@ -135,3 +135,80 @@ test('history refusals are counted once per request and recover only after dispa
   assert.deepEqual([metrics.encryptedRejected,metrics.encryptedRecovered,metrics.encryptedFailed],[3,1,0]);
   assert.deepEqual([current.signatureRejected,current.signatureRecovered,current.encryptedRejected,current.encryptedRecovered],[1,0,2,1]);
 });
+
+
+test('process-local request numbers cannot cross-match instance, legacy or invalid identities', async () => {
+  const a='a'.repeat(24), b='b'.repeat(24);
+  const log=(logInstance,event,data={})=>line(event,1,{logInstance,...data});
+  const initial=[log(a,'request-started',{maxOutputTokens:35}), log(a,'transport-error',{code:'ECONNRESET'}),log(a,'retry-dispatched')];
+  const leaked=await summarize([...initial,log(b,'request-finished',{outcome:'success'}),finish(1,'success'),log('bad','request-finished',{outcome:'success'})]);
+  assert.deepEqual([leaked.success,leaked.recovered,leaked.unfinished,leaked.unmatched],[0,0,1,2]);
+  const interleaved=[...initial,log(b,'listening'),log(b,'request-started',{maxOutputTokens:18}),
+    log(a,'response-incomplete',{reason:'max_output_tokens',usage:{output_tokens:35}}),log(b,'request-finished',{outcome:'success'}),
+    log(a,'request-finished',{outcome:'failed'})];
+  const {metrics,current}=await summarize(interleaved,0,false,true);
+  assert.deepEqual([metrics.started,metrics.failed,metrics.success,metrics.unfinished,metrics.unmatched,metrics.equalOutput,metrics.recovered],[2,1,1,0,0,1,0]);
+  assert.deepEqual(current,await summarize(interleaved,0,true));
+  assert.deepEqual([current.success,current.failed,current.unmatched,current.incomplete],[1,0,0,0]);
+});
+
+
+test('a stop ends only its own pending work, including legacy request numbers',async()=>{
+  for(const name of ['stopped','remote-filter-stopped']) {
+    const data=[line('listening'),start(1),line('retry-dispatched'),line(name),finish(1,'success')];
+    const summary=await summarize(data,0,false,true);
+    for(const metrics of [summary.metrics,summary.current,await summarize(data,0,true)]) {
+      assert.deepEqual([metrics.recovered,metrics.unfinished,metrics.unmatched],[0,1,1]);
+    }
+  }
+});
+
+
+test('local compact delivery cannot count as 524 or transport recovery and image retry stops are explicit',async()=>{
+  const rows=[line('request-started',1,{nativeCompaction:true}),line('upstream-http-error',1,{status:524}),
+    line('transport-error',1,{retryable:false,retryBlockedBy:'image-already-retried'}),line('retry-dispatched'),
+    line('native-compaction-local-fallback'),line('native-compaction-local-fallback'),finish(1,'success'),
+    start(2),line('native-compaction-local-fallback',2),finish(2,'canceled')];
+  const both=await summarize(rows,0,false,true);
+  for(const s of [both.metrics,both.current]){
+    assert.deepEqual([s.success,s.canceled,s.retried,s.recovered,s.http524Recovered,s.compact524Recovered,s.transportRecovered,s.compactionLocalDelivered],[1,1,1,0,0,0,0,1]);
+    assert.deepEqual(s.transportBlocks,{'image-already-retried':1});
+  }
+});
+
+
+test('new recovery, quality, privacy and compaction signals count once per instance and verify final delivery',async()=>{
+ const events=[];
+ for(const logInstance of ['a'.repeat(24),'b'.repeat(24)]) {
+  const emit=(event,fields={})=>events.push(line(event,1,{logInstance,...fields}));
+  emit('listening');emit('request-started');
+  for(let i=0;i<2;i++) {
+   emit('http-error',{errorCode:'request_body_limit',status:413,limitBytes:344,limitFloor:true});
+   emit('request-body-limit-retry');emit('turn-window-quality',{missing:['tools','tools','fixture-not-public','__proto__'],counts:{user:1,assistant:0},tools:0});
+   emit('history-privacy-applied',{delegated:4,results:1,calls:-1,replies:'2'});
+   emit('context-guard-rapid-refill');emit('context-guard-compact-pause');
+  }
+  if(logInstance.startsWith('b'))emit('response-incomplete',{reason:'max_output_tokens'});
+  emit('request-finished',{outcome:'success'});
+ }
+ events.push(start(8),line('http-error',8,{errorCode:'official_cpa_runtime_update_in_progress',status:503}),line('retry-dispatched',8),finish(8,'success'));
+ events.push(start(9),line('image-limit-retry',9),finish(9,'failed'));
+ const {metrics:m,current:c}=await summarize(events,0,false,true);
+ assert.deepEqual(m,await summarize(events));assert.deepEqual(c,await summarize(events,0,true));
+ assert.deepEqual([m.bodyRejected,m.bodyRetried,m.bodyRecovered,m.bodyFloor,m.busy,m.busyRecovered,m.imageRetried,m.imageRecovered],[2,2,1,2,1,1,1,0]);
+ assert.deepEqual([m.qualityChecks,m.privacyChanges,m.privacyRequests,m.compactPauses,m.rapidRefills,m.retried,m.recovered],[2,10,2,2,2,4,2]);
+ assert.deepEqual([c.bodyRetried,c.bodyRecovered,c.privacyChanges,c.qualityChecks],[1,0,5,1]);assert.deepEqual(c.qualityMissing,{tools:1});
+ assert.doesNotMatch(JSON.stringify(m),/fixture-not-public|__proto__/);
+});
+
+
+test('explicit retries are attributed after rejection and require genuine upstream completion',async()=>{
+ const events=[start(1),line('retry-dispatched',1),line('http-error',1,{status:503,diagnosticCode:'official_cpa_runtime_update_in_progress'}),finish(1,'success'),
+  start(2),line('http-error',2,{status:502,errorCode:'official_cpa_runtime_update_in_progress'}),line('retry-dispatched',2),finish(2,'success'),
+  start(3),line('image-limit-retry',3),line('retry-dispatched',3),finish(3,'success'),
+  start(4),line('image-limit-retry',4),line('native-compaction-local-fallback',4),finish(4,'success'),
+  start(5),line('http-error',5,{status:413,diagnosticCode:'request_body_limit'}),line('request-body-limit-retry',5),line('retry-dispatched',5),finish(5,'canceled'),
+  start(6),line('request-body-limit-retry',6,{limitFloor:true})];
+ const m=await summarize(events);
+ assert.deepEqual([m.busy,m.busyRecovered,m.imageRetried,m.imageRecovered,m.bodyRejected,m.bodyRetried,m.bodyRecovered,m.retried,m.recovered,m.unfinished],[1,0,2,1,1,2,0,6,3,1]);
+});

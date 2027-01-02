@@ -161,6 +161,11 @@ module.exports = `<!doctype html>
       <div class="kpi"><div class="v" id="guardTokens">-</div><div class="l">自动压缩 token 阈值</div></div>
     </div>
     <div class="hint" id="guardHint" style="margin-top:8px"></div>
+    <details class="turn-window-details" id="compressionDetails" hidden>
+      <summary id="compressionHeadline">压缩引擎与预设</summary>
+      <div class="hint" id="compressionPreset"></div>
+      <div class="hint" id="compressionList" style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8"></div>
+    </details>
   </div>
 
   <div class="card" id="observerCard">
@@ -175,6 +180,11 @@ module.exports = `<!doctype html>
       <div class="kpi"><div class="v" id="observerRetryEffect">-</div><div class="l">能力 400 重试恢复 / 失败</div></div>
     </div>
     <div class="hint" id="observerHint" style="margin-top:8px">工具箱菜单 29 立即学习；守护进程随智能分流自动刷新。</div>
+    <section id="observerLocalPanel" hidden>
+      <h3>本机最近报错</h3>
+      <div class="sub">按快照窗口列出最近 20 条。仅显示本机日志分类，时间接近不能证明渠道归属。</div>
+      <div id="observerLocalErrors" class="scroll"></div>
+    </section>
     <h3>渠道能力与观察计数</h3>
     <div class="scroll" id="observerChannels"></div>
     <h3>本机 Codex 报错 ↔ 上游账号证据</h3>
@@ -198,6 +208,7 @@ module.exports = `<!doctype html>
     <h3>当前学习规则</h3>
     <div class="scroll" id="learnedTurnRules"></div>
     <h3>最近活动</h3>
+    <div class="sub">启用质量检查后可查看原始用户轮次、助手轮次、工具调用次数和缺项。检查只读，不调整预算。</div>
     <div class="scroll" id="localTurnRows"></div>
     <h3>独立 Magpie 插件</h3>
     <div class="sub">独立插件事件单独统计，不并入上方过滤器请求总数。插件离线时本机记录仍可用。</div>
@@ -261,6 +272,7 @@ module.exports = `<!doctype html>
     different_azure: '历史状态与上游资源不兼容', rate_limit: '上游限流', stream_incomplete: '断流/超时',
     'response_incomplete:max_output_tokens': 'incomplete / max_output_tokens（比较同请求预算与 usage）',
     upstream_turn_limit_rejected: '上游会话轮次硬限制（未换 ID 重放）',
+    request_body_limit: '整份请求体上限', official_cpa_runtime_update_in_progress: '运行时正在更新',
     request_body_buffering_capacity: '上游暂时无法缓冲请求体', server_is_overloaded: '上游过载',
     upstream_response_stream_interrupted: '上游响应流中断',
     upstream_http2_stream_error: '上游 HTTP/2 流错误',
@@ -304,12 +316,21 @@ module.exports = `<!doctype html>
   }
   var el = function (id) { return document.getElementById(id); };
   var TURN_WINDOW_URL = '${turnWindowOrigin}';
+  var turnProbeSequence = 0, turnProbeController = null;
   function updateTurnWindowPanel(loadFrame) {
-    return fetch(TURN_WINDOW_URL + '/health', {cache: 'no-store', redirect: 'error'}).then(function (response) {
+    var sequence = ++turnProbeSequence;
+    if (turnProbeController) turnProbeController.abort();
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    turnProbeController = controller;
+    var options = {cache: 'no-store', redirect: 'error'};
+    if (controller) options.signal = controller.signal;
+    var timer = controller && typeof setTimeout === 'function' ? setTimeout(function () { controller.abort(); }, 3000) : null;
+    return fetch(TURN_WINDOW_URL + '/health', options).then(function (response) {
       if (!response.ok) throw new Error('轮次窗口服务不可用');
       return response.json();
     }).then(function (health) {
-      if (health.ok !== true || health.provider !== 'turn-window') throw new Error('本机端口不是轮次窗口服务');
+      if (sequence !== turnProbeSequence) return false;
+      if (health.ok !== true || health.provider !== 'turn-window' || (controller && controller.signal.aborted)) throw new Error('本机端口不是轮次窗口服务');
       el('turnWindowStatus').textContent = '运行中' + (health.version ? ' · v' + health.version : '');
       el('turnWindowOpenCard').hidden = false;
       el('turnWindowOpen').hidden = false;
@@ -317,12 +338,22 @@ module.exports = `<!doctype html>
       el('turnWindowStatusCard').className = 'kpi ok';
       el('turnWindowHint').textContent = '展开活动面板可查看轮次折叠、摘要、上限学习与请求结果。此面板与过滤器上方统计分开。';
       var frame = el('turnWindowFrame');
-      if (loadFrame && frame.dataset.loaded !== 'true') {
+      var revision = String(health.uiRev || health.version || '');
+      if ((loadFrame || el('turnWindowDetails').open) &&
+          (frame.dataset.loaded !== 'true' || frame.dataset.uiRev !== revision)) {
         frame.src = TURN_WINDOW_URL + '/';
         frame.dataset.loaded = 'true';
+        frame.dataset.uiRev = revision;
       }
       return true;
     }).catch(function () {
+      if (sequence !== turnProbeSequence) return false;
+      var frame = el('turnWindowFrame');
+      if (frame.dataset.loaded === 'true') {
+        frame.removeAttribute('src');
+        delete frame.dataset.loaded;
+        delete frame.dataset.uiRev;
+      }
       el('turnWindowStatus').textContent = '未加载';
       el('turnWindowOpenCard').hidden = true;
       el('turnWindowOpen').hidden = true;
@@ -330,6 +361,9 @@ module.exports = `<!doctype html>
       el('turnWindowStatusCard').className = 'kpi';
       el('turnWindowHint').textContent = '菜单 26 可检查已加载插件。独立插件未响应，当前显示本机过滤器记录。';
       return false;
+    }).finally(function () {
+      if (timer !== null) clearTimeout(timer);
+      if (sequence === turnProbeSequence) turnProbeController = null;
     });
   }
   if (typeof fetch === 'function') {
@@ -343,6 +377,11 @@ module.exports = `<!doctype html>
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
       return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
     });
+  }
+  function qualityNote(q) {
+    var labels={system:'缺少系统指令',tools:'缺少工具定义',user_min:'用户轮次不足',assistant_min:'助手轮次不足',assistant_max:'助手轮次超限',tool_calls:'工具调用不足'};
+    var missing=(Array.isArray(q.missing)?q.missing:[]).map(function(k){return labels[k];}).filter(Boolean);
+    return '质量检查 · 用户 ' + fmtInt((q.counts||{}).user) + ' 轮 · 助手 ' + fmtInt((q.counts||{}).assistant) + ' 轮 · 工具 ' + fmtInt(q.tools) + ' 次 · ' + (missing.length?missing.join('、'):'无缺项');
   }
   var fmtInt = function (n) { return (n || 0).toLocaleString('zh-CN'); };
   var fmtSec = function (ms) { return ms == null ? '-' : ms < 10000 ? (ms / 1000).toFixed(2) + 's' : (ms / 1000).toFixed(1) + 's'; };
@@ -399,6 +438,17 @@ module.exports = `<!doctype html>
     var bufferModels = guard && Array.isArray(guard.bufferModels) ? guard.bufferModels : [];
     var bufferAlwaysModels = guard && Array.isArray(guard.bufferAlwaysModels) ? guard.bufferAlwaysModels : [];
     var bufferMinTurns = guard && Number.isFinite(Number(guard.bufferMinTurns)) ? Number(guard.bufferMinTurns) : 0;
+    var catalog = guard && guard.compressionCatalog;
+    var availableCatalog = catalog && Array.isArray(catalog.engines) && Array.isArray(catalog.presets);
+    el('compressionDetails').hidden = !availableCatalog;
+    if (availableCatalog) {
+      var activeEngines = catalog.engines.filter(function (item) { return item.enabled && item.available; });
+      el('compressionHeadline').textContent = '压缩引擎与预设 · 已启用且可用 ' + activeEngines.length + ' / ' + catalog.engines.length;
+      el('compressionPreset').textContent = '构建 ' + String(catalog.commit || '').slice(0, 12) + ' · 当前 ' + catalog.preset + ' · 支持 ' + catalog.presets.join(' / ') + '。启用状态按配置计算，实际命中还要满足请求条件。';
+      el('compressionList').textContent = catalog.engines.map(function (item) {
+        return (item.enabled ? '已启用' : '未启用') + ' · ' + (item.available ? '可用' : '不可用') + ' · ' + (item.lossy ? '有损' : '无损') + ' · ' + item.id;
+      }).join('\\n');
+    }
     var compression = guard && guard.compression;
     var compressionOptions = compression && typeof compression === 'object' ? compression : {};
     var minimumSavedBytes = Number.isSafeInteger(Number(compressionOptions.minSavedBytes))
@@ -480,11 +530,12 @@ module.exports = `<!doctype html>
     session_turn_limit: '回合上限', input_item_limit: '输入项上限', text_only: '仅接受文本',
     image_limit: '图片字节上限', native_compaction_rejected: '原生压缩被拒',
     compaction_unsupported: '不支持上下文压缩', source_model_unavailable: '账号缺少模型',
-    request_body_buffering_capacity: '请求体缓冲容量耗尽', max_output_tokens: '单次输出未完成',
+    request_body_limit: '整份请求体上限', official_cpa_runtime_update_in_progress: '运行时正在更新',
+      request_body_buffering_capacity: '请求体缓冲容量耗尽', max_output_tokens: '单次输出未完成',
     overloaded: '上游过载', auth_unavailable: '认证不可用', http2_stream_error: 'HTTP/2 断流',
     stream_interrupted: '响应流中断', stream_timeout: '响应流超时', stream_disconnected: '完成前断连',
     thinking_signature_invalid: '加密历史签名失效', invalid_encrypted_content: '加密历史内容无效',
-    gateway_timeout_524: '网关 524 超时',
+    gateway_timeout_524: '网关 524 超时', gateway_timeout_504: '网关 504 超时', business_limit: '账户或业务额度限制',
     context_limit: '上下文容量', compaction_interrupted: '压缩中断', generic_upstream_400: '通用 400',
     upstream_error_502: '上游 502', service_unavailable: '服务暂不可用', upstream_400: '上游 400',
     upstream_error: '上游错误', rate_limit: '限流'
@@ -501,6 +552,8 @@ module.exports = `<!doctype html>
   }
   function renderObserver(observer, snapshot) {
     if (!observer || observer.status == null) {
+      el('observerLocalPanel').hidden = true;
+      el('observerLocalErrors').innerHTML = '';
       el('observerStatus').textContent = '未运行';
       el('observerStatus').style.color = 'var(--warn)';
       el('observerCodexErrors').textContent = '0';
@@ -515,8 +568,18 @@ module.exports = `<!doctype html>
       return;
     }
     var statusText = ({ready: '运行中', degraded: '部分来源', error: '来源不可用', 'not-started': '未运行'})[observer.status] || observer.status;
+    var codexSource = observer.sources && observer.sources.codexSessions || {};
+    var asOf = Date.parse(observer.generatedAt || observer.updatedAt);
+    var elapsed = (Date.parse(snapshot.generatedAt) || Date.now()) - asOf;
+    // A local scan normally runs once a minute. A remote policy file can
+    // legitimately be unchanged for days and has no local scanner heartbeat.
+    var stale = !SHOW_CALLER && (!Number.isFinite(elapsed) || elapsed > 3*60000 || elapsed < -60000);
+    if (SHOW_CALLER && observer.status === 'ready') statusText = '学习文件可用';
+    else if (stale && observer.status !== 'not-started') statusText = '快照过期';
+    else if (codexSource.pendingFiles && observer.status === 'ready') statusText = '待续读';
+    else if (observer.status === 'ready') statusText = '已更新';
     el('observerStatus').textContent = statusText;
-    el('observerStatus').style.color = observer.status === 'ready' ? 'var(--ok)' : 'var(--warn)';
+    el('observerStatus').style.color = !stale && !codexSource.pendingFiles && observer.status === 'ready' ? 'var(--ok)' : 'var(--warn)';
     var counts = observer.counts || {};
     var totals = snapshot.totals || {};
     var windowHours = Number(observer.lookbackHours) || 24;
@@ -527,6 +590,11 @@ module.exports = `<!doctype html>
     }
     var windowErrors = (observer.codexErrors || []).filter(inObserverWindow);
     var windowLinks = (observer.links || []).filter(inObserverWindow);
+    el('observerLocalPanel').hidden = SHOW_CALLER;
+    var localRows = SHOW_CALLER ? [] : windowErrors.slice(0,20).map(function (row) {
+      return [new Date(row.at).toLocaleString('zh-CN',{hour12:false}),row.model || '模型未知',OBS_KIND[row.kind] || '其他'];
+    });
+    el('observerLocalErrors').innerHTML = SHOW_CALLER ? '' : obsTable(['本机时间','模型','类型'],localRows,'此窗口未留存本机错误');
     el('observerCodexErrors').textContent = fmtInt(windowErrors.length);
     el('observerLinks').textContent = fmtInt(windowLinks.length);
     el('observerChannelsCount').textContent = fmtInt(Object.keys(observer.channels || {}).length);
@@ -537,12 +605,23 @@ module.exports = `<!doctype html>
     var admin = sources.sub2apiOps || {};
     var cc = sources.ccSwitch || {};
     var filterLog = sources.filterLog || {};
-    var hint = '更新 ' + fmtClock(observer.generatedAt) + ' · Codex 扫描 ' + fmtInt(codex.filesScanned || 0) + ' 文件，本次新增 '
+    var stamp = Number.isFinite(asOf) ? new Date(asOf).toISOString() : '未知';
+    var hint = (stale ? '快照过期或时间异常，菜单 29 可刷新。' : '') + '窗口截至 ' + stamp + ' · Codex 扫描 ' + fmtInt(codex.filesScanned || 0) + ' 文件，本次新增 '
       + fmtInt(codex.errorsThisScan || 0) + ' 条 · 近 ' + fmtInt(windowHours) + ' 小时窗口内留存 '
       + fmtInt(windowErrors.length) + ' 条，历史留存 ' + fmtInt((observer.codexErrors || []).length)
       + ' 条，累计 ' + fmtInt(counts.codexErrors || 0) + ' 条 · CC Switch 最近同步 ' + (cc.lastSyncAt ? fmtClock(cc.lastSyncAt) : '未发现')
       + ' · 过滤器原生压缩失败 ' + fmtInt(filterLog.nativeCompactionFailures || 0)
       + ' · Sub2API ' + (admin.reachable ? ('累计读取 ' + fmtInt(counts.adminRecords || 0) + ' 条，补详情 ' + fmtInt(counts.adminDetails || 0) + ' 条（本次新增 ' + fmtInt(admin.errorsThisScan || 0) + '）' + (admin.detailPending ? '，待补 ' + fmtInt(admin.detailPending) + ' 条' : '')) : ('未读取' + (admin.message ? '（' + admin.message + '）' : '')));
+    if (codex.pendingFiles || codex.oversizedLines || codex.readErrors || codex.filesDeferred) {
+      hint += ' · 待续读 ' + fmtInt(codex.pendingFiles || 0) + ' 文件，' + fmtInt(codex.pendingBytes || 0)
+        + ' 字节，延后 ' + fmtInt(codex.filesDeferred || 0) + ' 文件，跳过超长行 ' + fmtInt(codex.oversizedLines || 0)
+        + '，读取失败 ' + fmtInt(codex.readErrors || 0);
+    }
+    if (!admin.reachable && admin.detailPending) hint += ' · 仍待补 ' + fmtInt(admin.detailPending) + ' 条';
+    if (Number.isFinite(Date.parse(admin.windowEnd))) hint += ' · 运维窗口截至 ' + new Date(admin.windowEnd).toISOString();
+    if (admin.nextPage) hint += ' · 下次从第 ' + fmtInt(admin.nextPage) + ' 页续读';
+    if (admin.pageTruncated || admin.backlogDropped) hint += ' · 运维来源不完整，分页截断 ' + (admin.pageTruncated?'是':'否') + '，积压超过容量 ' + fmtInt(admin.backlogDropped || 0);
+    if (totals.compactionLocalDelivered) hint += ' · 本地摘要交付 ' + fmtInt(totals.compactionLocalDelivered) + ' 次（不计入上游恢复）';
     if (totals.compactionRetryRequests) {
       hint += ' · 原生压缩 400 重试恢复/失败 ' + fmtInt(totals.compactionRetryRecovered || 0) + '/' + fmtInt(totals.compactionRetryFailed || 0);
     }
@@ -552,7 +631,9 @@ module.exports = `<!doctype html>
     if (retries) hint += retries.available
       ? ' · 客户端重试（近 ' + fmtInt(windowHours) + ' 小时留存' + (retries.truncated ? '，已截断' : '') + '）'
         + fmtInt(retries.events) + ' 条，识别 ' + fmtInt(retries.turns) + ' 轮，生成 ' + fmtInt(retries.sampling)
-        + '，本地压缩 ' + fmtInt(retries.localCompaction) + '，其他 ' + fmtInt(retries.other)
+        + '，本地压缩 ' + fmtInt(retries.localCompaction)
+        + '，连接发送失败 ' + fmtInt(retries.connectionFailed || 0) + '，最长退避 ' + fmtInt(retries.maxConnectionDelayMs || 0) + ' ms'
+        + '，其他 ' + fmtInt(retries.other)
         + '，最高序号 ' + fmtInt(retries.highestRetry) + '，达到上限 ' + fmtInt(retries.atLimit) + ' 条'
         + (retries.lastAt ? '，最近 ' + fmtClock(retries.lastAt) : '') + '。仅统计重试，无法判断最终结果。'
       : ' · 客户端重试记录未采集或暂不可读';
@@ -566,6 +647,7 @@ module.exports = `<!doctype html>
       if (channel.nativeCompactionUnsupported) caps.push('不支持原生压缩');
     if (channel.newSessionRequired) caps.push('上游不支持原生压缩');
       if (channel.imageLimitBytes) caps.push('单图上限 ' + fmtInt(channel.imageLimitBytes) + 'B');
+      if (channel.bodyLimitBytes) caps.push((channel.bodyLimitFloor ? '整包上限下界 ' : '整包上限 ') + fmtInt(channel.bodyLimitBytes) + 'B（仅观察）');
       if (channel.hardTurnLimit) caps.push('回合上限 ' + fmtInt(channel.hardTurnLimit));
       if (channel.hardInputItemLimit) caps.push('输入项上限 ' + fmtInt(channel.hardInputItemLimit));
       if (channel.unavailableModels && channel.unavailableModels.length) caps.push('缺少模型 ' + channel.unavailableModels.join('/'));
@@ -763,11 +845,14 @@ module.exports = `<!doctype html>
     var folded = recent.filter(function (r) {return r.context && r.context.removed > 0;});
     var activity = recent.filter(function (r) {
       var c = r.context || {};
-      return r.nativeCompaction || c.compression === 'applied' || c.tokenRejected || c.signaled || c.imageCount || c.removed || c.hardTurnLimit || c.hardInputItemLimit || c.hardContextTokens || c.capabilityRetry || c.compactionRetry || r.incomplete || r.transport;
+      return r.nativeCompaction || c.quality || c.privacyChanges || c.compression === 'applied' || c.tokenRejected || c.signaled || c.imageCount || c.removed || c.hardTurnLimit || c.hardInputItemLimit || c.hardContextTokens || c.capabilityRetry || c.compactionRetry || c.compactionLocalFallback || r.incomplete || r.transport;
     });
     var done = function (rows) {return rows.filter(function (r) {return r.outcome === 'success';}).length + ' / ' + rows.length;};
     el('localTurnSignals').textContent = recent.filter(function (r) {return r.context && r.context.signaled;}).length;
-    el('localTurnComplete').textContent = done(compact);
+    var nativeCompleted = compact.filter(function (r) {
+      return r.outcome === 'success' && !r.incomplete && !(r.context && r.context.compactionLocalFallback);
+    });
+    el('localTurnComplete').textContent = nativeCompleted.length + ' / ' + compact.length;
     el('localTurnFolds').textContent = done(folded);
     el('localTurnIncomplete').textContent = recent.filter(function (r) {return r.incomplete && r.incomplete.reason === 'max_output_tokens';}).length;
     function table(headers, values, empty) {
@@ -794,8 +879,11 @@ module.exports = `<!doctype html>
     var rows = activity.slice(-20).reverse().map(function (r) {
       var c=r.context || {}, notes=[];
       if (r.nativeCompaction) notes.push('原生压缩');
+      if (c.quality) notes.push(qualityNote(c.quality));
+      if (c.privacyChanges) notes.push('历史脱敏 ' + fmtInt(c.privacyChanges) + ' 处');
       if (c.signaled) notes.push('已发信号');
       if (c.capabilityRetry) notes.push('仅文本账号 400 重试 ' + c.capabilityRetry + ' 次');
+      if (c.compactionLocalFallback) notes.push(r.outcome === 'success' && !r.incomplete ? '本地摘要已交付' : '已尝试本地摘要');
       if (c.compactionRetry) notes.push('原生压缩 400 重试 ' + c.compactionRetry + ' 次');
       if (c.imageCount) notes.push('超限图片重试 · ' + c.imageCount + ' 张');
       if (c.hardTurnLimit || c.hardInputItemLimit || c.hardContextTokens) notes.push('记录上限');
@@ -870,6 +958,7 @@ module.exports = `<!doctype html>
       }
       if (ctx.hardContextTokens) notes.push('窗口上限 ' + num(ctx.hardContextTokens) + ' tokens');
       if (ctx.privacyChanges) notes.push('历史脱敏 ' + num(ctx.privacyChanges) + ' 处');
+      if (ctx.quality) notes.push(qualityNote(ctx.quality));
       if (ctx.compactFailurePause) notes.push('连续压缩失败，暂停主动提示');
       if (ctx.rapidRefills) notes.push('快速重复压缩 ' + num(ctx.rapidRefills) + ' 次');
       if (ctx.hardTurnLimit != null || ctx.hardInputItemLimit != null) {
@@ -879,6 +968,7 @@ module.exports = `<!doctype html>
       }
       if (ctx.tokenRejected) notes.push('窗口容量拒绝');
       if (ctx.capabilityRetry) notes.push('仅文本 / 非文本输入 400 重试 ' + num(ctx.capabilityRetry) + ' 次');
+      if (ctx.compactionLocalFallback) notes.push(r.outcome === 'success' && !r.incomplete ? '本地摘要已交付' : '已尝试本地摘要');
       if (ctx.compactionRetry) notes.push('原生压缩 400 重试 ' + num(ctx.compactionRetry) + ' 次');
       if (ctx.compression === 'applied') notes.push('历史压缩 ' + num(ctx.beforeBytes) + ' → ' + num(ctx.afterBytes) + ' B，节省 ' + num(ctx.savedBytes) + ' B，CCR ' + num(ctx.ccrReplacements) + ' 处');
       if (ctx.compression === 'skipped') notes.push('历史压缩跳过');
@@ -888,6 +978,7 @@ module.exports = `<!doctype html>
       if (ctx.omitted) notes.push('省略 ' + num(ctx.omitted));
       if (ctx.removed != null) notes.push('输入裁剪 ' + num(ctx.removed) + ' 项，保留 ' + num(ctx.kept) + ' 项');
       if (ctx.imageCount) notes.push('上游单图上限 ' + num(ctx.imageLimit) + ' B，压缩 ' + num(ctx.imageCount) + ' 张');
+      if (ctx.bodyLimit) notes.push((ctx.bodyLimitFloor ? '整包上限下界 ' : '整包上限 ') + num(ctx.bodyLimit) + ' B，' + (ctx.bodyAfter ? '无损精简 ' + num(ctx.bodyBefore) + ' → ' + num(ctx.bodyAfter) + ' B' : '未精简') + '，未重编码图片');
       if (ctx.signaled) notes.push('已发压缩信号');
       if (r.nativeCompaction) notes.push('原生压缩');
       if (r.recovered) notes.push('重试后成功');

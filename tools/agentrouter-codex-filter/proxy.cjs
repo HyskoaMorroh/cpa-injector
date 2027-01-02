@@ -9,7 +9,7 @@ const path = require('node:path');
 const {timingSafeEqual, createHash, randomBytes} = require('node:crypto');
 const {StringDecoder} = require('node:string_decoder');
 const {DEFAULTS: DEFAULT_CONTEXT_GUARD, COMPACTION_FAILURE_PAUSE_MS, SESSION_HEADER_NAMES, getThreadId, hasSessionHeader,
-  hasCompactionState,
+  hasCompactionState, historyReplies,
   evaluateContextGuard, responseTerminal, patchCompletedUsage, rewriteSseBody, createSseUsageTransform, errorDiagnostic, requestBodyCapacityError, ingressMessageRemainder, terminalRejectionEvidence, observedLimitPolicy,
   mergeObservedLimitRule, contextWindowKey, isCompactionRejection,
   extractAccountFingerprint,
@@ -18,7 +18,7 @@ const DASHBOARD_HTML = require('./dashboard.cjs');
 const {build: upstreamBuild, CompactMonitor} = require('./online-policy.cjs');
 const {applyCompression, createCompressionYieldGuard, compressionWasEvaluated} = require('./compression.cjs');
 const SERVICE = 'ccswitch-codex-reasoning-filter-v1';
-const FILTER_VERSION = 65;
+const FILTER_VERSION = 66;
 const imageRecovery = require('./image-recovery.cjs');
 const ADMIN = '/__codex_filter__';
 const SESSION_LOG_SALT = randomBytes(32);
@@ -66,9 +66,9 @@ const LEARNED_WINDOW_LIMIT = (() => {
   const raw = Number(process.env.CPA_FILTER_MAX_LEARNED_WINDOWS || '');
   return Number.isSafeInteger(raw) && raw > 0 ? raw : 4096;
 })();
-function requireOnlinePolicy() {
-  if (!RETRY_LIMITS || !upstreamBuild.delays || !upstreamBuild.replay || !upstreamBuild.rapidRefill ||
-      !Number.isSafeInteger(upstreamBuild.streamWaitBudgetMs)) {
+function requireOnlinePolicy(candidate = upstreamBuild) {
+  if (candidate.modulesReady!==true || !RETRY_LIMITS || !candidate.retryPolicy?.limits || !candidate.delays || !candidate.replay || !candidate.rapidRefill ||
+      !Number.isSafeInteger(candidate.streamWaitBudgetMs)) {
     throw new Error('Missing compatible online policy. Run npm run build or toolbox 22 before starting the filter.');
   }
 }
@@ -261,7 +261,8 @@ function healthStateSnapshot(state) {
   const windowLimits = Object.values(windowPolicies || {}).filter(rule=>typeof rule?.model === 'string')
     .map(rule=>({model:rule.model, ...Object.fromEntries(['hardTurnLimit','hardInputItemLimit','hardContextTokens','turnLimit','inputItemLimit']
       .filter(key=>Number.isSafeInteger(rule[key]) && rule[key] > 0).map(key=>[key,rule[key]]))}));
-  snapshot.contextGuard = {...publicGuard, windowLimitCount:windowLimits.length, windowLimits:windowLimits.slice(-32),
+  snapshot.contextGuard = {...publicGuard, compressionCatalog:require('./compression.cjs').compressionCatalog(guard.compression,upstreamBuild.snapshotSelection),
+    windowLimitCount:windowLimits.length, windowLimits:windowLimits.slice(-32),
     modelPolicies: redactPolicyMap(guard.modelPolicies),
     accountPolicies: guard.accountPolicies && typeof guard.accountPolicies === 'object'
       && !Array.isArray(guard.accountPolicies)
@@ -733,6 +734,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     if (!reason || (!decision.shouldSignal && !decision.hardContextTokens)) return;
     decision.shouldSignal = false;
     decision.compactionPaused = true;
+    decision.overflow = false;
     decision.skippedReason = reason;
   };
   const stats = {verifiedSources: upstreamBuild.verifiedSources || 0, retrySource:upstreamBuild.retrySource,
@@ -816,6 +818,7 @@ function makeProxy({getUpstream, token, onStop = () => {}, getState = () => ({})
     let inputItemsTrimmed = false, retriedInternal = false;
     let resetStreak = 0, freshSocket = false, unregisterWait = null;
     let imageWorker = null, imageRetryDispatched = false;
+    let bodyRetryDispatched = false;
     const startedAt = Date.now();
     // Sub2API's billing request id is "client:" + the X-Client-Request-ID it
     // generates for each upstream attempt and returns in the response headers.
@@ -968,6 +971,7 @@ await onStop({ifIdle, keepConfig});
       }
       const headers = cleanHeaders(req.headers);
       delete headers['x-cpa-image-retried'];
+      delete headers['x-cpa-body-retried'];
       if (!preserveHost) headers.host = upstream.host;
       let body, requestedStream = false, input, shouldFilter = true, compressionChanged = false, modelChanged = false;
       let guardOptions = DEFAULT_CONTEXT_GUARD, privacyChanged = false;
@@ -1116,9 +1120,27 @@ await onStop({ifIdle, keepConfig});
           }
         }
         if (!preserveOnly && guardScopeMatches && modelInGuardScope) {
+          // Only the host owns the attempt counter. A copied private marker must
+          // never influence local admission or escape to an ordinary upstream.
+          const counterMarker = upstreamBuild.policy?.MARKER;
+          if (guardOptions.enabled && isResponses && !isCompactionEndpoint && !clientBound && !contextGuardDecision?.compactionRequest &&
+              !isNativeCompactionRequest(input) && typeof counterMarker==='string' && /^x-[a-z0-9_-]{3,100}$/.test(counterMarker) &&
+              input?.client_metadata && typeof input.client_metadata==='object' && !Array.isArray(input.client_metadata) &&
+              Object.hasOwn(input.client_metadata,counterMarker) &&
+              !['content-digest','content-md5','digest','signature','signature-input','x-amz-content-sha256'].some(key=>headers[key]!=null) &&
+              imageRecovery.uniqueJsonMembers(requestJson)) {
+            delete input.client_metadata[counterMarker];
+            privacyChanged = true;
+          }
+          if (guardOptions.enabled && guardOptions.turnWindow?.qualityGuard===true) {
+            try {
+              const quality=require('./turn-window.cjs').qualityDiagnostics(input,guardOptions.turnWindow);
+              if (quality) afterRegistration('turn-window-quality',{requestId,...quality});
+            } catch { /* Read-only diagnostics must never interrupt forwarding. */ }
+          }
           try {
             const redactions = require('./pirten-adapter.cjs').protectHistory(input, upstream.hostname,
-              guardOptions.pirten, upstreamBuild.pirten);
+              guardOptions.pirten, upstreamBuild.pirten, incomingSessionValue);
             if (redactions) {
               privacyChanged = true;
               afterRegistration('history-privacy-applied',{requestId,...redactions});
@@ -1159,7 +1181,7 @@ await onStop({ifIdle, keepConfig});
               const beforeCompression = requestBytes;
               const compression = await applyCompression(input,
                 {model: requestedModel, session: getThreadId(input) || '', options: compressionOptions,
-                  originalBytes: beforeCompression});
+                  originalBytes: beforeCompression, snapshotSelection:upstreamBuild.snapshotSelection});
               const useful = compression?.changed === true;
               compressionYieldGuard.recordOutcome(requestedModel, useful, compressionOptions,
                 compressionGate.probe === true, compressionWasEvaluated(compression));
@@ -1206,6 +1228,7 @@ await onStop({ifIdle, keepConfig});
           }
         }
         if (contextGuardDecision.overflow && contextGuardDecision.overflowModel
+            && contextGuardDecision.shouldSignal && !contextGuardDecision.compactionPaused
             && contextGuardDecision.overflowModel !== requestedModel) {
           const originalModel = requestedModel;
           requestedModel = contextGuardDecision.overflowModel;
@@ -1723,17 +1746,24 @@ await onStop({ifIdle, keepConfig});
         const currentTurns = Math.max(2, Number(contextGuardDecision?.turns) || 2);
         let target = Math.max(2, Math.min(500, Math.ceil(currentTurns / 2)));
         let contextTokens = 0, pressure = false;
+        let replyCeiling = 0;
         if (kind === 'context_length_exceeded') {
           const cap = Number.isSafeInteger(diagnostic.hardContextTokens) && diagnostic.hardContextTokens > 0
             ? diagnostic.hardContextTokens
             : (Number.isSafeInteger(diagnostic.nearK) && diagnostic.nearK > 0 ? diagnostic.nearK * 1024 : 0);
-          if (cap > 0) contextTokens = Math.max(1024, Math.floor(cap * (diagnostic.nearK ? 0.72 : 0.8)));
+          if (cap > 0) {
+            const requested = !diagnostic.nearK && Number.isSafeInteger(input.max_output_tokens) && input.max_output_tokens > 0
+              ? input.max_output_tokens : 0;
+            contextTokens = Math.min(cap - requested, Math.max(1024, Math.floor(cap * (diagnostic.nearK ? 0.72 : 0.8))));
+            if (contextTokens < 1) return null;
+          }
           pressure = true;
         } else if (kind === 'session_turn_limit_exceeded') {
           const hard = Number.isSafeInteger(diagnostic.hardTurnLimit) && diagnostic.hardTurnLimit > 0
             ? diagnostic.hardTurnLimit
             : (Number.isSafeInteger(observed?.hardTurnLimit) && observed.hardTurnLimit > 0 ? observed.hardTurnLimit : 0);
-          if (hard > 2) target = Math.max(2, Math.floor(hard * 0.45));
+          replyCeiling = hard;
+          if (hard > 0) target = Math.max(2, Math.floor(hard * 0.45));
         }
         target = Math.min(target, currentTurns - 1);
         if (target < 2) return null;
@@ -1744,6 +1774,15 @@ await onStop({ifIdle, keepConfig});
           contextTokens, pinFirst: true, mergeOriginal: !allowExcerpts, allowExcerpts,
           digestBudget: guardOptions.turnWindow?.digestBudget ?? 16000, digestChars: 600});
         if (!plan) return null;
+        // The window uses whole turns and a sticky cut. Verify the actual output
+        // before changing the request or spending the only safe retry.
+        const foldedBody = {...input, input:plan.input};
+        if (replyCeiling && historyReplies(foldedBody) + 1 > replyCeiling) return null;
+        if (contextTokens) {
+          const {estimatedInput,parseTurns} = require('./turn-window/turn-window.core.js');
+          const parsed = parseTurns('responses',foldedBody,countBy);
+          if (!parsed || estimatedInput(foldedBody,parsed) > contextTokens) return null;
+        }
         input.input = plan.input;
         body = Buffer.from(JSON.stringify(input));
         headers['content-length'] = String(body.length);
@@ -2091,6 +2130,9 @@ await onStop({ifIdle, keepConfig});
         return true;
       };
       const finishError = (response, errorBody) => {
+        if (bodyRetryDispatched) {
+          response = {statusCode:response.statusCode,headers:{...response.headers,'x-cpa-body-retried':'1','x-should-retry':'false'}};
+        }
         if (imageRetryDispatched && response.headers?.['x-cpa-image-retried'] !== '1') {
           response = {statusCode:response.statusCode,headers:{...response.headers,'x-cpa-image-retried':'1'}};
         }
@@ -2148,7 +2190,7 @@ await onStop({ifIdle, keepConfig});
       let waitedMs = 0;
       const vetoRetry = response => String(response?.headers?.[upstreamBuild.replay.veto] ?? '').trim().toLowerCase()==='false';
       const imageReplayOccurred = response => imageRetryDispatched || response?.headers?.['x-cpa-image-retried'] === '1';
-      const replayBlocked = response => vetoRetry(response) || imageReplayOccurred(response);
+      const replayBlocked = response => vetoRetry(response) || imageReplayOccurred(response) || bodyRetryDispatched || response?.headers?.['x-cpa-body-retried'] === '1';
       const safeIngressError = (value, response, unsafe = false) => {
         if (unsafe || everForwarded || boundRequest() || vetoRetry(response) || vetoRetry(upstreamResponse)
             || ![200,400,404,500,502,503,504].includes(response.statusCode)
@@ -2307,7 +2349,7 @@ await onStop({ifIdle, keepConfig});
               || retries >= MAX_RETRIES || boundRequest()
               || serverAction || nonRetryableBusiness(rejection) || hasGeneratedContent(rejection)
               || Date.now() >= deadlineAt) return false;
-          const plan = imageRecovery.candidates(input, rejection);
+          const plan = imageRecovery.candidates(input, rejection, upstreamBuild);
           if (!plan) return false;
           imageWorker = new AbortController();
           settled = true;
@@ -2602,6 +2644,16 @@ await onStop({ifIdle, keepConfig});
               let event = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
                 || (typeof value.type === 'string' ? value.type : '');
               const declared = lines.filter(line=>line.startsWith('event:')).map(line=>line.slice(6).trim());
+              // Keep ambiguous wire bytes for the client. They cannot prove
+              // completion or justify replaying a request with side effects.
+              const completionNames = ['response.completed','response.done'];
+              if ((completionNames.includes(event) || completionNames.includes(value.type) ||
+                  value.status === 'completed' || value.response?.status === 'completed') &&
+                  (declared.length > 1 || !imageRecovery.uniqueJsonMembers(data) ||
+                   (completionNames.includes(event) && value.type && !completionNames.includes(value.type)))) {
+                proposalBlocked = serverAction = imageReplayUnsafe = evidence.unsafeItem = true;
+                return null;
+              }
               const pingNames = [...declared, typeof value.type === 'string' ? value.type : ''].filter(Boolean);
               const rawEventName = declared[0] || (typeof value.type === 'string' ? value.type : '');
               // Some compatible relays include sequence metadata on a ping or
@@ -2644,6 +2696,12 @@ await onStop({ifIdle, keepConfig});
               if (unexpectedPing || operation) proposalBlocked = serverAction = imageReplayUnsafe = true;
               observeProposal(event,value);
               const terminal = responseTerminal(event,value);
+              if (!terminal && completionNames.includes(event)) {
+                // A malformed envelope must not fall through to the raw event
+                // name. Keep the bytes and wait for an actual terminal frame.
+                proposalBlocked = serverAction = imageReplayUnsafe = evidence.unsafeItem = true;
+                return null;
+              }
               if (terminal === 'failed') proposalBlocked = serverAction = imageReplayUnsafe = true;
               if (terminal) event = 'response.' + terminal;
               // Lifecycle events may announce an empty response, but carrying
@@ -2882,7 +2940,7 @@ await onStop({ifIdle, keepConfig});
                     errorDetailsPresent: !!(value.error || value.response?.error), evidence:failureEvidence(), bufferedBytes: size,
                     frameEvents:[...frameEvents].slice(0, 16), frameShapes:[...frameShapes].slice(0, 16), malformedFrames});
                   if (!atEnd && !imageReplayUnsafe && !serverAction && !everForwarded && !imageWorker && size<=ERROR_LIMIT &&
-                      !boundRequest() && !replayBlocked(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value)) {
+                      !boundRequest() && !replayBlocked(response) && !nonRetryableBusiness(value) && imageRecovery.candidates(input,value,upstreamBuild)) {
                     const original = {statusCode:502,headers:{'content-type':'application/json'}};
                     const raw = Buffer.from(JSON.stringify({error:detail}));
                     // An error may precede output in a later chunk. Never replay an open or truncated stream.
@@ -3110,6 +3168,8 @@ await onStop({ifIdle, keepConfig});
                   ? (payload?.status === 'cancelled' || jsonValue?.type === 'response.cancelled' ? 'response.cancelled' : 'response.canceled')
                   : responseTerminal(jsonValue?.type,jsonValue)==='unconfirmed' ? 'response.done' : finalOutcome === 'failed' ? 'response.incomplete' : 'response.completed';
                 if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+                    || (terminal === 'response.completed' && (finalOutcome === 'unconfirmed'
+                        || responseTerminal(jsonValue?.type,jsonValue) !== 'completed'))
                     || (terminal === 'response.completed' && payload.status !== 'completed'
                         && jsonValue?.type !== 'response.completed')) {
                   outcome = 'failed';
@@ -3155,6 +3215,10 @@ await onStop({ifIdle, keepConfig});
                 return;
               }
               const textualTemporary = !value && /currently\s+experiencing\s+high\s+demand\b/i.test(decodedText);
+              if (value && !imageRecovery.uniqueJsonMembers(decodedText)) {
+                requestLog('terminal-unconfirmed', {source:'json', reason:'duplicate-members'});
+                forwardBuffered(bodyBuffer,false,'unconfirmed');return;
+              }
               const terminalState = responseTerminal(value?.type,value);
               if (terminalState === 'unconfirmed') {
                 requestLog('terminal-unconfirmed', {source:'json'});
@@ -3164,7 +3228,7 @@ await onStop({ifIdle, keepConfig});
                 forwardBuffered(bodyBuffer,false,'canceled',value);
                 return;
               }
-              const incomplete = value?.status === 'incomplete' || value?.response?.status === 'incomplete'
+              const incomplete = terminalState === 'incomplete' || value?.status === 'incomplete' || value?.response?.status === 'incomplete'
                 || value?.type === 'response.incomplete';
               if (incomplete) {
                 logIncompleteResponse(value, 'json');
@@ -3293,6 +3357,14 @@ await onStop({ifIdle, keepConfig});
                 || (requestBodyCapacityError(value) && !safeIngressError(value, response, serverAction || imageReplayUnsafe))) kind = null;
             if (response.statusCode === 429 && !requestBodyCapacityError(value) &&
                 requestBodyCapacityError({message:value?.error?.message || value?.response?.error?.message || ''})) kind = null;
+            const requestRefusal=imageRecovery.requestRejection(decoded,response.statusCode,response.headers['content-type'] || '');
+            // Configuration failures remain terminal. A cutover lock rejected
+            // this request before dispatch, so use the verified availability
+            // budget and Retry-After without rotating sessions or credentials.
+            if (requestRefusal) {
+              kind=!requestRefusal.limitBytes && !serverAction && !imageReplayUnsafe && !preserveOnly && !boundRequest() &&
+                !everForwarded && !hasGeneratedContent(value) && !replayBlocked(response) ? 'availability' : null;
+            }
             const diagnostic = errorDiagnostic(value);
               const code = String(value?.error?.code || value?.error?.type || 'other').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 80);
             const specificCodes = new Set(['session_turn_limit_exceeded', 'input_item_limit_exceeded',
@@ -3300,11 +3372,37 @@ await onStop({ifIdle, keepConfig});
                 'upstream_stream_duration_exceeded', 'upstream_http2_stream_error',
                 'upstream_response_stream_interrupted', 'upstream_overloaded',
                 'request_body_buffering_capacity']);
-              const errorCode = authUnavailable(value || decoded) ? 'auth_unavailable' : response.statusCode === 400 && !kind && diagnostic.code === 'upstream_error' ? 'upstream_error'
+              const errorCode = requestRefusal ? requestRefusal.code : authUnavailable(value || decoded) ? 'auth_unavailable' : response.statusCode === 400 && !kind && diagnostic.code === 'upstream_error' ? 'upstream_error'
                 : albBadRequest ? 'alb_bad_request'
                 : specificCodes.has(diagnostic.code) ? diagnostic.code : kind ? errorLabel(kind) : diagnostic.code || code;
             requestLog('http-error', {status: response.statusCode, kind: kind || diagnostic.kind || 'other', errorCode,
-              diagnosticCode: diagnostic.code || null});
+              diagnosticCode: requestRefusal?.code || diagnostic.code || null,
+              ...(requestRefusal?.limitBytes ? {limitBytes:requestRefusal.limitBytes,limitFloor:requestRefusal.limitFloor===true,requestBytes:body.length} : {})});
+            if (requestRefusal?.limitBytes) {
+              const limitBytes=requestRefusal.limitBytes;
+              const signed=['content-digest','content-md5','digest','signature','signature-input','x-amz-content-sha256'].some(name=>headers[name]!=null);
+              const allowed=!signed && !serverAction && !imageReplayUnsafe && !everForwarded && !stopped && !res.destroyed &&
+                !preserveOnly && !boundRequest() && !replayBlocked(response) && !imageWorker && !isCompactionEndpoint &&
+                !contextGuardDecision?.compactionRequest && !nonRetryableBusiness(value) && !hasGeneratedContent(value) &&
+                retries<MAX_RETRIES && Date.now()<deadlineAt;
+              const smaller=allowed && imageRecovery.compactRejectedRequest(body,limitBytes);
+              if (smaller && Date.now()<deadlineAt && !res.destroyed && !stopped) {
+                const previousBytes=body.length;
+                settled=true;
+                discard();
+                body=smaller;
+                requestBytes=body.length;
+                headers['content-length']=String(requestBytes);
+                bodyRetryDispatched=true;
+                retries++;
+                requestLog('request-body-limit-retry',{limitBytes,limitFloor:requestRefusal.limitFloor===true,previousBytes,requestBytes,retry:retries});
+                dispatch();
+                return;
+              }
+              settled=true;
+              finishError(response,errorBody);
+              return;
+            }
             // Native compaction is a replay-safe, no-output request.  Some upstream
             // accounts reject it with a generic HTTP 400 "upstream_error" while
             // other accounts handle it correctly.  A fresh request can be routed to

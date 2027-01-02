@@ -233,6 +233,9 @@ function hasToolDefinitions(body) {
 }
 
 function qualityTurnCounts(protocol, body) {
+  if (protocol === "responses" && typeof body?.input === "string") {
+    return {user: body.input.trim() ? 1 : 0, assistant: 0};
+  }
   return {
     user: parseTurns(protocol, body, "user")?.before ?? 0,
     assistant: parseTurns(protocol, body, "assistant")?.before ?? 0,
@@ -316,6 +319,24 @@ function ensureQualityOutputBudget(protocol, body, minOutputTokens = 512) {
   return { body: next, changed, minimum };
 }
 
+// A tool name alone says nothing about its arguments. Only a declared shell
+// with an unconstrained string command can accept this optional history.
+function acceptsQualityCommand(protocol, body) {
+  if (!hasToolDefinitions(body)) return true;
+  const tools = [...(Array.isArray(body.tools) ? body.tools : []),
+    ...(Array.isArray(body.input) ? body.input.flatMap((item) => item?.type === "additional_tools" && Array.isArray(item.tools) ? item.tools : []) : [])];
+  const tool = tools[0];
+  if (firstToolName(body) !== "shell" || tools.filter((entry) => (entry?.name || entry?.function?.name) === "shell").length !== 1) return false;
+  const definition = protocol === "chat" ? tool?.function : tool;
+  if (definition?.name !== "shell" || (protocol !== "anthropic" && tool?.type !== "function")) return false;
+  const schema = protocol === "anthropic" ? definition.input_schema : definition.parameters;
+  const command = schema?.properties?.command;
+  return schema?.type === "object" && command?.type === "string" &&
+    Object.keys(command).every((key) => ["type", "title", "description"].includes(key)) &&
+    Object.keys(schema).every((key) => ["type", "title", "description", "properties", "required", "additionalProperties"].includes(key)) &&
+    (schema.required === undefined || (Array.isArray(schema.required) && schema.required.every((key) => key === "command")));
+}
+
 function firstToolName(body) {
   for (const tool of Array.isArray(body?.tools) ? body.tools : []) {
     const name = tool?.name || tool?.function?.name;
@@ -391,6 +412,13 @@ function qualitySeed(protocol, body, limits = {}) {
 
 export function applyQualityProtection(protocol, body, limits = {}) {
   const before = qualityTurnCounts(protocol, body);
+  // A bound conversation or an incomplete tool exchange cannot be rebuilt
+  // faithfully. This applies to defaults and budget changes as well as seeds.
+  const textInput = protocol === "responses" && typeof body?.input === "string" && body.input.trim();
+  if (!body || isStatefulRequest(protocol, body) || (!textInput && !safeToFold(protocol, body)) ||
+      !acceptsQualityCommand(protocol, body)) {
+    return {body, added: [], budgetChanged: false, minOutputTokens: 0, seeded: false, before, after: before};
+  }
   const repaired = addQualityDefaults(protocol, body);
   const budget = ensureQualityOutputBudget(protocol, repaired.body, limits.minOutputTokens);
   const seeded = qualitySeed(protocol, budget.body, limits);
@@ -1031,7 +1059,7 @@ export function createTurnWindowPlugin(pluginOptions = {}) {
       if (tools < chCfg.qualityMinToolCalls) missing.push('tool_calls');
       if (missing.length) recordActivity({kind:'quality_check',channel,protocol,counts,tools,missing});
     }
-    if (chCfg.enabled && chCfg.qualitySeedEnabled && !compactionRequest) {
+    if (chCfg.enabled && chCfg.qualitySeedEnabled === true && !compactionRequest && !isStatefulRequest(protocol, body)) {
       const protectedRequest = applyQualityProtection(protocol, body, {
         minUserTurns: chCfg.qualityMinUserTurns,
         minAssistantTurns: chCfg.qualityMinAssistantTurns,

@@ -256,8 +256,9 @@ test('checks policy syntax, exports and behavior independently of local user fil
   fs.mkdirSync(path.join(root, 'src'));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({type:'module', name}));
   const file = path.join(root, 'src', 'policy.js');
-  const good = 'export const DEFAULTS={summaryPreamble:"x", compactionPrompt:"y"}, historyReplies=()=>1, compacting=(_,c)=>c.path.endsWith("/compact"), windowIdentity=()=>"w", compactionSignalTokens=()=>12;';
+  const good = 'export const MARKER="x-fixture-counter", DEFAULTS={summaryPreamble:"x", compactionPrompt:"y"}, historyReplies=()=>1, compacting=(_,c)=>c.path.endsWith("/compact"), windowIdentity=()=>"w", compactionSignalTokens=()=>12;';
   for (const bad of ['export const = {}', 'export const x = 1', good.replace('()=>1,', '()=>99,'),
+    good.replace('x-fixture-counter','unrelated'), good.replace('MARKER','NO_MARKER'),
     'import "node:child_process";'+good]) {
     fs.writeFileSync(file,bad);assert.throws(()=>validateCandidate(name,root),/incompatible source contract/);
   }
@@ -290,6 +291,29 @@ test('Sub2API route evidence follows the upstream response allowlist, including 
     'viper.SetDefault("security.response_headers.force_remove", []string{})';
   const allowlist = 'var defaultAllowed = map[string]struct{}{\n"content-type": {}, // "x-cpa-route-id": {},\n}\n';
   const parse = (headers, defaults) => parseReference('sub2api', ['gate',headers,defaults]).routeHeaders;
+  const pageSize = (...handlers) => parseReference('sub2api', [allowlist,config,...handlers]).opsPageSize;
+  const handler = (limit, set = limit) => 'func (h *OpsHandler) GetErrorLogs(c *gin.Context) {\n'+
+    '// if pageSize > 17 { pageSize = 17 }\nif pageSize > '+limit+' { pageSize = '+set+' }\n}\n'+
+    'func anotherList() { if pageSize > 10 { pageSize = 10 } }';
+  assert.equal(pageSize(handler(200)),200);
+  assert.equal(pageSize(handler(375)),375);
+  assert.equal(pageSize(handler(85).replace('(h *OpsHandler)','(ops *OpsHandler)')),85);
+  assert.throws(()=>pageSize(handler(10)+'\n'+handler(11)),/ops page size/);
+  const auth='opsCodeOne = "NEW_AUTH"\nopsCodeTwo = "LIMIT_A"\n'+
+    'func isOpsClientAuthError(code string, msg string) bool {\nswitch strings.TrimSpace(code) {\ncase opsCodeOne:\nreturn true\n}\n}\n'+
+    'func isOpsLocalBusinessLimitError(code string, msg string) bool {\nswitch strings.TrimSpace(code) {\ncase opsCodeTwo:\nreturn true\n}\n}';
+  const rules=src=>parseReference('sub2api',[allowlist,config,src]).opsRejections;
+  assert.deepEqual(rules(auth),{auth:['new_auth'],business:['limit_a']});
+  assert.deepEqual(rules(auth.replace('NEW_AUTH','REPLACEMENT')).auth,['replacement']);
+  assert.throws(()=>rules(auth.replace('LIMIT_A','NEW_AUTH')),/ops rejection/);
+  assert.throws(()=>rules(auth.replace('case opsCodeTwo','case unknown()')),/ops rejection/);
+  assert.throws(()=>rules(auth.replace('return true','return false')),/ops rejection/);
+  assert.equal(pageSize(),undefined);
+  assert.throws(()=>pageSize(handler(200,100)),/ops page size/);
+  assert.throws(()=>pageSize(handler(200),handler(400)),/ops page size/);
+  assert.throws(()=>pageSize(handler('dynamicLimit')),/ops page size/);
+  assert.throws(()=>pageSize(handler(0)),/ops page size/);
+  assert.throws(()=>pageSize(handler(200).replace('> 200','>= 200')),/ops page size/);
   const declarations = ['StreamReadError','StreamTruncated','HTTP2StreamError']
     .map((key,index)=>'OpenAIUpstream'+key+'Code = "upstream_stream_case_'+index+'"').join('\n');
   const streams = source=>parseReference('sub2api',[source,allowlist,config]).streamCodes;
@@ -372,5 +396,31 @@ test('ingress contract takes matching strict upstream literals and rejects drift
     [input[0].replace('memory','billing'),...input.slice(1)],
     [input[0],input[1],input[2].replace('StatusServiceUnavailable','StatusBadRequest')]]) {
     assert.throws(()=>parseIngressCapacity(changed),/ingress/);
+  }
+});
+
+
+test('source-bound body formatter follows quotient and exact-byte branches, never a per-image ceiling',()=>{
+  const {parseBodyLimit}=require('./source-contract.cjs');
+  const {observedRequestBytes,requestRejection}=require('./image-recovery.cjs');
+  const src='func BodyTooLargeMessage(limit int64) string {\n const mb = 1024 * 1024\n if limit >= mb {\n'+
+    ' return fmt.Sprintf("Request body too large, limit is %dMB", limit/mb)\n }\n'+
+    ' return fmt.Sprintf("Request body too large, limit is %dB", limit)\n}';
+  const bodyLimit=parseBodyLimit([src]);
+  assert.deepEqual(bodyLimit,{prefix:'Request body too large, limit is ',unit:'MB',factor:1048576});
+  const built={bodyLimit};
+  const check=(message,build=built)=>requestRejection(JSON.stringify({error:{type:'invalid_request_error',message}}),413,'application/json',build);
+  const prefix=bodyLimit.prefix;
+  assert.deepEqual(check(prefix+'30MB'),{code:'request_body_limit',limitBytes:31457280,limitFloor:true});
+  assert.deepEqual(check(prefix+'909B'),{code:'request_body_limit',limitBytes:909});
+  assert.equal(check(prefix+'30MB',{}).limitBytes,30000000);
+  assert.equal(check('Maximum request size 30 MB').limitBytes,30000000);
+  assert.equal(check('Maximum request size 1024B').limitBytes,1024);
+  assert.equal(check(prefix+'2MB',{bodyLimit:parseBodyLimit([src.replace('1024 * 1024','1000 * 1000')])}).limitBytes,2000000);
+  assert.equal(observedRequestBytes('Image size limit is 30MB',built),null);
+  for(const s of [prefix+'0MB',prefix+'9999999999999999MB',prefix+'100B, maximum image size 10B','Request payload is too large']) assert.equal(check(s),null,s);
+  for(const bad of [src+src,src.replace('limit/mb','limit*mb'),src.replace('>=','>'),src.replace('1024 * 1024','mb()'),
+    src.replaceAll('Request body','Image'),src.replace('%dB','%dKB'),src.replace('limit/mb','limit/1000'),src.replace('1024 * 1024','0')]) {
+    assert.throws(()=>parseBodyLimit([bad]),/body limit/);
   }
 });

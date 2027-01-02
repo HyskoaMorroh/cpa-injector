@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const {observedImageBytes} = require('./image-recovery.cjs');
+const {observedImageBytes, uniqueJsonMembers, observedRequestBytes} = require('./image-recovery.cjs');
 const {errorDiagnostic} = require('./context-guard.cjs');
 const {build: upstreamBuild} = require('./online-policy.cjs');
 
@@ -37,7 +37,8 @@ const MAX_SEEN = 2000;
 const CORRELATION_WINDOW_MS = 20000;
 const NATIVE_COMPACTION_WINDOW_MS = 4000;
 const LOCK_STALE_MS = 120000;
-const ADMIN_PAGE_SIZE = 500;
+// Older verified manifests did not report the server's pagination bound.
+const ADMIN_PAGE_SIZE = Math.min(500,upstreamBuild.opsPageSize || 500);
 const ADMIN_MAX_PAGES = 6;
 const ADMIN_TIMEOUT_MS = 12000;
 const ADMIN_DETAIL_TIMEOUT_MS = 6000;
@@ -49,6 +50,8 @@ const KIND_LABELS = Object.freeze({
   input_item_limit: '输入项上限',
   text_only: '仅接受文本',
   image_limit: '图片字节上限',
+  request_body_limit: '整份请求体上限',
+  official_cpa_runtime_update_in_progress: '运行时正在更新',
   native_compaction_rejected: '原生压缩被账号拒绝',
   compaction_unsupported: '账号不支持上下文压缩',
   source_model_unavailable: '账号缺少该模型',
@@ -63,6 +66,8 @@ const KIND_LABELS = Object.freeze({
   thinking_signature_invalid: '加密历史签名失效',
   invalid_encrypted_content: '加密历史内容无效',
   gateway_timeout_524: '网关 524 超时',
+  gateway_timeout_504: '网关 504 超时',
+  business_limit: '账户或业务额度限制',
   context_limit: '上下文容量上限',
   compaction_interrupted: '压缩中断',
   generic_upstream_400: '上游通用 400',
@@ -86,6 +91,11 @@ const SEED_KIND_MAP = Object.freeze({
 });
 
 const positiveInt = value => Number.isSafeInteger(value) && value > 0 ? value : null;
+// Numeric ids and zero-padded decimal API strings refer to the same row.
+// Never let null, empty text, booleans, signs or exponent notation alias it.
+const adminId = value => typeof value === 'string' && /^\d+$/.test(value)
+  ? positiveInt(Number(value)) : positiveInt(value);
+const adminKey = value => adminId(value) == null ? null : String(adminId(value));
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const iso = value => new Date(value).toISOString();
 const laterIso = (previous, candidate) => !previous || (candidate && candidate > previous)
@@ -126,6 +136,33 @@ function writeJsonAtomic(file, value) {
   fs.renameSync(temp, file);
 }
 
+// The cursor and the public aggregate must advance together. Stage only the
+// public bytes, bind them to the private cursor by digest, then publish them.
+// If the last rename fails, finish it before the next scan consumes more rows.
+function recoverObserverSnapshot(paths, internal) {
+  const staged = paths.publicFile + '.pending';
+  if (!internal.publicDigest || !fs.existsSync(staged)) return;
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex');
+  if (digest !== internal.publicDigest) return; // cursor write did not commit
+  fs.renameSync(staged,paths.publicFile);
+  publicCache.delete(paths.publicFile);
+}
+
+function writeObserverSnapshot(paths, internal, state) {
+  const staged = paths.publicFile + '.pending';
+  writeJsonAtomic(staged, state);
+  internal.publicDigest = crypto.createHash('sha256').update(fs.readFileSync(staged)).digest('hex');
+  writeJsonAtomic(paths.stateFile, internal);
+  fs.renameSync(staged,paths.publicFile);
+  publicCache.delete(paths.publicFile);
+}
+
+function startsAtLine(fd, start) {
+  if (!start) return true;
+  const previous = Buffer.alloc(1);
+  return fs.readSync(fd,previous,0,1,start-1) === 1 && previous[0] === 0x0a;
+}
+
 function readTail(file, maxBytes) {
   const stat = fs.statSync(file);
   const start = Math.max(0, stat.size - maxBytes);
@@ -139,14 +176,14 @@ function readTail(file, maxBytes) {
       if (!count) break;
       read += count;
     }
-    return {buffer: buffer.subarray(0, read), start, size: stat.size};
+    return {buffer: buffer.subarray(0, read), start, size: stat.size, aligned:startsAtLine(fd,start)};
   } finally {
     fs.closeSync(fd);
   }
 }
 
-function finishText(buffer, start) {
-  if (start === 0) return buffer.toString('utf8');
+function finishText(buffer, start, aligned = false) {
+  if (start === 0 || aligned) return buffer.toString('utf8');
   // The first line may start in the middle of a JSON object.
   const newline = buffer.indexOf(0x0a);
   return newline >= 0 ? buffer.subarray(newline + 1).toString('utf8') : '';
@@ -170,6 +207,8 @@ function detailForKind(kind, values = {}) {
     return values.hardInputItemLimit ? `输入项达到 ${values.hardInputItemLimit} 项上限` : '上游拒绝：输入项达到上限';
   }
   if (kind === 'text_only') return '该账号仅接受文本，拒绝图片/音频/文件等非文本内容';
+  if (kind === 'request_body_limit') return values.hardBodyBytes ? (values.bodyLimitFloor ? '整份请求体上限下界 ' : '整份请求体上限 ') + values.hardBodyBytes + ' 字节' : '整份请求体超过上游限制';
+  if (kind === 'official_cpa_runtime_update_in_progress') return '运行时正在更新，检查切换窗口和 Retry-After';
   if (kind === 'image_limit') {
     return values.hardImageBytes ? `单张图片上限 ${values.hardImageBytes} 字节` : '上游拒绝：图片超过字节上限';
   }
@@ -181,6 +220,7 @@ function detailForKind(kind, values = {}) {
   if (kind === 'stream_interrupted') return '上游响应流被中断';
   if (kind === 'stream_timeout') return '上游响应超过最大流持续时间';
   if (kind === 'stream_disconnected') return '上游在 response.completed 前断开';
+  if (kind === 'gateway_timeout_504') return '网关在等待上游响应时返回 504';
   if (kind === 'gateway_timeout_524') return '网关在等待上游响应时返回 524';
   if (kind === 'overloaded') return '上游服务过载 / 暂不可用';
   if (kind === 'request_body_buffering_capacity') return '上游暂时无法缓冲请求体，检查并发量及等待时间';
@@ -191,7 +231,24 @@ function detailForKind(kind, values = {}) {
   return label;
 }
 
-function classifyMessage(message, status = null, type = '') {
+// Structured terminal errors override numbers and capability text in the
+// same rejection. Never interpret a billing refusal as a model parameter.
+function rejectionKind(statuses, codes, businessLimited = false) {
+  const fields = codes.filter(v=>typeof v === 'string' && v.length <= 100).map(v=>v.toLowerCase());
+  if (statuses.some(v=>v===401 || v===403) || fields.some(v=>upstreamBuild.opsRejections?.auth.includes(v)) || fields.some(v=>/^(?:authentication_error|invalid_api_key|permission_denied|permission_error|insufficient_permissions|unauthorized|forbidden|forbidden_error|auth_unavailable)$/.test(v))) return 'auth_unavailable';
+  if (statuses.includes(402) || fields.some(v=>upstreamBuild.opsRejections?.business.includes(v)) || fields.some(v=>/^(?:payment_required|payment_failed|insufficient_(?:quota|balance|funds|credits)|billing_limit|billing_error|quota_exceeded|usage_limit_reached|usage_limit_exceeded|subscription_error|subscription_not_found|subscription_invalid|api_key_quota_exhausted)$/.test(v))) return 'business_limit';
+  if (statuses.includes(429) || fields.some(v=>/^(?:rate_limit(?:_error|_exceeded)?|too_many_requests|too_many_requests_error)$/.test(v))) return 'rate_limit';
+  return businessLimited ? 'business_limit' : '';
+}
+function noLimitEvidence(kind) {
+  return {kind,hardTurnLimit:null,hardInputItemLimit:null,hardContextTokens:null,hardImageBytes:null,detail:detailForKind(kind)};
+}
+function errorStatus(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  return /^[45][0-9]{2}$/.test(String(value)) ? Number(value) : null;
+}
+
+function classifyMessage(message, status = null, type = '', selectedBuild = upstreamBuild) {
   let raw = '';
   if (typeof message === 'string') raw = message;
   else if (message != null) {
@@ -202,6 +259,18 @@ function classifyMessage(message, status = null, type = '') {
   const code = String(type == null ? '' : type).toLowerCase();
   const both = (raw + '\n' + code).toLowerCase();
   const httpStatus = Number.isFinite(Number(status)) ? Number(status) : null;
+
+  const denied = rejectionKind([httpStatus],[code]);
+  if (denied) return noLimitEvidence(denied);
+  if (!truncated && httpStatus===413) {
+    const details={};
+    const hardBodyBytes=observedRequestBytes(raw,selectedBuild,details);
+    const bodyLimitFloor=details.limitFloor===true;
+    if (hardBodyBytes) return {...noLimitEvidence('request_body_limit'),hardBodyBytes,bodyLimitFloor,
+      detail:detailForKind('request_body_limit',{hardBodyBytes,bodyLimitFloor})};
+  }
+  const updateCode='official_cpa_runtime_update_in_progress';
+  if (httpStatus===503 && (raw.trim()===updateCode || (!raw.trim() && code===updateCode))) return noLimitEvidence(updateCode);
 
   // Use exactly the proxy's scope and quota checks before learning any numeric ceiling.
   const diagnostic = errorDiagnostic({error:{code, message:raw}, status:httpStatus});
@@ -305,7 +374,11 @@ function classifyMessage(message, status = null, type = '') {
     return {kind: 'service_unavailable', hardTurnLimit: null, hardInputItemLimit: null,
       hardContextTokens: null, hardImageBytes: null, detail: detailForKind('service_unavailable')};
   }
-  if (httpStatus === 524 || httpStatus === 504) {
+  if (httpStatus === 504) {
+    return {kind:'gateway_timeout_504',hardTurnLimit:null,hardInputItemLimit:null,
+      hardContextTokens:null,hardImageBytes:null,detail:detailForKind('gateway_timeout_504')};
+  }
+  if (httpStatus === 524) {
     return {kind: 'gateway_timeout_524', hardTurnLimit: null, hardInputItemLimit: null,
       hardContextTokens: null, hardImageBytes: null, detail: detailForKind('gateway_timeout_524')};
   }
@@ -330,41 +403,99 @@ function errorTextFromEvent(event) {
   return typeof message === 'string' ? message : '';
 }
 
-function parseCodexError(error) {
+function parseCodexError(error, metadata = {}) {
   let message = '';
   let type = '';
   let code = '';
-  if (typeof error === 'string') message = error;
-  else if (isObject(error)) {
-    message = typeof error.message === 'string' ? error.message : '';
-    type = typeof error.type === 'string' ? error.type : '';
-    code = typeof error.code === 'string' ? error.code : '';
-  }
-  let parsed = null;
-  for (let depth = 0; depth < 2; depth++) {
-    if (!message || !/^\s*[{\[]/.test(message)) break;
+  const statuses = [], codes = [];
+  let businessLimited = false;
+  const field = v => typeof v === 'string' && /^[a-zA-Z0-9_.-]{1,100}$/.test(v) ? v : '';
+  const collect = obj => {
+    if (!isObject(obj)) return;
+    for (const v of [obj.status, obj.status_code, obj.http_status, obj.http_status_code, obj.upstream_status_code, obj.code]) {
+      const status = errorStatus(v);
+      if (status) statuses.push(status);
+    }
+    businessLimited ||= obj.is_business_limited === true;
+    for (const v of [obj.code, obj.type, obj.codex_error_info, obj.incomplete_details?.reason]) {
+      if (field(v)) codes.push(v);
+    }
+  };
+  // Only traverse error-envelope members. Never look for a limit or a
+  // denial in input, tools, request echoes, usage or generated output.
+  const visited = new Set();
+  const diagnostics = root => {
+    const pending=[root];
+    const text = value => {
+      if (typeof value !== 'string') return;
+      if (value.length>65536) { metadata.ambiguous=true;return; }
+      if (/^\s*[\[{]/.test(value)) return; // structured messages are decoded below
+      if (/\bpayment[ _-]+(?:required|failed)\b|\binsufficient[ _-]+(?:balance|funds|credits|quota)\b|(?:需要|要求|请先)(?:付款|付费|支付|充值)|余额不足/i.test(value)) businessLimited=true;
+      if (/\b(?:too[ _-]many[ _-]requests|rate[ _-]limit(?:ed|[ _-]exceeded)?)\b|请求过于频繁/i.test(value)) statuses.push(429);
+      if (/\b(?:unauthorized|invalid[ _-]api[ _-]key|authentication[ _-]failed|permission[ _-]denied)\b|鉴权失败/i.test(value)) statuses.push(401);
+    };
+    for (let i=0;i<pending.length;i++) {
+      const obj=pending[i];
+      if (typeof obj==='string') {text(obj);continue;}
+      if (!obj || typeof obj!=='object' || visited.has(obj)) continue;
+      if (visited.size>=64 || pending.length>64) {metadata.ambiguous=true;return;}
+      visited.add(obj);
+      if (Array.isArray(obj)) {
+        if (obj.length+pending.length>64) {metadata.ambiguous=true;return;}
+        pending.push(...obj);continue;
+      }
+      if (obj!==metadata.envelope) collect(obj);
+      for (const key of ['upstream_error_code','reason','code','type']) {
+        const v=obj[key];
+        if (key==='upstream_error_code' && errorStatus(v)) statuses.push(errorStatus(v));
+        if (field(v) && (key==='upstream_error_code' || key==='reason')) codes.push(v);
+        text(v);
+      }
+      for (const key of ['message','upstream_error_message','error_message']) text(obj[key]);
+      for (const key of ['error','errors','cause','detail','details','response','inner_error','incomplete_details','codex_error_info']) {
+        const child=obj[key];
+        if (child && (typeof child==='object'||typeof child==='string')) pending.push(child);
+      }
+    }
+  };
+  if (metadata.envelope) collect({...metadata.envelope,type:undefined});
+  diagnostics(metadata.envelope);
+  collect(metadata.envelope?.codex_error_info);
+  collect(metadata.envelope?.response);
+  collect(metadata.envelope?.response?.error);
+  let parsed = error;
+  for (let depth = 0; depth <= 2; depth++) {
+    diagnostics(parsed);
+    const inner = parsed?.error || parsed?.response?.error || parsed;
+    for (const obj of [parsed, parsed?.response, parsed?.response?.error, inner, parsed?.codex_error_info, inner?.codex_error_info]) collect(obj);
+    type = type || field(inner?.type) || field(parsed?.type);
+    code = code || field(inner?.code) || field(parsed?.code);
+    const nextMessage = errorTextFromEvent(parsed);
+    if (!nextMessage || nextMessage === message) break;
+    message = nextMessage;
+    if (!/^\s*[{\[]/.test(message)) break;
+    // Unknown wrappers may echo inputs. Only inspect named error fields.
+    if (depth === 2 || message.length > 65536) { metadata.ambiguous=true;message = ''; break; }
     try {
       parsed = JSON.parse(message);
-      const inner = parsed?.error || parsed?.response?.error || parsed;
-      const nextMessage = inner?.message || parsed?.message || '';
-      if (typeof nextMessage === 'string' && nextMessage && nextMessage !== message) {
-        message = nextMessage;
-      }
-      type = type || inner?.type || parsed?.type || '';
-      code = code || inner?.code || parsed?.code || '';
-    } catch { break; }
+      if (!uniqueJsonMembers(message)) {metadata.ambiguous=true;message='';break;}
+    } catch { metadata.ambiguous=true;message = ''; break; }
+    message = '';
   }
+  metadata.status = statuses[0] || null;
+  metadata.denied = rejectionKind(statuses,codes,businessLimited) || (metadata.ambiguous ? 'upstream_error' : '');
+  metadata.hint = codes.some(code=>code.toLowerCase()==='max_output_tokens') ? 'max_output_tokens' : code || type || codes.find(v=>!['other','task_complete','error','response.incomplete'].includes(v)) || '';
   return {message, type, code};
 }
 
-function listRecentSessionFiles(directory, sinceMs, limit = MAX_FILES_PER_RUN) {
+function listRecentSessionFiles(directory, sinceMs, limit = MAX_FILES_PER_RUN, stats = {readErrors:0}) {
   const found = [];
   if (!directory || !fs.existsSync(directory)) return found;
   const stack = [directory];
   while (stack.length) {
     const current = stack.pop();
     let entries;
-    try { entries = fs.readdirSync(current, {withFileTypes: true}); } catch { continue; }
+    try { entries = fs.readdirSync(current, {withFileTypes: true}); } catch { stats.readErrors++;continue; }
     for (const entry of entries) {
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
@@ -374,7 +505,7 @@ function listRecentSessionFiles(directory, sinceMs, limit = MAX_FILES_PER_RUN) {
         try {
           const stat = fs.statSync(full);
           if (stat.mtimeMs >= sinceMs) found.push({file: full, mtimeMs: stat.mtimeMs, size: stat.size});
-        } catch {}
+        } catch {stats.readErrors++;}
       }
     }
   }
@@ -387,20 +518,45 @@ function sessionIdFromFile(file) {
   return match ? match[1] : '';
 }
 
-function readSessionDelta(file, cursor, sinceMs, nowMs) {
+const sessionRowOffset = Symbol('sessionRowOffset');
+const sessionEventIdentity = Symbol('sessionEventIdentity');
+function sessionEventSuffix(payload, record) {
+  // Do not copy client identifiers into either state file or the dashboard.
+  for (const tag of ['turn_id','request_id']) {
+    const value=payload[tag] ?? record[tag] ?? payload.error?.[tag];
+    if ((typeof value==='string' && /^[A-Za-z0-9_.:-]{1,192}$/.test(value)) || Number.isSafeInteger(value)) {
+      return ':'+crypto.createHash('sha256').update(tag+'='+value).digest('hex').slice(0,24);
+    }
+  }
+  return '';
+}
+
+function readSessionDelta(file, cursor, sinceMs, nowMs, byteBudget = MAX_SESSION_FILE_READ_BYTES) {
   const stat = fs.statSync(file);
+  const fileIdentity = [stat.dev,stat.ino,stat.birthtimeMs].join('/');
+  const reset = !!cursor && (!Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || cursor.offset > stat.size
+    || (Number.isSafeInteger(cursor.size) && stat.size < cursor.size)
+    || (!!cursor.fileIdentity && cursor.fileIdentity !== fileIdentity));
   let start;
-  if (cursor && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && cursor.offset <= stat.size) {
+  if (cursor && !reset && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && cursor.offset <= stat.size) {
     start = cursor.offset;
   } else {
     start = Math.max(0, stat.size - SESSION_TAIL_BYTES);
   }
-  if (start >= stat.size) return {nextOffset: start, lines: [], bytes: 0, size: stat.size, reset: false};
-  const maximum = Math.min(stat.size - start, MAX_SESSION_FILE_READ_BYTES);
+  // Tail seeding and a previous overlong record both start in the middle
+  // of an untrusted line. Never treat its suffix as an independent event.
+  let discardUntilNewline = (!reset && !!cursor?.discardUntilNewline) || (start > 0 && (!cursor || reset));
+  const seedStart = (!cursor || reset) ? start : 0;
+  const initial = {nextOffset:start, lines:[], bytes:0, size:stat.size, fileIdentity, reset, discardUntilNewline, seedStart};
+  if (start >= stat.size) return initial;
+  const maximum = Math.min(stat.size - start, MAX_SESSION_FILE_READ_BYTES, byteBudget);
   const buffer = Buffer.alloc(maximum);
   const fd = fs.openSync(file, 'r');
   let read = 0;
   try {
+    if (start > 0 && (!cursor || reset) && startsAtLine(fd,start)) {
+      discardUntilNewline = initial.discardUntilNewline = false;
+    }
     while (read < maximum) {
       const count = fs.readSync(fd, buffer, read, maximum - read, start + read);
       if (!count) break;
@@ -411,27 +567,36 @@ function readSessionDelta(file, cursor, sinceMs, nowMs) {
   }
   let chunk = buffer.subarray(0, read);
   let baseOffset = start;
-  if (start > 0 && (!cursor || cursor.offset !== start)) {
+  if (discardUntilNewline) {
     const firstNewline = chunk.indexOf(0x0a);
-    if (firstNewline < 0) return {nextOffset: start + read, lines: [], bytes: read, size: stat.size, reset: true};
+    if (firstNewline < 0) return {...initial, nextOffset:start + read, bytes:read};
     chunk = chunk.subarray(firstNewline + 1);
     baseOffset = start + firstNewline + 1;
   }
   const lastNewline = chunk.lastIndexOf(0x0a);
   if (lastNewline < 0) {
-    return {nextOffset: baseOffset, lines: [], bytes: read, size: stat.size, reset: false};
+    // Wait for a short partial line (including split UTF-8). A full block
+    // with no delimiter cannot fit in a later read, so continue discarding.
+    const oversized = chunk.length === MAX_SESSION_FILE_READ_BYTES;
+    return {...initial, nextOffset:oversized ? start + read : baseOffset, bytes:read,
+      discardUntilNewline:oversized, oversized};
   }
   const complete = chunk.subarray(0, lastNewline + 1).toString('utf8');
   const nextOffset = baseOffset + lastNewline + 1;
   const lines = [];
+  let byteIndex = 0;
   for (const line of complete.split('\n')) {
+    const lineStart = baseOffset + byteIndex;
+    byteIndex = chunk.indexOf(0x0a,byteIndex)+1;
     if (!line.trim()) continue;
     let record;
     try { record = JSON.parse(line); } catch { continue; }
     if (!isObject(record)) continue;
+    if (record.type==='event_msg') Object.defineProperty(record,sessionRowOffset,{value:lineStart});
     lines.push(record);
   }
-  return {nextOffset, lines, bytes: read, size: stat.size, reset: false};
+  return {nextOffset, lines, bytes: read, size: stat.size, reset, fileIdentity, discardUntilNewline:false,
+    seedStart:seedStart ? baseOffset : 0};
 }
 
 function maybeTimestamp(value) {
@@ -458,18 +623,26 @@ function extractSessionErrors(lines, context) {
     const eventType = String(payload.type || '');
     let rawError = null;
     if (eventType === 'task_complete' && payload.error) rawError = payload.error;
-    else if (eventType === 'error' && (payload.error || payload.message)) rawError = payload.error || payload.message;
+    else if (eventType === 'error' && (payload.error || payload.message || payload.code || payload.codex_error_info || payload.incomplete_details || payload.response?.error || payload.response?.incomplete_details)) {
+      rawError = payload.error || payload.message || {...payload,type:undefined};
+    }
     if (!rawError) continue;
     const atMs = maybeTimestamp(record.timestamp) ?? maybeTimestamp(payload.timestamp) ?? null;
     if (atMs == null || atMs < context.sinceMs || atMs > context.nowMs + 5 * 60 * 1000) continue;
-    const decoded = parseCodexError(rawError);
-    if (!decoded.message && !decoded.type) continue;
-    const info = classifyMessage(decoded.message, null, decoded.type || decoded.code || '');
+    const metadata = {envelope:payload};
+    const decoded = parseCodexError(rawError,metadata);
+    if (!decoded.message && !metadata.hint && !metadata.status && !metadata.denied) continue;
+    const info = metadata.denied ? noLimitEvidence(metadata.denied) : classifyMessage(decoded.message, metadata.status, metadata.hint);
     errors.push({at: new Date(atMs).toISOString(), atMs,
       session: context.session || '', model: model || null,
-      kind: info.kind, errorType: (decoded.type || decoded.code || '').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || null,
+      kind: info.kind, errorType: (decoded.type || decoded.code || metadata.hint || '').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || null,
       hardTurnLimit: info.hardTurnLimit, hardInputItemLimit: info.hardInputItemLimit,
-      hardContextTokens: info.hardContextTokens, hardImageBytes: info.hardImageBytes});
+      hardContextTokens: info.hardContextTokens, hardImageBytes: info.hardImageBytes,
+      ...(info.hardBodyBytes ? {hardBodyBytes:info.hardBodyBytes,bodyLimitFloor:info.bodyLimitFloor===true} : {})});
+    Object.defineProperties(errors.at(-1),{
+      [sessionRowOffset]:{value:record[sessionRowOffset]},
+      [sessionEventIdentity]:{value:sessionEventSuffix(payload,record)}
+    });
   }
   return {errors, model, compactions};
 }
@@ -477,8 +650,8 @@ function extractSessionErrors(lines, context) {
 function inspectCcSwitchLog(file) {
   if (!file || !fs.existsSync(file)) return {available: false, lastSyncAt: null, errorLines: 0};
   try {
-    const {buffer} = readTail(file, CC_SWITCH_TAIL_BYTES);
-    const text = buffer.toString('utf8');
+    const {buffer,start,aligned} = readTail(file, CC_SWITCH_TAIL_BYTES);
+    const text = finishText(buffer,start,aligned);
     let lastSyncAt = null;
     let imported = null;
     let scannedFiles = null;
@@ -503,8 +676,8 @@ function inspectCcSwitchLog(file) {
 function scanNativeCompactionFailures(file, sinceMs) {
   if (!file || !fs.existsSync(file)) return {available: false, failures: [], requests: 0, completed: 0};
   try {
-    const {buffer, start} = readTail(file, FILTER_TAIL_BYTES);
-    const text = finishText(buffer, start);
+    const {buffer, start, aligned} = readTail(file, FILTER_TAIL_BYTES);
+    const text = finishText(buffer, start, aligned);
     const native = new Map();
     const failures = [];
     let requests = 0, completed = 0;
@@ -516,20 +689,45 @@ function scanNativeCompactionFailures(file, sinceMs) {
       const atMs = maybeTimestamp(row.time);
       if (atMs == null || atMs < sinceMs) continue;
       const event = String(row.event || '');
-      if (event === 'listening' || event === 'stopped') { native.clear(); continue; }
+      // Old logs have only local counters. Never merge a known instance into that namespace.
+      if (row.logInstance != null && (typeof row.logInstance !== 'string' || !/^[a-f0-9]{24}$/.test(row.logInstance))) continue;
+      const namespace = (row.logInstance || 'legacy') + '/';
+      if (event === 'listening' || event === 'stopped' || event === 'remote-filter-started' || event === 'remote-filter-stopped') {
+        for (const key of native.keys()) if (key.startsWith(namespace)) native.delete(key);
+        continue;
+      }
       if (!Number.isSafeInteger(row.requestId)) continue;
+      const key = namespace + row.requestId;
       if (event === 'native-compaction-request') {
-        if (native.has(row.requestId)) continue;
+        if (native.has(key)) continue;
         requests++;
-        native.set(row.requestId, {model: cleanModel(row.model) || '', at: row.time});
+        native.set(key, {model: cleanModel(row.model) || '', at: row.time});
       } else if (event === 'native-compaction-completed') {
-        if (native.has(row.requestId) && (row.status === 'completed' || row.status === 'success')) { completed++; native.delete(row.requestId); }
-      } else if (event === 'request-finished' && native.has(row.requestId)) {
-        const request = native.get(row.requestId);
+        if (native.has(key) && (row.status === 'completed' || row.status === 'success')) { completed++; native.delete(key); }
+      } else if (native.has(key) && event !== 'request-finished') {
+        // A retry is a separate attempt. The final attempt alone may be
+        // attributed to an ops row. Older logs have no per-attempt clues.
+        const request=native.get(key);
+        if (event==='retry-dispatched') {
+          request.conflict=false;
+          request.awaitingAttempt=true;
+        } else if (['upstream-http-error','http-error'].includes(event)) {
+          request.awaitingAttempt=false;
+          const generic = code=>!code || ['upstream_error','other','generic_upstream_400','bad_request','invalid_request_error'].includes(code);
+          if (Number(row.status)!==400 || !generic(row.diagnosticCode) || !generic(row.errorCode) ||
+              (row.kind && !['other','upstream_error'].includes(row.kind))) request.conflict=true;
+        } else if (['stream-error','transport-error','upstream-error','response-incomplete','response-buffer-error',
+            'retry-accepted','native-compaction-local-fallback'].includes(event) ||
+            (event==='retry-exhausted' && row.errorCode!=='upstream_error')) request.conflict=true;
+      } else if (event === 'request-finished' && native.has(key)) {
+        const request = native.get(key);
         if (row.outcome === 'failed') {
-          failures.push({at: row.time, atMs, model: request.model || '', requestId: row.requestId});
+          const fingerprint=crypto.createHash('sha256').update([key,request.at,row.time,request.model].join('|')).digest('hex');
+          const conflict=request.conflict || request.awaitingAttempt || (errorStatus(row.status) && Number(row.status)!==400);
+          failures.push({at: row.time, atMs, model: request.model || '', requestId: row.requestId, fingerprint,
+            ...(conflict ? {conflict:true} : {})});
         }
-        native.delete(row.requestId);
+        native.delete(key);
       }
     }
     return {available: true, failures, requests, completed};
@@ -591,7 +789,7 @@ function clampLookback(value) {
 
 function emptyCodexRetries() {
   return {available: false, truncated: false, events: 0, turns: 0, sampling: 0,
-    localCompaction: 0, other: 0, highestRetry: 0, atLimit: 0, lastAt: null};
+    localCompaction: 0, connectionFailed: 0, maxConnectionDelayMs: 0, other: 0, highestRetry: 0, atLimit: 0, lastAt: null};
 }
 
 function scanCodexRetries(file, sinceMs, nowMs, limits = {}) {
@@ -626,6 +824,17 @@ function scanCodexRetries(file, sinceMs, nowMs, limits = {}) {
       // Only accept the structured suffix. Earlier text can contain quoted
       // diagnostics from another request. Never export raw fields or IDs.
       const match = /(?:^|\s)turn_id=([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\s+request=([\w().-]+)\s+retries=(\d{1,6})\s+max_retries=(\d{1,6})\s+delay=[\d.]+(?:ns|us|µs|ms|s)\s+error_kind="[^"\s]+"\s*$/i.exec(row.tail);
+      if (!match) {
+        // Connection backoff reports a duration but no attempt number. Keep it out of retry limits.
+        const connection = /(?:^|\s)stream connection failed; waiting to retry turn_id=([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\s+error=Connection failed: error sending request\s+retry_delay=(\d{1,9}(?:\.\d{1,9})?)(ns|us|µs|ms|s)\s*$/i.exec(row.tail);
+        if (connection) {
+          const factor = {ns:1e-6,us:1e-3,'µs':1e-3,ms:1,s:1000}[connection[3].toLowerCase()];
+          result.connectionFailed++;
+          result.maxConnectionDelayMs = Math.max(result.maxConnectionDelayMs, Math.round(Number(connection[2]) * factor));
+          turns.add((row.thread || '') + '/' + connection[1]);
+          continue;
+        }
+      }
       if (!match || +match[3] < 1 || +match[3] > +match[4]) { result.other++; continue; }
       turns.add((row.thread || '') + '/' + match[1]);
       if (match[2] === 'Sampling') result.sampling++;
@@ -783,6 +992,13 @@ function updateChannelFromEvidence(state, ev) {
     if (cleanModel(ev.model)) newSessionModels.add(cleanModel(ev.model));
     channel.newSessionRequired = {observedAt: laterIso(channel.newSessionRequired?.observedAt, ev.at),
       models: [...newSessionModels].slice(0, 16)};
+  } else if (ev.kind === 'request_body_limit' && positiveInt(ev.hardBodyBytes)) {
+    // Display only. Never use a whole-request ceiling as a per-image or token limit.
+    if (!channel.bodyLimitAt || ev.at>=channel.bodyLimitAt) {
+      channel.bodyLimitAt=ev.at;
+      channel.bodyLimitBytes=ev.hardBodyBytes;
+      channel.bodyLimitFloor=ev.bodyLimitFloor===true;
+    }
   } else if (ev.kind === 'image_limit' && positiveInt(ev.hardImageBytes)) {
     channel.imageLimitBytes = channel.imageLimitBytes ? Math.min(channel.imageLimitBytes, ev.hardImageBytes) : ev.hardImageBytes;
   } else if (ev.kind === 'session_turn_limit' && positiveInt(ev.hardTurnLimit)) {
@@ -869,24 +1085,64 @@ function recordCodexError(state, ev) {
 function linkCodexErrors(codexErrors, evidence) {
   const links = [];
   const used = new Set();
-  for (const error of codexErrors) {
+  const general = kind=>!kind || ['other','upstream_400','upstream_error','upstream_error_502','generic_upstream_400'].includes(kind);
+  // Reserve a precise diagnosis for the closest specific error, even if a
+  // wrapper happens to occur first in the local log. Never reorder the log.
+  const priority = error => {
+    let nearest = Infinity;
+    for (const item of evidence) {
+      if (!item || item.source==='codex-session' || item.kind!==error.kind ||
+          (error.model && item.model && item.model!==error.model)) continue;
+      const delta=Math.abs(Date.parse(item.at)-Date.parse(error.at));
+      if (delta <= CORRELATION_WINDOW_MS) nearest=Math.min(nearest,delta);
+    }
+    return {error,group:general(error.kind)?2:Number(nearest===Infinity),nearest};
+  };
+  const ordered=codexErrors.map(priority).sort((a,b)=>a.group-b.group || a.nearest-b.nearest);
+  const explicit = kind=>['auth_unavailable','business_limit','rate_limit','max_output_tokens','gateway_timeout_504',
+    'gateway_timeout_524','stream_disconnected','stream_interrupted','stream_timeout','http2_stream_error',
+    'request_body_buffering_capacity','request_body_limit','official_cpa_runtime_update_in_progress','overloaded','service_unavailable'].includes(kind);
+  for (const {error,group} of ordered) {
     const errorAt = Date.parse(error.at);
     if (!Number.isFinite(errorAt)) continue;
     let best = null;
     let bestDelta = Infinity;
+    const generic = general;
+    let ambiguous = false;
+    let bestRank = Infinity;
     for (const item of evidence) {
       if (!item || item.source === 'codex-session') continue;
       if (used.has(evidenceKey(item))) continue;
       const evidenceAt = Date.parse(item.at);
       if (!Number.isFinite(evidenceAt)) continue;
       const delta = Math.abs(evidenceAt - errorAt);
-      if (delta > CORRELATION_WINDOW_MS || delta >= bestDelta) continue;
+      if (delta > CORRELATION_WINDOW_MS) continue;
       if (error.model && item.model && error.model !== item.model) continue;
+      // Match specific diagnostics first. Generic wrappers may still be
+      // associated by time, but unrelated precise failures cannot explain one another.
+      if (!generic(error.kind) && !generic(item.kind) && error.kind !== item.kind) continue;
+      if (explicit(error.kind) && generic(item.kind)) continue;
+      const rank = generic(error.kind) || error.kind === item.kind ? 0 : 1;
+      if (rank === bestRank && delta === bestDelta && best) {
+        if ((item.accountId ?? null)!==(best.accountId ?? null) || (item.host || '')!==(best.host || '') ||
+            (item.model || '')!==(best.model || '')) ambiguous=true;
+        continue;
+      }
+      if (rank > bestRank || (rank === bestRank && delta >= bestDelta)) continue;
+      ambiguous=false;
+      bestRank = rank;
       best = item;
       bestDelta = delta;
     }
-    if (!best) continue;
+    if (!best || ambiguous) continue;
+    // A tie between distinct local sessions is as ambiguous as a tie between
+    // different accounts. Reserve this evidence so a wrapper cannot inherit it.
     used.add(evidenceKey(best));
+    if (ordered.some(peer=>peer.group===group && peer.error!==error && peer.error.session!==error.session &&
+        (!best.model || !peer.error.model || peer.error.model===best.model) &&
+        (generic(peer.error.kind) || peer.error.kind===best.kind || (generic(best.kind) && !explicit(peer.error.kind))) &&
+        Math.abs(Date.parse(peer.error.at)-Date.parse(best.at))===bestDelta &&
+        (peer.nearest===Infinity || peer.nearest>=bestDelta))) continue;
     links.push({
       at: error.at, atMs: errorAt, session: error.session || '',
       model: error.model || best.model || null, host: best.host || null,
@@ -903,11 +1159,172 @@ function nativeCompactionEvidence(record, info, nativeFailures) {
   const atMs = maybeTimestamp(record.created_at);
   if (atMs == null || !Array.isArray(nativeFailures)) return null;
   const model = cleanModel(record.model || record.requested_model);
-  const match = nativeFailures.find(failure => {
+  const candidates = nativeFailures.filter(failure => {
     if (!failure || Math.abs(failure.atMs - atMs) > NATIVE_COMPACTION_WINDOW_MS) return false;
     return !model || !failure.model || failure.model === model;
   });
-  return match ? {kind: 'native_compaction_rejected', requestId: match.requestId ?? null} : null;
+  candidates.sort((x,y)=>Math.abs(x.atMs-atMs)-Math.abs(y.atMs-atMs));
+  const match = candidates[0];
+  if (match && candidates[1] && Math.abs(match.atMs-atMs)===Math.abs(candidates[1].atMs-atMs)) return null;
+  return match && !match.conflict ? {kind: 'native_compaction_rejected', requestId: match.requestId ?? null, match} : null;
+}
+
+// Generic HTTP 400s do not establish identity by themselves. Choose a unique
+// nearest record in both directions. A tie, outstanding detail or page edge
+// may hide another account, so leave the cause generic in that case.
+// A source may publish a nearer account in a later poll. Keep the minimal
+// attribution privately, so corrections move one incident instead of counting
+// another failure or replacing an unrelated, explicit capability rejection.
+function retractNativeEvidence(state, previous, active) {
+  const row=state.recentEvidence.find(item=>evidenceKey(item)===previous.key);
+  if (row && row.kind==='native_compaction_rejected') {
+    row.kind='generic_upstream_400';
+    row.detail=detailForKind(row.kind);
+    delete row.nativeCompactionRequestId;
+  }
+  const channel=state.channels[previous.host];
+  if (!channel?.counts?.native_compaction_rejected) return;
+  channel.counts.native_compaction_rejected--;
+  channel.counts.generic_upstream_400=(channel.counts.generic_upstream_400||0)+1;
+  const remaining=channel.counts.native_compaction_rejected+(channel.counts.compaction_unsupported||0);
+  if (!remaining) {
+    channel.nativeCompactionUnsupported=null;
+    return;
+  }
+  const observed=new Map();
+  for (const evidence of state.recentEvidence) {
+    if (evidence.host===previous.host && ['native_compaction_rejected','compaction_unsupported'].includes(evidence.kind)) {
+      observed.set(evidenceKey(evidence),evidence);
+    }
+  }
+  for (const evidence of active.values()) if (evidence.host===previous.host) observed.set(evidence.key,evidence);
+  // The public list is bounded. Preserve any prior support evidence beyond
+  // it, and remove only the model uniquely contributed by the retracted row.
+  const retain=observed.size<remaining;
+  const models=new Set(retain ? channel.nativeCompactionUnsupported?.models || [] : []);
+  if (retain && !previous.alreadyObserved) models.delete(previous.model);
+  let observedAt=retain ? previous.priorAt : null;
+  for (const evidence of observed.values()) {
+    if (cleanModel(evidence.model)) models.add(cleanModel(evidence.model));
+    observedAt=laterIso(observedAt,evidence.at);
+  }
+  channel.nativeCompactionUnsupported={observedAt,models:[...models].slice(0,16)};
+}
+
+function allocateNativeFailures(rows, pending, failures, admin, partialPage, state, limit) {
+  const assigned=new Map(), contenders=new Map();
+  const held=new Map();
+  const known=new Set(failures.map(failure=>failure.fingerprint));
+  const claimed=new Set((Array.isArray(admin.nativeClaims)?admin.nativeClaims:[]).filter(key=>known.has(key)));
+  const active=new Map((Array.isArray(admin.nativeMatches)?admin.nativeMatches:[])
+    .filter(entry=>entry && claimed.has(entry.fingerprint) && Number.isFinite(entry.delta))
+    .map(entry=>[entry.fingerprint,entry]));
+  for (const {resolved,evidence} of rows) {
+    if (!evidence || evidence.kind!=='generic_upstream_400') continue;
+    const native=nativeCompactionEvidence(resolved,evidence,failures);
+    if (!native) continue;
+    const prior=active.get(native.match.fingerprint);
+    if (claimed.has(native.match.fingerprint) && (!prior || Math.abs(native.match.atMs-maybeTimestamp(resolved.created_at))>=prior.delta)) continue;
+    const list=contenders.get(native.match) || [];
+    list.push({resolved,evidence,delta:Math.abs(native.match.atMs-maybeTimestamp(resolved.created_at))});
+    contenders.set(native.match,list);
+  }
+  for (const [failure,list] of contenders) {
+    list.sort((x,y)=>x.delta-y.delta);
+    // Consume ambiguous observations as well, so an overlapping query cannot
+    // turn one of them into a positive account attribution by omission.
+    if (partialPage || pending.some(record=>nativeCompactionEvidence(record,{kind:'generic_upstream_400'},[failure]))) {
+      // A closer match or a tie can still arrive. Store only the closest two
+      // already-redacted contenders, never the ops payload or raw error text.
+      for (const item of list.slice(0,2)) held.set(evidenceKey(item.evidence),item.evidence);
+      continue;
+    }
+    const previous=active.get(failure.fingerprint);
+    if (previous) {
+      active.delete(failure.fingerprint);
+      retractNativeEvidence(state,previous,active);
+    }
+    claimed.add(failure.fingerprint);
+    if (list[0].delta===list[1]?.delta) continue;
+    const winner=list[0].evidence;
+    const host=cleanHost(winner.host), model=cleanModel(winner.model);
+    const before=state.channels[host]?.nativeCompactionUnsupported;
+    active.set(failure.fingerprint,{fingerprint:failure.fingerprint,key:evidenceKey(winner),delta:list[0].delta,
+      at:winner.at,host,model,priorAt:before?.observedAt||null,alreadyObserved:before?.models?.includes(model)===true});
+    assigned.set(list[0].resolved,failure);
+  }
+  admin.nativePending=[...held.values()];
+  admin.nativeClaims=[...claimed];
+  admin.nativeMatches=[...active.values()].sort((x,y)=>Date.parse(y.at)-Date.parse(x.at)).slice(0,limit);
+  return assigned;
+}
+
+function reconcileNativeEvidence(rows, pending, failures, admin, partialPage, state, endMs, limit) {
+  const prior=new Map();
+  const recent=new Map();
+  const fresh=new Set(rows.map(row=>row.evidence && evidenceKey(row.evidence)));
+  // Overlapping pages frequently return the same ops id. Its original
+  // classification still constrains a new match, even if it was already seen.
+  for (const collection of [admin.nativeRecent,admin.nativePending,state.recentEvidence]) {
+    if (!Array.isArray(collection)) continue;
+    for (const evidence of collection) {
+      if (!evidence || evidence.source!=='sub2api-ops') continue;
+      const key=evidenceKey(evidence);
+      if (fresh.has(key) || evidence.kind!=='generic_upstream_400' || evidence.statusCode!==400) {
+        prior.delete(key);continue;
+      }
+      prior.set(key,{evidence,resolved:{created_at:evidence.at,model:evidence.model,status_code:400}});
+    }
+  }
+  const all=[...prior.values(),...rows];
+  const assignments=allocateNativeFailures(all,pending,failures,admin,partialPage,state,limit);
+  for (const {resolved,evidence} of all) {
+    if (evidence?.kind!=='generic_upstream_400' || evidence.statusCode!==400) continue;
+    const key=evidenceKey(evidence);
+    const failure=assignments.get(resolved);
+    if (!failure && Date.parse(evidence.at)>=endMs-5*60000-NATIVE_COMPACTION_WINDOW_MS) recent.set(key,evidence);
+    if (!failure || !prior.has(key)) continue;
+    // Reclassify the prior observation in place. It is one incident, so
+    // neither the total error count nor the admin record count changes.
+    evidence.kind='native_compaction_rejected';
+    evidence.detail=detailForKind(evidence.kind);
+    evidence.nativeCompactionRequestId=failure.requestId;
+    const channel=state.channels[cleanHost(evidence.host)];
+    if (channel?.counts?.generic_upstream_400>0) channel.counts.generic_upstream_400--;
+    updateChannelFromEvidence(state,evidence);
+  }
+  admin.nativeRecent=[...recent.values()].sort((x,y)=>Date.parse(y.at)-Date.parse(x.at)).slice(0,limit);
+  return assignments;
+}
+
+function adminRejection(record) {
+  if (record.phase === 'account_auth') return 'auth_unavailable';
+  return rejectionKind([errorStatus(record.status_code),errorStatus(record.upstream_status_code),errorStatus(record.code),errorStatus(record.upstream_error_code)],
+    [record.type,record.code,record.upstream_error_code],record.is_business_limited === true);
+}
+function adminErrorDetail(value) {
+  // Raw detail may contain request bodies or response output. Accept only a
+  // bounded, uniquely keyed error wrapper, never a recursive text search.
+  if (typeof value === 'string') {
+    if (!value.trim() || !/^\s*[\[{]/.test(value)) return null;
+    if (value.length>65536) return {ambiguous:true};
+    try {
+      const parsed=JSON.parse(value);
+      if (!uniqueJsonMembers(value)) return {ambiguous:true};
+      value=parsed;
+    } catch { return {ambiguous:true}; }
+  }
+  if (!isObject(value)) return value == null ? null : {ambiguous:true};
+  if (!(isObject(value.error) || isObject(value.response?.error))) {
+    // A top-level status can veto learning. Never take a numeric limit from
+    // a request echo, unrecognised response or unwrapped message.
+    const denied = rejectionKind([value.status,value.status_code,value.http_status,value.upstream_status_code,value.code].map(errorStatus),
+      [value.code,value.type,value.upstream_error_code],value.is_business_limited === true);
+    return {ambiguous:true,denied};
+  }
+  const metadata = {};
+  const decoded = parseCodexError(value,metadata);
+  return decoded.message || metadata.hint || metadata.denied ? {...decoded,...metadata} : null;
 }
 
 function evidenceFromAdminRecord(record, nativeFailures) {
@@ -915,11 +1332,24 @@ function evidenceFromAdminRecord(record, nativeFailures) {
   if (record.phase && !['upstream', 'account_auth'].includes(String(record.phase))) return null;
   const status = positiveInt(Number(record.status_code)) || null;
   const model = cleanModel(record.model || record.requested_model);
-  const accountHost = parseAccountHost(record.account_name);
+  const accountHost = parseAccountHost(record.account_name) || (record.needsDetail === true ? cleanHost(record.accountHost) : '');
   // The list endpoint returns error_message ("Upstream request failed") while
   // the upstream cause lives in upstream_error_message on the detail endpoint.
-  const message = record.upstream_error_message || record.message || record.upstream_message || record.error_message || '';
-  const info = classifyMessage(message, status, record.type || '');
+  const detail = adminErrorDetail(record.upstream_error_detail);
+  const wrapper = /^\s*upstream request failed[.!]?\s*$/i.test(record.upstream_error_message || '');
+  const message = (wrapper && detail?.message) || record.upstream_error_message || detail?.message || record.message || record.upstream_message || record.error_message || '';
+  const metadata = {envelope:record};
+  const decoded = parseCodexError(message, metadata);
+  const denied = adminRejection(record) || detail?.denied || metadata.denied;
+  const info = denied ? noLimitEvidence(denied) : classifyMessage(decoded.message,
+    errorStatus(record.upstream_status_code) || detail?.status || metadata.status || status,
+    detail?.hint === 'max_output_tokens' ? detail.hint : metadata.hint || detail?.hint || record.upstream_error_code || record.type || '');
+  if (!denied && (info.hardTurnLimit || info.hardInputItemLimit || info.hardContextTokens || info.hardImageBytes || info.hardBodyBytes)) {
+    const other = detail?.message && detail.message!==message && classifyMessage(detail.message,
+      detail.status || errorStatus(record.upstream_status_code) || metadata.status || status,detail.hint);
+    if (detail?.ambiguous || (other && ['hardTurnLimit','hardInputItemLimit','hardContextTokens','hardImageBytes','hardBodyBytes']
+        .some(field=>other[field] && other[field]!==info[field]))) Object.assign(info,noLimitEvidence('upstream_error'));
+  }
   const native = nativeCompactionEvidence(record, info, nativeFailures);
   if (native) {
     info.kind = native.kind;
@@ -927,14 +1357,15 @@ function evidenceFromAdminRecord(record, nativeFailures) {
   }
   const atMs = maybeTimestamp(record.created_at);
   const at = atMs != null ? new Date(atMs).toISOString() : new Date().toISOString();
-  const id = Number.isSafeInteger(Number(record.id)) ? Number(record.id) : null;
+  const id = adminId(record.id);
   const keyPart = id != null ? String(id) : crypto.createHash('sha256').update(
-    [record.created_at, record.account_name, model, status, record.type, message].join('|')).digest('hex').slice(0, 20);
+    [record.created_at, record.account_name, adminId(record.account_id), model, status, record.type, message].join('|')).digest('hex').slice(0, 20);
   const fields = {
     hardTurnLimit: info.hardTurnLimit || null,
     hardInputItemLimit: info.hardInputItemLimit || null,
     hardContextTokens: info.hardContextTokens || null,
-    hardImageBytes: info.hardImageBytes || null
+    hardImageBytes: info.hardImageBytes || null,
+    ...(info.kind==='request_body_limit' && info.hardBodyBytes ? {hardBodyBytes:info.hardBodyBytes,bodyLimitFloor:info.bodyLimitFloor===true} : {})
   };
   return {
     key: 'admin:' + keyPart,
@@ -942,7 +1373,7 @@ function evidenceFromAdminRecord(record, nativeFailures) {
     evidenceId: id,
     at,
     host: accountHost || null,
-    accountId: Number.isSafeInteger(Number(record.account_id)) ? Number(record.account_id) : null,
+    accountId: adminId(record.account_id),
     model: model || null,
     kind: info.kind,
     detail: info.detail || detailForKind(info.kind),
@@ -970,10 +1401,13 @@ function readAdminSettings(settingsPath) {
   }
 }
 
-async function fetchAdminOps(settings, start, end, fetchImpl = fetch) {
+async function fetchAdminOps(settings, start, end, fetchImpl = fetch, cursor = {}) {
   const records = [];
   let total = null;
-  for (let page = 1; page <= ADMIN_MAX_PAGES; page++) {
+  const firstPage = positiveInt(cursor.page) || 1;
+  const consumed = positiveInt(cursor.consumed) || 0;
+  let nextPage = null;
+  for (let page = firstPage; page < firstPage + ADMIN_MAX_PAGES; page++) {
     const query = new URLSearchParams({
       start_time: start.toISOString(), end_time: end.toISOString(),
       page: String(page), page_size: String(ADMIN_PAGE_SIZE)
@@ -998,19 +1432,27 @@ async function fetchAdminOps(settings, start, end, fetchImpl = fetch) {
     try { payload = await response.json(); } catch {
       throw Object.assign(new Error('Sub2API admin ops returned invalid JSON.'), {code: 'invalid-json'});
     }
-    const items = Array.isArray(payload?.data?.items) ? payload.data.items : [];
-    total = Number.isFinite(Number(payload?.data?.total)) ? Number(payload.data.total) : total;
+    if (!Array.isArray(payload?.data?.items)) {
+      throw Object.assign(new Error('Sub2API admin ops returned invalid items.'), {code:'invalid-items'});
+    }
+    const items = payload.data.items;
+    if (payload.data.total != null && Number.isSafeInteger(Number(payload.data.total)) && Number(payload.data.total)>=0) total=Number(payload.data.total);
     records.push(...items);
-    if (!items.length || items.length < ADMIN_PAGE_SIZE || (total != null && records.length >= total)) break;
+    const more = total != null ? consumed + records.length < total : items.length >= ADMIN_PAGE_SIZE;
+    nextPage = more ? (items.length ? page + 1 : page) : null;
+    if (!more || !items.length) break;
   }
-  return {records, total};
+  return {records, total, nextPage};
 }
 
 function needsAdminDetail(record) {
-  if (!isObject(record) || !Number.isSafeInteger(Number(record.id))) return false;
-  if (record.upstream_error_message || record.upstream_error_detail) return false;
+  if (!isObject(record) || !adminId(record.id)) return false;
+  if (record.phase && !['upstream','account_auth'].includes(record.phase)) return false;
+  const detail = adminErrorDetail(record.upstream_error_detail);
+  if (record.upstream_error_message || detail?.denied || (detail && !detail.ambiguous)) return false;
+  if (record.needsDetail === true) return true;
   const status = Number(record.status_code);
-  const message = String(record.message || record.error_message || '').trim();
+  const message = String(record.message || record.error_message || record.upstream_error_message || '').trim();
   if (!message) return false;
   if (/^upstream request failed$/i.test(message)) return true;
   const info = classifyMessage(message, status, record.type || '');
@@ -1019,6 +1461,8 @@ function needsAdminDetail(record) {
 }
 
 async function fetchAdminErrorDetail(settings, id, fetchImpl = fetch) {
+  id = adminId(id);
+  if (!id) return null;
   const url = settings.baseUrl + '/api/v1/admin/ops/errors/' + encodeURIComponent(String(id));
   let response;
   try {
@@ -1061,13 +1505,70 @@ async function mapLimit(items, limit, worker) {
 }
 
 function minimalAdminRecord(record) {
-  const keys = ['id', 'created_at', 'phase', 'type', 'status_code', 'model', 'requested_model',
-    'account_id', 'account_name', 'message', 'upstream_error_message'];
-  const minimal = {};
-  for (const key of keys) {
-    if (record[key] != null) minimal[key] = record[key];
-  }
+  // A pending lookup needs an id and normalized attribution, never a name,
+  // free-form diagnostic or any part of the provider's request/response body.
+  const minimal = {id:adminId(record.id),needsDetail:true};
+  const atMs = maybeTimestamp(record.created_at);
+  if (atMs!=null) minimal.created_at = new Date(atMs).toISOString();
+  if (['upstream','account_auth'].includes(record.phase)) minimal.phase = record.phase;
+  if (['upstream_error','invalid_request_error','server_error'].includes(record.type)) minimal.type = record.type;
+  const model = cleanModel(record.model);
+  const requested = cleanModel(record.requested_model);
+  if (requested) minimal.requested_model=requested;
+  const host = parseAccountHost(record.account_name) || (record.needsDetail === true ? cleanHost(record.accountHost) : '');
+  if (model) minimal.model=model;
+  if (host) minimal.accountHost=host;
+  if (adminId(record.account_id)) minimal.account_id=adminId(record.account_id);
+  minimal.status_code=errorStatus(record.status_code);
+  minimal.upstream_status_code=errorStatus(record.upstream_status_code);
+  minimal.is_business_limited=record.is_business_limited === true;
+  const veto = adminRejection(record);
+  if (veto) minimal.code={auth_unavailable:'unauthorized',business_limit:'payment_required',rate_limit:'rate_limit_exceeded'}[veto];
   return minimal;
+}
+
+function sameAdminIdentity(record, detail) {
+  if (!isObject(detail) || !isObject(record)) return false;
+  for (const key of ['id','account_id']) {
+    if (detail[key] != null && (!adminId(detail[key]) || (record[key] != null && adminId(record[key])!==adminId(detail[key])))) return false;
+  }
+  for (const key of ['phase','model','requested_model']) {
+    if (String(record[key] ?? '').trim() && String(detail[key] ?? '').trim() && String(record[key]) !== String(detail[key])) return false;
+  }
+  const originalHost = parseAccountHost(record.account_name) || (record.needsDetail === true ? cleanHost(record.accountHost) : '');
+  const detailHost = parseAccountHost(detail.account_name);
+  if (originalHost && detailHost && originalHost !== detailHost) return false;
+  return !detail.phase || ['upstream','account_auth'].includes(detail.phase);
+}
+function usableAdminDetail(detail) {
+  if (!isObject(detail)) return false;
+  if (adminRejection(detail)) return true;
+  const cause = adminErrorDetail(detail.upstream_error_detail);
+  // An echo of the list wrapper supplies no new cause. Keep it pending
+  // until definitive upstream evidence or an explicit terminal denial arrives.
+  if (cause?.denied) return true;
+  const useful=value=>typeof value==='string' && value.trim() &&
+    !/^(?:upstream request failed[.!]?|upstream_error|server_error|invalid_request_error|other)$/i.test(value.trim());
+  if (cause && !cause.ambiguous && [cause.message,cause.hint].some(useful)) return true;
+  return [detail.message,detail.error_message,detail.upstream_error_message,detail.upstream_message,detail.upstream_error_code]
+    .some(useful);
+}
+function mergeAdminEvidence(record, detail) {
+  const merged={...record,...detail};
+  // A detail response may improve a generic wrapper. It cannot clear a
+  // previous explicit terminal rejection or change the requested identity.
+  merged.id=record.id;
+  for (const key of ['phase','account_id','model','requested_model','account_name','created_at','status_code','upstream_status_code']) {
+    if (!String(detail[key] ?? '').trim() && record[key] != null) merged[key]=record[key];
+  }
+  merged.is_business_limited=record.is_business_limited===true || detail.is_business_limited===true;
+  const denied=adminRejection(record);
+  if (denied) {
+    merged.status_code=record.status_code;
+    merged.upstream_status_code=record.upstream_status_code;
+    merged.code={auth_unavailable:'unauthorized',business_limit:'payment_required',rate_limit:'rate_limit_exceeded'}[denied];
+  }
+  return merged;
 }
 
 function sessionCursorMap(internal) {
@@ -1105,27 +1606,41 @@ function resolvePaths(options = {}) {
   };
 }
 
-function acquireLock(file, nowMs = Date.now()) {
+function ownsObserverLock(file, owner) {
+  try { return !!owner && fs.readFileSync(file,'utf8') === owner; } catch { return false; }
+}
+function acquireLock(file, nowMs = Date.now(), retry = true) {
+  const owner = process.pid + '/' + crypto.randomBytes(12).toString('hex');
   try {
     const fd = fs.openSync(file, 'wx');
-    fs.writeFileSync(fd, String(process.pid));
-    fs.closeSync(fd);
-    return true;
+    try { fs.writeFileSync(fd, owner); } finally { fs.closeSync(fd); }
+    return owner;
   } catch (error) {
-    if (error.code !== 'EEXIST') return false;
+    if (error.code !== 'EEXIST' || !retry) return false;
     try {
       const stat = fs.statSync(file);
       if (nowMs - stat.mtimeMs > LOCK_STALE_MS) {
+        const old = fs.readFileSync(file,'utf8');
+        const pid = Number(/^(\d+)(?:\/[a-f0-9]{24})?$/.exec(old)?.[1]);
+        // A live scan can exceed the nominal age while awaiting ops detail.
+        // Retain the legacy pid-only lock. EPERM never proves a dead owner.
+        if (Number.isSafeInteger(pid) && pid>0) {
+          try { process.kill(pid,0); return false; } catch (probe) { if (probe.code !== 'ESRCH') return false; }
+        }
+        // A crash between exclusive open and write may leave no valid pid.
+        // Check both the file and its owner again before reclaiming it.
+        const current = fs.statSync(file);
+        if (current.ino!==stat.ino || current.mtimeMs!==stat.mtimeMs || current.birthtimeMs!==stat.birthtimeMs || fs.readFileSync(file,'utf8')!==old) return false;
         fs.unlinkSync(file);
-        return acquireLock(file, nowMs);
+        return acquireLock(file, nowMs, false);
       }
     } catch {}
     return false;
   }
 }
 
-function releaseLock(file) {
-  try { fs.unlinkSync(file); } catch {}
+function releaseLock(file, owner) {
+  try { if (ownsObserverLock(file,owner)) fs.unlinkSync(file); } catch {}
 }
 
 async function scanObserver(options = {}) {
@@ -1135,15 +1650,19 @@ async function scanObserver(options = {}) {
   const lookbackHours = clampLookback(options.lookbackHours);
   const sinceMs = nowMs - lookbackHours * 60 * 60 * 1000;
   fs.mkdirSync(paths.runtime, {recursive: true});
-  if (!acquireLock(paths.lockFile, nowMs)) {
+  const lockOwner = acquireLock(paths.lockFile, nowMs);
+  if (!lockOwner) {
     return {ok: false, locked: true, state: readPublicObserverState(paths.runtime)};
   }
   try {
     const internal = readJson(paths.stateFile) || {};
+    recoverObserverSnapshot(paths,internal);
     if (!isObject(internal.sessions)) internal.sessions = {};
     if (!isObject(internal.admin)) internal.admin = {};
     if (!Array.isArray(internal.admin.seenIds)) internal.admin.seenIds = [];
     if (!Array.isArray(internal.admin.backlog)) internal.admin.backlog = [];
+    internal.admin.backlog = internal.admin.backlog.filter(row=>isObject(row) && adminId(row.id)
+      && (!row.phase || ['upstream','account_auth'].includes(row.phase))).map(minimalAdminRecord);
     if (!Array.isArray(internal.seenCodex)) internal.seenCodex = [];
     if (!Number.isFinite(Number(internal.admin.lastEnd))) internal.admin.lastEnd = null;
 
@@ -1153,40 +1672,90 @@ async function scanObserver(options = {}) {
     state.lookbackHours = lookbackHours;
 
     // 1. Local Codex sessions: identify what the user actually saw as an error.
-    const sessionFiles = listRecentSessionFiles(paths.sessionsDir, sinceMs);
+    const discovery = {readErrors:0};
+    const sessionFiles = listRecentSessionFiles(paths.sessionsDir, sinceMs, Infinity, discovery);
     let linesScanned = 0, sessionBytes = 0, filesScanned = 0, filesDeferred = 0;
     let codexErrorsThisScan = 0, compactionsThisScan = 0;
     const newCodexErrors = [];
     const seenCodex = new Set(internal.seenCodex);
-    for (const entry of sessionFiles) {
-      if (sessionBytes >= MAX_SESSION_BYTES_PER_RUN) { filesDeferred++; continue; }
+    // Give each file one bounded read before another block of a busy file.
+    // Prefer previously deferred files so continuous traffic cannot starve them.
+    const priorStart = maybeTimestamp(previous?.generatedAt);
+    const legacyStart = priorStart == null ? null : priorStart-clampLookback(previous.lookbackHours)*3600000;
+    const needEarlier = cursor=>cursor && sinceMs < (positiveInt(cursor.coveredFrom) || legacyStart || sinceMs);
+    const changed = entry => {
+      const cursor=internal.sessions[entry.file];
+      return !cursor || cursor.seedStart>0 || needEarlier(cursor) || cursor.offset!==entry.size || cursor.mtimeMs!==entry.mtimeMs;
+    };
+    const queue = [...sessionFiles].sort((x,y)=>Number(changed(y))-Number(changed(x)) ||
+      String(internal.sessions[x.file]?.updatedAt || '').localeCompare(String(internal.sessions[y.file]?.updatedAt || '')));
+    const scanned = new Set(), unread = new Map();
+    let oversizedLines = 0, readErrors = discovery.readErrors;
+    for (const entry of queue) {
+      if (sessionBytes >= MAX_SESSION_BYTES_PER_RUN || (!scanned.has(entry.file) && scanned.size>=MAX_FILES_PER_RUN)) {
+        if (!scanned.has(entry.file) && changed(entry)) {
+          filesDeferred++;
+          const saved = internal.sessions[entry.file];
+          unread.set(entry.file, needEarlier(saved) || saved?.seedStart>0 ? entry.size : saved && saved.offset <= entry.size ? entry.size - saved.offset : Math.min(entry.size,SESSION_TAIL_BYTES));
+        }
+        continue;
+      }
       const file = entry.file;
-      const cursor = internal.sessions[file];
+      const saved = internal.sessions[file];
+      // A wider window may reach records before the original tail seed. Replay
+      // bounded blocks from the beginning, preserving the running scan budget.
+      // A tail seed has no knowledge of the prefix, even when timestamps
+      // overlap. Keep identity and the prior size so replacement/truncation
+      // cancels the old suppression interval before reading a wider window.
+      const rewind = (needEarlier(saved) || positiveInt(saved?.seedStart)) && !saved?.backfillUntil;
+      const cursor = rewind ? {offset:0, size:saved.size, fileIdentity:saved.fileIdentity,
+        coveredFrom:Math.min(sinceMs,positiveInt(saved.coveredFrom)||sinceMs),
+        backfillUntil:saved.coveredFrom || legacyStart || sinceMs,backfillEnd:saved.offset,
+        backfillStart:positiveInt(saved.seedStart)||0} : saved;
       let delta;
       try {
-        delta = readSessionDelta(file, cursor, sinceMs, nowMs);
-      } catch { continue; }
+        const budget = MAX_SESSION_BYTES_PER_RUN - sessionBytes;
+        const oldBytes = cursor?.backfillUntil ? cursor.backfillEnd-cursor.offset : 0;
+        delta = readSessionDelta(file, cursor, sinceMs, nowMs, oldBytes>0 && entry.size>=cursor.size ? Math.min(oldBytes,budget) : budget);
+      } catch { readErrors++; continue; }
       sessionBytes += delta.bytes;
-      filesScanned++;
-      const session = (cursor && cursor.session) || sessionIdFromFile(file);
-      const model = (cursor && cursor.model) || '';
+      if (!scanned.has(file)) { filesScanned++; scanned.add(file); }
+      if (delta.oversized) oversizedLines++;
+      const session = (!delta.reset && cursor && cursor.session) || sessionIdFromFile(file);
+      const model = (!delta.reset && cursor && cursor.model) || '';
       const extracted = extractSessionErrors(delta.lines, {sinceMs, nowMs, model, session});
       linesScanned += delta.lines.length;
       compactionsThisScan += extracted.compactions;
       for (const event of extracted.errors) {
-        const key = `codex:${event.session}:${event.at}:${event.kind}:${event.errorType || ''}`;
-        if (seenCodex.has(key)) continue;
+        const legacyKey = `codex:${event.session}:${event.at}:${event.kind}:${event.errorType || ''}`;
+        const key = legacyKey + event[sessionEventIdentity];
+        if (seenCodex.has(key) || (key!==legacyKey && seenCodex.has(legacyKey)) ||
+            (!delta.reset && cursor?.backfillUntil && delta.nextOffset<=cursor.backfillEnd &&
+             event[sessionRowOffset]>=(cursor.backfillStart||0) && event.atMs>=cursor.backfillUntil)) continue;
         seenCodex.add(key);
         internal.seenCodex.push(key);
         newCodexErrors.push({...event, key});
         codexErrorsThisScan++;
       }
       internal.sessions[file] = {offset: delta.nextOffset, size: delta.size, updatedAt: now.toISOString(),
-        session, model: extracted.model || model};
+        session, model: extracted.model || model, mtimeMs:entry.mtimeMs, fileIdentity:delta.fileIdentity, discardUntilNewline:delta.discardUntilNewline,
+        coveredFrom:delta.reset ? sinceMs : (positiveInt(cursor?.coveredFrom) || (cursor && legacyStart) || sinceMs),
+        ...(delta.seedStart>0 ? {seedStart:delta.seedStart} : {}),
+        ...(!delta.reset && cursor?.backfillUntil && delta.nextOffset<cursor.backfillEnd ?
+          {backfillUntil:cursor.backfillUntil,backfillEnd:cursor.backfillEnd,backfillStart:cursor.backfillStart||0} : {})};
+      const remaining = delta.size - delta.nextOffset + (delta.seedStart||0);
+      unread.set(file, remaining);
+      if (remaining > 0 && (delta.bytes === MAX_SESSION_FILE_READ_BYTES || (cursor?.backfillUntil && delta.nextOffset===cursor.backfillEnd))
+          && delta.nextOffset > (delta.reset ? 0 : cursor?.offset || 0)) {
+        queue.push(entry);
+      }
     }
     pruneSeen(internal.seenCodex);
     // Keep the cursor map bounded; recent live files are always re-added on the next run.
-    const cursorKeys = Object.keys(internal.sessions);
+    // The allowance of 300 applies only to inactive files. Evicting a live
+    // cursor creates a permanent cycle when a window spans more than 300 files.
+    const currentFiles = new Set(sessionFiles.map(entry=>entry.file));
+    const cursorKeys = Object.keys(internal.sessions).filter(key=>!currentFiles.has(key));
     if (cursorKeys.length > 300) {
       cursorKeys.sort((a, b) => String(internal.sessions[b]?.updatedAt || '').localeCompare(String(internal.sessions[a]?.updatedAt || '')));
       for (const key of cursorKeys.slice(300)) delete internal.sessions[key];
@@ -1200,6 +1769,8 @@ async function scanObserver(options = {}) {
     const windowErrors = state.codexErrors.filter(inWindow);
     state.sources.codexSessions = {
       available: fs.existsSync(paths.sessionsDir), filesScanned, filesDeferred,
+      pendingFiles:[...unread.values()].filter(bytes=>bytes>0).length,
+      pendingBytes:[...unread.values()].reduce((sum,bytes)=>sum+bytes,0), oversizedLines, readErrors,
       linesScanned, errorsThisScan: codexErrorsThisScan, recentErrors: windowErrors.length,
       retainedErrors: state.codexErrors.length,
       compactionsThisScan
@@ -1223,18 +1794,29 @@ async function scanObserver(options = {}) {
     const settings = options.localOnly ? {configured:false, reason:'local-only'} : options.adminSettings || readAdminSettings(paths.settingsPath);
     const adminSource = {configured: settings.configured === true, reachable: false, message: settings.configured ? null : settings.reason || null,
       recordsFetched: 0, detailFetched: 0, errorsThisScan: 0,
-      lastSuccessAt: state.sources.sub2apiOps?.lastSuccessAt || null, detailPending: 0};
+      lastSuccessAt: state.sources.sub2apiOps?.lastSuccessAt || null, detailPending: internal.admin.backlog.length,
+      windowEnd: state.sources.sub2apiOps?.windowEnd || null,
+      pageTruncated: !!internal.admin.window, nextPage:positiveInt(internal.admin.window?.page)};
     if (settings.configured) {
-      const startMs = Number.isFinite(Number(internal.admin.lastEnd))
+      const coveredFrom = positiveInt(internal.admin.coveredFrom) || legacyStart;
+      const startMs = positiveInt(internal.admin.lastEnd) && coveredFrom && sinceMs>=coveredFrom
         ? Math.max(sinceMs, Number(internal.admin.lastEnd) - 5 * 60 * 1000) : sinceMs;
-      const start = new Date(startMs);
-      const end = now;
+      // Keep a fixed query interval across scans. Advancing end while paging
+      // would shift new records to the front and skip older records forever.
+      const savedWindow = internal.admin.window;
+      const cursor = isObject(savedWindow) && positiveInt(savedWindow.page) && positiveInt(savedWindow.start)
+        && positiveInt(savedWindow.end) && savedWindow.end >= savedWindow.start && savedWindow.end <= nowMs
+        && savedWindow.pageSize === ADMIN_PAGE_SIZE
+        ? savedWindow : {start:startMs,end:nowMs,page:1,consumed:0,pageSize:ADMIN_PAGE_SIZE};
+      const start = new Date(cursor.start);
+      const end = new Date(cursor.end);
       try {
         const result = options.adminFetcher
-          ? await options.adminFetcher({settings, start, end, records: null})
-          : await fetchAdminOps(settings, start, end, options.fetchImpl);
+          ? await options.adminFetcher({settings, start, end, records: null, page:cursor.page, pageSize:ADMIN_PAGE_SIZE, consumed:cursor.consumed})
+          : await fetchAdminOps(settings, start, end, options.fetchImpl,cursor);
         const records = Array.isArray(result) ? result : (result?.records || []);
         const seenAdmin = new Set(internal.admin.seenIds.map(String));
+        const previousSeen = seenAdmin.size;
         const backlog = Array.isArray(internal.admin.backlog) ? internal.admin.backlog.filter(isObject) : [];
         let newErrors = 0;
         // Prefer the detail endpoint for generic 400/502 wrappers. The list API
@@ -1242,13 +1824,20 @@ async function scanObserver(options = {}) {
         // while upstream_error_message carries the actionable limit/capability.
         const pendingById = new Map();
         const pendingWithoutId = [];
+        const anonymousKeys = new Set();
         for (const record of [...backlog, ...records]) {
-          if (!isObject(record)) continue;
-          const id = Number.isSafeInteger(Number(record.id)) ? String(Number(record.id)) : null;
+          if (!isObject(record) || (record.phase && !['upstream','account_auth'].includes(record.phase))) continue;
+          const id = adminKey(record.id);
           if (id) {
-            if (!seenAdmin.has(id) && !pendingById.has(id)) pendingById.set(id, record);
+            if (!seenAdmin.has(id)) {
+              const previous = pendingById.get(id);
+              if (!previous || sameAdminIdentity(previous,record)) pendingById.set(id,previous ? mergeAdminEvidence(previous,record) : record);
+            }
           } else {
-            pendingWithoutId.push(record);
+            const key=evidenceFromAdminRecord(record,[])?.key;
+            if (key && !seenAdmin.has(key) && !anonymousKeys.has(key)) {
+              anonymousKeys.add(key);pendingWithoutId.push(record);
+            }
           }
         }
         const unseen = [...pendingById.values(), ...pendingWithoutId];
@@ -1256,12 +1845,12 @@ async function scanObserver(options = {}) {
         const detailMap = new Map();
         if (detailTargets.length) {
           const results = await mapLimit(detailTargets, ADMIN_DETAIL_CONCURRENCY, async record => {
-            const id = String(record.id);
+            const id = adminKey(record.id);
             try {
               const detail = options.detailFetcher
                 ? await options.detailFetcher({id: Number(record.id), record, settings})
                 : await fetchAdminErrorDetail(settings, Number(record.id), options.fetchImpl);
-              return {id, detail: isObject(detail) ? detail : null};
+              return {id, detail: sameAdminIdentity(record,detail) && usableAdminDetail(detail) ? detail : null};
             } catch { return {id, detail: null}; }
           });
           for (const result of results) {
@@ -1269,8 +1858,9 @@ async function scanObserver(options = {}) {
           }
         }
         const nextBacklog = [];
+        const resolvedRows=[];
         for (const record of unseen) {
-          const id = isObject(record) && Number.isSafeInteger(Number(record.id)) ? String(Number(record.id)) : null;
+          const id = isObject(record) ? adminKey(record.id) : null;
           let resolved = record;
           if (needsAdminDetail(record)) {
             const detail = id ? detailMap.get(id) : null;
@@ -1278,9 +1868,20 @@ async function scanObserver(options = {}) {
               nextBacklog.push(minimalAdminRecord(record));
               continue;
             }
-            resolved = {...record, ...detail};
+            resolved = mergeAdminEvidence(record,detail);
           }
-          const evidence = evidenceFromAdminRecord(resolved, native.failures);
+          const evidence = evidenceFromAdminRecord(resolved, []);
+          resolvedRows.push({id,resolved,evidence});
+        }
+        const backlogLimit = ADMIN_PAGE_SIZE * ADMIN_MAX_PAGES;
+        const consumed = (positiveInt(cursor.consumed) || 0) + records.length;
+        const more = result?.total != null ? Number(result.total)>consumed : records.length>=backlogLimit;
+        const nextPage = positiveInt(result?.nextPage) || (more ? cursor.page + Math.ceil(records.length / ADMIN_PAGE_SIZE) : null);
+        const assignments=reconcileNativeEvidence(resolvedRows,nextBacklog,native.failures,internal.admin,
+          !!nextPage || nextBacklog.length>backlogLimit,state,end.getTime(),backlogLimit);
+        for (const {id,resolved,evidence:base} of resolvedRows) {
+          const failure=assignments.get(resolved);
+          const evidence=failure ? evidenceFromAdminRecord(resolved,[failure]) : base;
           const key = id || (evidence && evidence.key);
           if (key && seenAdmin.has(key)) continue;
           if (key) { seenAdmin.add(key); internal.admin.seenIds.push(key); }
@@ -1288,21 +1889,45 @@ async function scanObserver(options = {}) {
         }
         const backlogById = new Map();
         for (const record of nextBacklog) {
-          const key = Number.isSafeInteger(Number(record.id)) ? String(Number(record.id)) : JSON.stringify(record);
+          const key = adminKey(record.id) || JSON.stringify(record);
           if (!backlogById.has(key)) backlogById.set(key, record);
         }
-        internal.admin.backlog = [...backlogById.values()].slice(-500);
-        pruneSeen(internal.admin.seenIds);
-        internal.admin.lastEnd = end.getTime();
+        adminSource.pageTruncated = !!nextPage;
+        adminSource.nextPage = nextPage;
+        adminSource.backlogDropped = Math.max(0,backlogById.size - backlogLimit);
+        // Rotate requests with no detail behind those still waiting for their
+        // first turn. One broken endpoint cannot starve the remaining records.
+        const attempted = new Set(detailTargets.map(row=>Number(row.id)));
+        // Prior pages cannot be fetched by repeating the current page. Admit
+        // prior pending ids first and only rotate within the retained subset.
+        // Map insertion order is backlog followed by newly discovered ids.
+        internal.admin.backlog = [...backlogById.values()].slice(0,backlogLimit)
+          .sort((x,y)=>Number(attempted.has(x.id))-Number(attempted.has(y.id)));
+        // Keep several complete windows of compact ids for the five-minute
+        // overlap. A low retention cap must not truncate the cumulative count.
+        const priorRecords = Math.max(Number(state.counts.adminRecords)||0,previousSeen);
+        state.counts.adminRecords = priorRecords + seenAdmin.size - previousSeen;
+        pruneSeen(internal.admin.seenIds,Math.max(MAX_SEEN,backlogLimit*16));
+        if (adminSource.backlogDropped) {
+          internal.admin.window = cursor; // re-read the same uncommitted page
+          adminSource.nextPage = cursor.page;
+        } else if (nextPage) {
+          internal.admin.window = {...cursor,page:nextPage,consumed};
+        } else {
+          delete internal.admin.window;
+          internal.admin.coveredFrom = !coveredFrom || !internal.admin.lastEnd || cursor.start>internal.admin.lastEnd
+            ? cursor.start : Math.min(coveredFrom,cursor.start);
+          internal.admin.lastEnd = end.getTime();
+        }
         internal.admin.detailTotal = (Number(internal.admin.detailTotal) || 0) + detailMap.size;
-        state.counts.adminRecords = internal.admin.seenIds.length;
         state.counts.adminDetails = internal.admin.detailTotal;
         adminSource.reachable = true;
         adminSource.recordsFetched = records.length;
         adminSource.detailFetched = detailMap.size;
         adminSource.detailPending = internal.admin.backlog.length;
         adminSource.errorsThisScan = newErrors;
-        adminSource.lastSuccessAt = end.toISOString();
+        adminSource.lastSuccessAt = now.toISOString();
+        adminSource.windowEnd = end.toISOString();
       } catch (error) {
         adminSource.reachable = false;
         adminSource.message = safeErrorCode(error, 'admin-read-error');
@@ -1322,14 +1947,17 @@ async function scanObserver(options = {}) {
     state.updatedAt = now.toISOString();
     state.generatedAt = now.toISOString();
     state.status = !localAvailable && !adminSource.reachable ? 'error'
+      : adminSource.pageTruncated || adminSource.backlogDropped || adminSource.detailPending || readErrors || filesDeferred ? 'degraded'
       : !adminSource.reachable && adminSource.configured === true ? 'degraded'
         : adminSource.configured === false && state.counts.evidence === 0 ? 'degraded' : 'ready';
 
-    writeJsonAtomic(paths.stateFile, internal);
-    writeJsonAtomic(paths.publicFile, state);
+    if (!ownsObserverLock(paths.lockFile,lockOwner)) {
+      return {ok:false,locked:true,state:readPublicObserverState(paths.runtime)};
+    }
+    writeObserverSnapshot(paths,internal,state);
     return {ok: true, state, locked: false};
   } finally {
-    releaseLock(paths.lockFile);
+    releaseLock(paths.lockFile,lockOwner);
   }
 }
 
@@ -1372,18 +2000,34 @@ function readObserverModelPolicies(target) {
   return policies;
 }
 
-function formatObserverStatus(state) {
+function formatObserverStatus(state, nowMs = Date.now()) {
   if (!isObject(state)) return '尚未运行实时学习。请在 CPA 工具箱选择 29。';
   const lines = [];
   lines.push(`实时学习状态：${state.status || 'unknown'} · 更新 ${state.generatedAt || '-'}`);
+  const asOf = Date.parse(state.generatedAt || state.updatedAt);
+  const stale = !Number.isFinite(asOf) || nowMs-asOf>3*60*1000 || asOf-nowMs>60*1000;
+  if (stale) lines.push('快照过期或时间异常。以下窗口截至上次扫描，不能证明当前仍在运行。可用菜单 29 刷新。');
   const codex = state.sources?.codexSessions || {};
+  if (codex.pendingFiles || codex.filesDeferred || codex.oversizedLines || codex.readErrors) {
+    lines.push('待续读 ' + (codex.pendingFiles||0) + ' 文件，' + (codex.pendingBytes||0) + ' 字节，延后 ' + (codex.filesDeferred||0)
+      + ' 文件，跳过超长行 ' + (codex.oversizedLines||0) + '，读取失败 ' + (codex.readErrors||0) + '。');
+  }
+  const windowStart=asOf-clampLookback(state.lookbackHours)*3600000;
+  for (const row of (state.codexErrors||[]).filter(row=>Date.parse(row.at)>=windowStart && Date.parse(row.at)<=asOf).slice(0,20)) {
+    lines.push('本机 ' + new Date(row.at).toISOString() + ' · ' + labelForKind(row.kind) + ' · ' + (cleanModel(row.model)||'模型未知'));
+  }
   const cc = state.sources?.ccSwitch || {};
   const admin = state.sources?.sub2apiOps || {};
+  if (!admin.reachable && admin.detailPending) lines.push('运维数据未刷新，仍待补 '+admin.detailPending+' 条。');
+  if (Number.isFinite(Date.parse(admin.windowEnd))) lines.push('运维窗口截至 '+new Date(admin.windowEnd).toISOString()+'。');
+  if (admin.nextPage) lines.push('运维记录下次从第 '+admin.nextPage+' 页续读。');
+  if (admin.pageTruncated || admin.backlogDropped) lines.push('运维来源不完整，分页截断 ' + (admin.pageTruncated?'是':'否') + '，积压超过容量 ' + (admin.backlogDropped||0) + ' 条。');
   const filterLog = state.sources?.filterLog || {};
   const retries = state.sources?.codexRetries;
   if (retries) lines.push(retries.available
     ? '客户端重试（近 ' + state.lookbackHours + ' 小时留存' + (retries.truncated ? '，已截断' : '') + '）'
       + retries.events + ' 条，识别 ' + retries.turns + ' 轮，生成 ' + retries.sampling + '，本地压缩 ' + retries.localCompaction
+      + '，连接发送失败 ' + (retries.connectionFailed || 0) + '，最长退避 ' + (retries.maxConnectionDelayMs || 0) + ' ms'
       + '，其他 ' + retries.other + '，最高序号 ' + retries.highestRetry + '，达到上限 ' + retries.atLimit
       + ' 条，最近 ' + (retries.lastAt || '-') + '。仅统计重试，无法判断最终结果。'
     : '客户端重试记录未采集或暂不可读。');
@@ -1400,6 +2044,7 @@ function formatObserverStatus(state) {
       if (channel.nativeCompactionUnsupported) caps.push('原生压缩不支持');
   if (channel.newSessionRequired) caps.push('上游不支持原生压缩');
       if (channel.imageLimitBytes) caps.push('单图上限 ' + channel.imageLimitBytes + 'B');
+    if (channel.bodyLimitBytes) caps.push((channel.bodyLimitFloor ? '整包上限下界 ' : '整包上限 ') + channel.bodyLimitBytes + 'B（仅观察）');
       if (channel.hardTurnLimit) caps.push('回合上限 ' + channel.hardTurnLimit);
       if (channel.hardInputItemLimit) caps.push('输入项上限 ' + channel.hardInputItemLimit);
       if (channel.unavailableModels?.length) caps.push('缺少模型 ' + channel.unavailableModels.join('/'));

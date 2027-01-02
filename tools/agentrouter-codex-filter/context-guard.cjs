@@ -5,6 +5,7 @@ const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {Transform} = require('node:stream');
 const {StringDecoder} = require('node:string_decoder');
+const {uniqueJsonMembers} = require('./image-recovery.cjs');
 const {build: upstreamBuild} = require('./online-policy.cjs');
 
 const {turnLimitError} = require('./turn-window.cjs');
@@ -108,7 +109,9 @@ function normalizeContextGuardOptions(options = {}) {
     models, modelPolicies, compression, agents, protocols,
     pirten: {providers: Array.isArray(options.pirten?.providers)
       ? options.pirten.providers.filter(host=>typeof host==='string' && /^[a-z0-9.-]+$/i.test(host)).map(host=>host.toLowerCase()) : [],
-      protectTools:options.pirten?.protectTools !== false},
+      protectTools:options.pirten?.protectTools !== false,
+      ...Object.fromEntries(['rewriteToolCalls','rewriteReplies','protectSubagents']
+        .filter(key=>typeof options.pirten?.[key]==='boolean').map(key=>[key,options.pirten[key]]))},
     turnWindow: options.turnWindow && typeof options.turnWindow === 'object' ? options.turnWindow : {},
     windowPolicies: options.windowPolicies && typeof options.windowPolicies === 'object' ? options.windowPolicies : {},
     bufferModels: Array.isArray(options.bufferModels)
@@ -318,6 +321,7 @@ function evaluateContextGuard(body, requestPath, rawOptions,
   const blocking = (Number.isSafeInteger(hardTurnLimit) && turns+1 >= hardTurnLimit) ||
     (Number.isSafeInteger(hardItemLimit) && inputItems!=null && inputItems+1 >= hardItemLimit);
   const turnLimit = limitFor('turnLimit');
+  const overflowAt = Math.max(options.overflowAt, turnLimit ?? 0);
   const inputItemLimit = limitFor('inputItemLimit');
   if (turnLimit !== null && turns >= turnLimit) reasons.push('turn_limit');
   if (inputItemLimit !== null && inputItems !== null && inputItems >= inputItemLimit) reasons.push('input_item_limit');
@@ -343,13 +347,13 @@ function evaluateContextGuard(body, requestPath, rawOptions,
   else if (compactionPaused) skippedReason = 'compaction-failed-recently';
   return {
     configured: options.configured, enabled: scopedActive, status: scopedActive ? 'enabled' : options.status,
-     model, turns, historyReplies: replies, inputItems, turnLimit, overflowAt: options.overflowAt,
+     model, turns, historyReplies: replies, inputItems, turnLimit, overflowAt,
     inputItemLimit, hardContextTokens, contextWindowTokens: options.contextWindowTokens,
     autoCompactTokenLimit: options.autoCompactTokenLimit, signalTokens: options.signalTokens,
     modelMatches, agent, protocol, agentMatches, protocolMatches, sessionStable, compactionRequest, reasons, skippedReason,
     blocking, compactionPaused, compactionWindowKey: windowKey,
     overflow: scopedActive && !compactionRequest && !compactionPaused && turnLimit !== null
-      && turns >= options.overflowAt && Boolean(options.overflowModel),
+      && turns >= overflowAt && Boolean(options.overflowModel),
     overflowModel: scopedActive && turnLimit !== null && options.overflowModel ? options.overflowModel : '',
     shouldSignal: scopedActive && !compactionRequest && !compactionPaused && reasons.length > 0, signalAttempted: false
   };
@@ -366,8 +370,8 @@ function patchCompletedUsage(value, decision) {
     }
   }
   if (!decision?.shouldSignal || decision.signalAttempted) return {changed: false, reason: 'not-eligible'};
-  if (value?.type !== 'response.completed' && value?.status !== 'completed'
-      && value?.response?.status !== 'completed') {
+  if ((value?.type !== 'response.completed' && value?.status !== 'completed'
+      && value?.response?.status !== 'completed') || responseTerminal(value?.type,value) !== 'completed') {
     return {changed: false, reason: 'not-completed'};
   }
   const usage = value?.response?.usage || value?.usage;
@@ -391,11 +395,19 @@ function sseBoundary(text) {
 // confirms completion. Cancellation, errors and incomplete states take precedence.
 function responseTerminal(event, value) {
   const kinds = [event,value?.type];
+  if ((event!=null && typeof event!=='string') || (value && Object.hasOwn(value,'type') &&
+      (typeof value.type!=='string' || !value.type.trim()))) return '';
   const statuses = [value?.response?.status,value?.status];
+  // A delta, item or lifecycle event can carry its own status. Only the
+  // enclosing response or a terminal event can finish an entire turn.
+  if (kinds.some(k=>k && !['response','response.completed','response.done','response.failed','error',
+      'response.incomplete','response.canceled','response.cancelled'].includes(k))) return '';
   if (statuses.some(s=>['cancelled','canceled'].includes(s)) || kinds.some(k=>['response.cancelled','response.canceled'].includes(k))) return 'canceled';
   if (statuses.includes('incomplete') || kinds.includes('response.incomplete')) return 'incomplete';
   if (!kinds.some(k=>['response.completed','response.done'].includes(k)) && !statuses.includes('completed')) return '';
-  if (value?.error || value?.response?.error || kinds.some(k=>k==='error'||k==='response.failed') ||
+  if (value && Object.hasOwn(value,'response') && (!value.response || typeof value.response !== 'object' || Array.isArray(value.response))) return '';
+  if (value?.incomplete_details != null || value?.response?.incomplete_details != null) return 'incomplete';
+  if (value?.error != null || value?.response?.error != null || kinds.some(k=>k==='error'||k==='response.failed') ||
       statuses.some(s=>s!=null && !['completed','done'].includes(s))) return 'failed';
   if (kinds.includes('response.done') && !statuses.includes('completed')) return 'unconfirmed';
   return 'completed';
@@ -410,6 +422,7 @@ function rewriteSseFrame(frame, decision, onSignal = () => {}) {
   try { value = JSON.parse(data); } catch { return frame; }
   const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim() || value?.type;
   if (!['response.completed','response.done'].includes(event) && !['response.done','response.completed'].includes(value?.type)) return frame;
+  if (lines.filter(line => line.startsWith('event:')).length > 1 || !uniqueJsonMembers(data)) return frame;
   const terminal = responseTerminal(event,value);
   if (!terminal || terminal === 'unconfirmed') return frame;
   const alias = event === 'response.done' || value?.type === 'response.done';
@@ -479,22 +492,24 @@ function createSseUsageTransform(decision, onSignal = () => {}, frameLimit = 8 *
 }
 
 const REQUEST_BODY_CAPACITY_PATTERN = /request body buffering capacity is exhausted|request body memory budget (?:is )?exhausted/i;
-function ingressMessageRemainder(message) {
-  const lower = message.trim().toLowerCase();
-  if (upstreamBuild.ingressCapacity?.messages.includes(lower)) return '';
-  return message.replace(REQUEST_BODY_CAPACITY_PATTERN, '');
+function ingressMessageRemainder(message, build = upstreamBuild) {
+    const lower = message.trim().toLowerCase();
+    if (build.ingressCapacity?.messages.includes(lower)) return '';
+    return message.replace(REQUEST_BODY_CAPACITY_PATTERN, '');
 }
 // Inspect only bounded error metadata. Payload echoes and conversation text cannot
 // decide whether a request may be replayed or teach the guard a limit.
-function terminalRejectionEvidence(value, includeThrottling = false) {
+function terminalRejectionEvidence(value, includeThrottling = false, build = upstreamBuild) {
   const terminal = /quota|budget|billing|balance|credit|spend.limit|usage[ _-]limit|model_cooldown|invalid[ _-]api[ _-]key|(?:expired|invalid|revoked)[ _-](?:access[ _-])?token|unauthorized|forbidden|authentication(?:[ _-](?:error|required|failed|failure))?|permission[ _-]denied|max[ _-]output[ _-]tokens|额度(?:已用完|不足|耗尽)|配额(?:不足|用尽|耗尽)|鉴权失败/i;
   const throttle = /rate[ _-]limit|too[ _-]many[ _-]requests|请求过于频繁/i;
   const inspect = field => {
     if (typeof field !== 'string' && typeof field !== 'number') return false;
     const text = String(field).trim();
-    if (['401','403'].includes(text) || (includeThrottling && text === '429')
-        || upstreamBuild.poolLimitTypes?.includes(text.toLowerCase())) return true;
-    const remainder = ingressMessageRemainder(text);
+    if (['401','402','403'].includes(text) || (includeThrottling && text === '429')
+        || build.opsRejections?.auth.includes(text.toLowerCase()) || build.opsRejections?.business.includes(text.toLowerCase())
+        || /^(?:payment[ _-](?:required|failed)|insufficient[ _-]funds|subscription_error|permission_error)$/i.test(text)
+        || build.poolLimitTypes?.includes(text.toLowerCase())) return true;
+    const remainder = ingressMessageRemainder(text, build);
     return terminal.test(remainder) || (includeThrottling && throttle.test(remainder));
   };
   const pending = [value];
@@ -507,7 +522,7 @@ function terminalRejectionEvidence(value, includeThrottling = false) {
     } else if (typeof item === 'string') {
       if (inspect(item)) return true;
     } else if (item && typeof item === 'object') {
-      if (['code','type','message','reason','status','status_code','http_status','param'].some(key=>inspect(item[key]))) return true;
+      if (item.is_business_limited === true || ['code','type','message','reason','status','status_code','http_status','param','upstream_status_code','upstream_error_code'].some(key=>inspect(item[key]))) return true;
       for (const key of ['response','error','errors','cause','detail','details','inner_error','incomplete_details']) {
         const child = item[key];
         if (child && (typeof child==='object' || typeof child==='string')) pending.push(child);
@@ -540,7 +555,7 @@ function errorDiagnostic(value) {
   // not a missing model. Keep the distinction narrow so genuine model_not_found
   // remain terminal; also recognize the corrected upstream shape.
   if (requestBodyCapacityError(value)) return {code:'request_body_buffering_capacity',kind:'availability'};
-  if (terminalRejectionEvidence(value)) return {code:code.replace(/[^a-z0-9_.-]/g,'').slice(0,80)||'other',kind:null};
+  if (terminalRejectionEvidence(value, true)) return {code:code.replace(/[^a-z0-9_.-]/g,'').slice(0,80)||'other',kind:null};
   if (code === 'server_is_overloaded' && !REQUEST_BODY_CAPACITY_PATTERN.test(message)) return {code:'upstream_overloaded',kind:'availability'};
   // Consult the rejecting envelope only. Generated output, the rest of the
   // conversation and unrelated usage numbers cannot establish a hard cap.

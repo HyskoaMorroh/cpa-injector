@@ -689,3 +689,16 @@ test('optional tenant scope isolates affinity/window keys while local derivation
   assert.equal(other.compactionWindowKey, keyB);
   assert.equal(local.compactionWindowKey, localKey);
 });
+
+
+test('an explicit longer model or account window cannot trigger overflow at a lower global threshold',()=>{
+  const body={model:'primary',input:[{role:'user',content:'hello'}]};
+  const fp='a'.repeat(40);
+  for (const policy of [{modelPolicies:{primary:{turnLimit:150}}},{accountPolicies:{[fp]:{primary:{turnLimit:150}}}}]) {
+    const config=options({overflowModel:'fallback',overflowAt:95,...policy});
+    const evaluate=priorRequests=>evaluateContextGuard(body,'/responses',config,{sessionStable:true,priorRequests,accountFingerprint:fp});
+    const before=evaluate(95);assert.equal(before.turnLimit,150);assert.deepEqual(before.reasons,[]);
+    assert.equal(before.overflow,false);assert.equal(before.overflowAt,150);assert.equal(before.shouldSignal,false);
+    const after=evaluate(150);assert.equal(after.shouldSignal,true);assert.equal(after.overflow,true);
+  }
+});

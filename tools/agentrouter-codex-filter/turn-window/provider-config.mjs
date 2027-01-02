@@ -80,20 +80,20 @@ export function normalizeChannelConfig(raw, base = CHANNEL_DEFAULTS) {
     pinFirst: src.pinFirst === undefined ? base.pinFirst : Boolean(src.pinFirst),
     toolHead: clampInt(src.toolHead, base.toolHead, 40, 2000),
     mergeOriginal: src.mergeOriginal === undefined ? base.mergeOriginal : Boolean(src.mergeOriginal),
-    summaryOn: src.summaryOn === undefined ? base.summaryOn : Boolean(src.summaryOn),
-    summaryBackground: src.summaryBackground === undefined ? base.summaryBackground : Boolean(src.summaryBackground),
+    summaryOn: (src.summaryOn === undefined ? base.summaryOn : src.summaryOn) === true,
+    summaryBackground: (src.summaryBackground === undefined ? base.summaryBackground : src.summaryBackground) === true,
     summaryModel: typeof src.summaryModel === "string" ? src.summaryModel.trim() : base.summaryModel,
     summaryFallbackModels: src.summaryFallbackModels !== undefined ? cleanStringList(src.summaryFallbackModels) : [...base.summaryFallbackModels],
     compactionPrompt: typeof src.compactionPrompt === "string" ? src.compactionPrompt.trim() : base.compactionPrompt,
     compactionPresets: src.compactionPresets !== undefined ? cleanStringList(src.compactionPresets) : [...base.compactionPresets],
-    compactionPromptEnabled: src.compactionPromptEnabled === undefined ? base.compactionPromptEnabled : Boolean(src.compactionPromptEnabled),
+    compactionPromptEnabled: (src.compactionPromptEnabled === undefined ? base.compactionPromptEnabled : src.compactionPromptEnabled) === true,
     summaryTimeoutMs: clampInt(src.summaryTimeoutMs, base.summaryTimeoutMs, 1000, 180000),
     summaryMinTurns: clampInt(src.summaryMinTurns, base.summaryMinTurns, 1, 200),
     retryOnLimit: src.retryOnLimit === undefined ? base.retryOnLimit : Boolean(src.retryOnLimit),
     maxRetries: clampInt(src.maxRetries, base.maxRetries, 0, 8),
     adaptiveLimits: src.adaptiveLimits === undefined ? base.adaptiveLimits : Boolean(src.adaptiveLimits),
-    qualityGuard: src.qualityGuard === undefined ? base.qualityGuard : Boolean(src.qualityGuard),
-    qualitySeedEnabled: src.qualitySeedEnabled === undefined ? base.qualitySeedEnabled : Boolean(src.qualitySeedEnabled),
+    qualityGuard: (src.qualityGuard === undefined ? base.qualityGuard : src.qualityGuard) === true,
+    qualitySeedEnabled: (src.qualitySeedEnabled === undefined ? base.qualitySeedEnabled : src.qualitySeedEnabled) === true,
     qualityMinUserTurns: clampInt(src.qualityMinUserTurns, base.qualityMinUserTurns, 0, 50),
     qualityMinAssistantTurns: clampInt(src.qualityMinAssistantTurns, base.qualityMinAssistantTurns, 0, 200),
     qualityMaxAssistantTurns: clampInt(src.qualityMaxAssistantTurns, base.qualityMaxAssistantTurns, 0, 500),
@@ -181,8 +181,8 @@ export function createConfigStore(home = defaultHome()) {
   function save(patch) {
     const current = load();
     const nextRaw = { ...current, ...(patch && typeof patch === "object" ? patch : {}) };
-    if (patch && patch.gatewayKey === undefined) nextRaw.gatewayKey = current.gatewayKey;
-    else if (patch && patch.clearGatewayKey) nextRaw.gatewayKey = "";
+    const replacement = typeof patch?.gatewayKey === "string" ? patch.gatewayKey.trim() : "";
+    nextRaw.gatewayKey = replacement || (patch?.clearGatewayKey === true ? "" : current.gatewayKey);
     const normalized = normalizeConfig(nextRaw);
     writeJsonAtomic(file, normalized);
     return normalized;

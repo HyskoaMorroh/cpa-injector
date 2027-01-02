@@ -178,4 +178,32 @@ function localCompactionSummary(body, options = {}) {
   return {text, turns: turns.length, excerpts: result.excerpts || 0,
     omitted: result.omitted || 0, partial: result.partial || 0, mode: 'extractive'};
 }
-module.exports = {foldRejectedItems,turnLimitError,planLocalWindow,localCompactionSummary};
+// Read-only Responses diagnostics for the bundled provider. Keep this outside
+// the original package so the offline source manifest remains verifiable.
+function qualityDiagnostics(body, options) {
+  const stringInput=typeof body?.input==='string';
+  if (options?.qualityGuard!==true || (!stringInput && !Array.isArray(body?.input)) || body.previous_response_id || body.conversation) return null;
+  const {normalizeChannelConfig}=require('./turn-window/provider-config.mjs');
+  const {textOf}=require('./turn-window/turn-window.core.js');
+  const cfg=normalizeChannelConfig(options, CHANNEL_DEFAULTS);
+  if (!cfg.enabled || !cfg.qualityGuard) return null;
+  const counts=stringInput ? {user:body.input.trim()?1:0,assistant:0} : {user:parseTurns('responses',body,'user')?.before ?? 0,
+    assistant:parseTurns('responses',body,'assistant')?.before ?? 0};
+  let system=typeof body.instructions==='string' && !!body.instructions.trim();
+  let definitions=Array.isArray(body.tools) && body.tools.length>0, tools=0;
+  for (const item of stringInput ? [] : body.input) {
+    if (!system && ['system','developer'].includes(item?.role) && textOf(item.content).trim()) system=true;
+    if (item?.type==='additional_tools' && Array.isArray(item.tools) && item.tools.length) definitions=true;
+    if (['function_call','custom_tool_call','local_shell_call'].includes(item?.type)) tools++;
+  }
+  const missing=[];
+  if (!system) missing.push('system');
+  if (!definitions) missing.push('tools');
+  if (counts.user<cfg.qualityMinUserTurns) missing.push('user_min');
+  if (counts.assistant<cfg.qualityMinAssistantTurns) missing.push('assistant_min');
+  if (cfg.qualityMaxAssistantTurns && counts.assistant>cfg.qualityMaxAssistantTurns) missing.push('assistant_max');
+  if (tools<cfg.qualityMinToolCalls) missing.push('tool_calls');
+  return {counts,tools,missing};
+}
+
+module.exports = {foldRejectedItems,turnLimitError,planLocalWindow,localCompactionSummary,qualityDiagnostics};

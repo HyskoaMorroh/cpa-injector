@@ -92,11 +92,13 @@ function snapshotDigest(root) {
   return hash.digest('hex');
 }
 const verifiedTrees = new Map();
-function verifiedSnapshot(runtime, name) {
+function verifiedSnapshot(runtime, name, selection = null) {
   if (!/^[a-z0-9][a-z0-9_-]{0,79}$/i.test(name)) return null;
-  for (const file of ['upstream-sync.json','upstream-sync.previous.json']) {
+  // A caller selecting a coherent build supplies its already-read manifest.
+  // Standalone loaders may still fall back to the previous verified snapshot.
+  for (const file of selection ? [selection.file] : ['upstream-sync.json','upstream-sync.previous.json']) {
     try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(runtime,file),'utf8'));
+      const manifest = selection ? selection.manifest : JSON.parse(fs.readFileSync(path.join(runtime,file),'utf8'));
       if (manifest.version !== 2 || !Array.isArray(manifest.results)) continue;
       const rows = manifest.results.filter(r=>r?.name===name);
       const row = rows[0];
@@ -114,12 +116,51 @@ function verifiedSnapshot(runtime, name) {
   }
   return null;
 }
-function currentUpstreamCommit(sourceName) {
-  return verifiedSnapshot(path.join(__dirname,'.runtime'),sourceName)?.commit || '';
+function currentUpstreamCommit(sourceName, selection) {
+  return verifiedSnapshot(path.join(__dirname,'.runtime'),sourceName,selection)?.commit || '';
 }
 
-function loadCompression() {
-  const signature = currentUpstreamCommit('magpie-compress-core');
+// Use the selected immutable build for both the middleware and its direct CCR path.
+let compressionContractCache;
+function compressionInternals(selection = null) {
+  const snapshot = verifiedSnapshot(path.join(__dirname,'.runtime'),'magpie-compress-core',selection);
+  if (!snapshot) throw new Error('verified compression snapshot unavailable');
+  if (compressionContractCache?.root === snapshot.root) return compressionContractCache;
+  const entry = fs.readFileSync(path.join(snapshot.root,'compress-core.middleware.js'),'utf8');
+  const checks = [...entry.matchAll(/\bif\s*\(\s*conversationView\(body,\s*ctx\?\.protocol\)\?\.segments\?\.some\(\(s\)\s*=>\s*s\.role\s*===\s*["']system["']\s*&&\s*typeof s\.text\s*===\s*["']string["']\s*&&\s*s\.text\.includes\(["'](\[[a-z0-9_-]{1,96}\])["']\)\)\)\s*\{\s*return body\b/g)];
+  if (checks.length !== 1) throw new Error('unrecognized internal compression guard');
+  const load = file => require(path.join(snapshot.root,file));
+  const {conversationView} = load('adapter.js');
+  const catalog = load('catalog.js'), pipeline = load('pipeline.js'), registry = load('engines/index.js');
+  const {hasLlmCompressorBackend} = load('engines/llm.js');
+  const {ORDER,PRESET_NAMES,ENGINES} = catalog;
+  const valid = values => Array.isArray(values) && values.length > 0 && values.length <= 256 &&
+    new Set(values).size === values.length && values.every(value=>typeof value==='string' && /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(value));
+  if (!valid(ORDER) || !valid(PRESET_NAMES) || ORDER.length!==ENGINES.length ||
+      !ORDER.every(id=>catalog.engineById(id)?.id===id && typeof catalog.engineById(id).lossy==='boolean') ||
+      [conversationView,pipeline.strategyEnabled,pipeline.runPipelineAsync,registry.engineModule,catalog.detectPreset,hasLlmCompressorBackend].some(fn=>typeof fn!=='function'))
+    throw new Error('incompatible compression catalog');
+  compressionContractCache = {...snapshot,marker:checks[0][1],conversationView,catalog,pipeline,registry,hasLlmCompressorBackend};
+  return compressionContractCache;
+}
+function compressionCatalog(options = {}, selection = null) {
+  try {
+    const {commit,catalog,pipeline,registry,hasLlmCompressorBackend} = compressionInternals(selection);
+    const mode = ccrStrategyConfig(options);
+    const flags = Object.create(null);
+    const engines = catalog.ORDER.map(id=>{
+      const meta = catalog.engineById(id), engine = registry.engineModule(id);
+      const active = id==='ccr' ? !!mode && mode.enabled!==false : !!engine && pipeline.strategyEnabled(engine,options || {});
+      const enabled = flags[id] = options?.enabled===true && active;
+      const available = !!engine && engine.available!==false && (id!=='llm' || hasLlmCompressorBackend());
+      return {id, enabled, available, lossy:meta.lossy};
+    });
+    return {commit, presets:[...catalog.PRESET_NAMES], preset:catalog.detectPreset(flags), engines};
+  } catch { return null; }
+}
+
+function loadCompression(selection = null) {
+  const signature = currentUpstreamCommit('magpie-compress-core',selection);
   if (!modulePromise || signature !== moduleSignature) {
     const runtimeRoot = path.join(__dirname, '.runtime');
     if (!signature) throw new Error('verified compression snapshot unavailable');
@@ -138,8 +179,8 @@ function loadCompression() {
   return modulePromise;
 }
 
-function loadCcrRuntime() {
-  const commit = currentUpstreamCommit('magpie-compress-core');
+function loadCcrRuntime(selection = null) {
+  const commit = currentUpstreamCommit('magpie-compress-core',selection);
   // Optional override for isolated harnesses. Production keeps the default
   // `.runtime/ccr-store.json` that menu 23 points the retrieve MCP server at.
   const storeOverride = typeof process.env.CPA_CCR_STORE_PATH === 'string'
@@ -206,8 +247,8 @@ async function persistentCcrStore(runtime) {
   return store;
 }
 
-function loadSummaryPromptDefaults() {
-  const signature = currentUpstreamCommit('magpie-save-xingchi-100');
+function loadSummaryPromptDefaults(selection = null) {
+  const signature = currentUpstreamCommit('magpie-save-xingchi-100',selection);
   if (!summaryPromptPromise || signature !== summaryPromptSignature) {
     const runtimeRoot = path.join(__dirname, '.runtime');
     if (!signature) return Promise.resolve(DEFAULT_SUMMARY_PROMPTS);
@@ -410,7 +451,7 @@ function currentUserInput(body) {
 }
 
 async function applyCompression(body, {model = '', session = '', options = {}, originalBytes,
-  summaryPreamble, compactionPrompt} = {}, compressionLoader = loadCompression, ccrRuntimeLoader = loadCcrRuntime) {
+  summaryPreamble, compactionPrompt, snapshotSelection} = {}, compressionLoader = loadCompression, ccrRuntimeLoader = loadCcrRuntime) {
   if (!options || options.enabled !== true) return {changed: false, reason: 'disabled'};
   const original = JSON.stringify(body);
   const protectedUserInput = currentUserInput(body);
@@ -436,7 +477,12 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
   const ccrFields = () => ({ccrReplacements, ccrRetrievalMode, ccrGateReason, ccrSkipReason,
     ccrStoreDurable, ccrStrategyEnabled: ccrEnabled, ccrVia});
   try {
-    const promptDefaults = await loadSummaryPromptDefaults();
+    const core = compressionInternals(snapshotSelection);
+    if (core.conversationView(body,'responses')?.segments?.some(segment=>segment.role==='system' && typeof segment.text==='string' && segment.text.includes(core.marker))) {
+      return {changed:false,reason:'internal-compression-request',beforeBytes,afterBytes:beforeBytes,...ccrFields()};
+    }
+    const asyncBackend = core.hasLlmCompressorBackend() && core.pipeline.strategyEnabled(core.registry.engineModule('llm'),options);
+    const promptDefaults = await loadSummaryPromptDefaults(snapshotSelection);
     const promptProtection = protectSummaryPromptQuotes(body,
       typeof summaryPreamble === 'string' ? summaryPreamble : promptDefaults.summaryPreamble,
       typeof compactionPrompt === 'string' && compactionPrompt ? compactionPrompt : promptDefaults.compactionPrompt);
@@ -445,7 +491,7 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
     // persistent store. All other strategies keep using the upstream middleware,
     // which intentionally disables CCR when no retrieve store is attached.
     if (ccrEnabled) {
-      const runtime = await ccrRuntimeLoader();
+      const runtime = await (ccrRuntimeLoader===loadCcrRuntime ? ccrRuntimeLoader(snapshotSelection) : ccrRuntimeLoader());
       if (typeof runtime.runPipeline !== 'function'
           || typeof runtime.createPersistentCcrStore !== 'function') {
         throw new Error('CCR persistence runtime is unavailable');
@@ -471,7 +517,8 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
           }
         }
       }
-      const record = await runtime.runPipeline(body, {protocol: 'responses', agent: 'codex', model, session, state,
+      const run = asyncBackend && ccrRuntimeLoader===loadCcrRuntime ? core.pipeline.runPipelineAsync : runtime.runPipeline.bind(runtime);
+      const record = await run(body, {protocol: 'responses', agent: 'codex', model, session, state,
         ccrStore: store.get(), persistCcrStore: store.persist,
         isNonDurableCcrEntry: runtime.isNonDurableCcrEntry}, pipelineOptions);
       ccrReplacements = Number(state.ccr?.replacedCount) || 0;
@@ -500,12 +547,16 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
         }
       }
     } else {
-      const compress = await compressionLoader();
+      const compress = await (compressionLoader===loadCompression ? compressionLoader(snapshotSelection) : compressionLoader());
       const safe = {...options, strategies: {...(options.strategies || {}), ccr: false}};
       // Middleware commonly mutates the request in place and returns undefined.
       // A missing return value is not a middleware failure.
-      await compress.onRequest(body, {protocol: 'responses', agent: 'codex', model, session,
-        options: safe, state});
+      if (asyncBackend && compressionLoader===loadCompression) {
+        await core.pipeline.runPipelineAsync(body, {protocol:'responses',agent:'codex',model,session,state}, safe);
+      } else {
+        await compress.onRequest(body, {protocol: 'responses', agent: 'codex', model, session,
+          options: safe, state});
+      }
     }
     if (!promptProtection.restore()) {
       restoreBody(body, original);
@@ -561,6 +612,6 @@ async function applyCompression(body, {model = '', session = '', options = {}, o
   }
 }
 
-module.exports = {loadCompression, loadSummaryPromptDefaults, upstreamCommitFromState, cacheBustedImportUrl,
+module.exports = {compressionCatalog, compressionInternals, loadCompression, loadSummaryPromptDefaults, upstreamCommitFromState, cacheBustedImportUrl,
   createVersionedUpstreamSnapshot, snapshotDigest, verifiedSnapshot, protectSummaryPromptQuotes,
   compressionSavingsDecision, createCompressionYieldGuard, compressionWasEvaluated, applyCompression};

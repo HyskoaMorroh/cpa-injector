@@ -43,6 +43,12 @@ function incompleteReason(reason) {
   return enumValue(reason, ['max_output_tokens', 'content_filter', 'context_length_exceeded',
     'max_tokens', 'max_tool_calls', 'unspecified'], 'other');
 }
+function qualityEvidence(value) {
+  const user=count(value?.counts?.user), assistant=count(value?.counts?.assistant), tools=count(value?.tools);
+  if (user===null || assistant===null || tools===null || !Array.isArray(value?.missing)) return null;
+  const fields=['system','tools','user_min','assistant_min','assistant_max','tool_calls'];
+  return {counts:{user,assistant},tools,missing:fields.filter(field=>value.missing.includes(field))};
+}
 function requestEvidence(record) {
   const ctx = record.context || {};
   const inc = record.incomplete;
@@ -63,7 +69,7 @@ function requestEvidence(record) {
       attemptMs: count(record.transport.attemptMs), resetStreak: count(record.transport.resetStreak),
       reusedSocket: typeof record.transport.reusedSocket === 'boolean' ? record.transport.reusedSocket : null,
       extraWaitMs: count(record.transport.extraWaitMs), woken: record.transport.woken === true} : null,
-    context: {turns: count(ctx.turns), inputItems: count(ctx.inputItems), windowRequests: count(ctx.windowRequests),
+    context: {...(ctx.quality ? {quality:qualityEvidence(ctx.quality)} : {}),turns: count(ctx.turns), inputItems: count(ctx.inputItems), windowRequests: count(ctx.windowRequests),
       turnLimit: count(ctx.turnLimit), inputItemLimit: count(ctx.inputItemLimit),
       originalBytes: count(ctx.originalBytes), sentItems: count(ctx.sentItems),
       beforeBytes: count(ctx.beforeBytes), afterBytes: count(ctx.afterBytes), savedBytes: count(ctx.savedBytes),
@@ -73,9 +79,11 @@ function requestEvidence(record) {
       hardTurnLimit: count(ctx.hardTurnLimit), hardInputItemLimit: count(ctx.hardInputItemLimit), hardContextTokens: count(ctx.hardContextTokens),
       scope: enumValue(ctx.scope, ['channel', 'model', 'window']), kept: count(ctx.kept), removed: count(ctx.removed),
       imageCount: count(ctx.imageCount), imageLimit: count(ctx.imageLimit),
+      ...(count(ctx.bodyLimit)>0 ? {bodyLimit:count(ctx.bodyLimit),...(ctx.bodyLimitFloor===true ? {bodyLimitFloor:true} : {}),bodyBefore:count(ctx.bodyBefore),bodyAfter:count(ctx.bodyAfter)} : {}),
       folded: count(ctx.folded), mode: enumValue(ctx.mode, ['verbatim','excerpts']), omitted: count(ctx.omitted),
       privacyChanges: count(ctx.privacyChanges), compactFailurePause:ctx.compactFailurePause===true, rapidRefills: count(ctx.rapidRefills), signaled: ctx.signaled === true, channelObserved: ctx.channelObserved === true,
-      capabilityRetry: count(ctx.capabilityRetry), compactionRetry: count(ctx.compactionRetry)},
+      capabilityRetry: count(ctx.capabilityRetry), compactionRetry: count(ctx.compactionRetry),
+      compactionLocalFallback: ctx.compactionLocalFallback === true},
     incomplete: inc ? {source: enumValue(inc.source, ['json', 'sse-streamed', 'sse-buffered']),
       reason: incompleteReason(inc.reason), input: count(inc.input), output: count(inc.output),
       total: count(inc.total), reasoning: count(inc.reasoning),
@@ -109,6 +117,7 @@ function emptyTotals() {
     retriesExecuted: 0, retryWaitMs: 0, clientErrorsAvoided: 0,
     capabilityRetryRequests: 0, capabilityRetryRecovered: 0, capabilityRetryFailed: 0,
     compactionRetryRequests: 0, compactionRetryRecovered: 0, compactionRetryFailed: 0,
+    compactionLocalDelivered: 0,
     transportEvents: 0, transportRequests: 0, transportRecovered: 0, transportFailed: 0, transportExhausted: 0, transportCanceled: 0,
     inputTokens: 0, outputTokens: 0, cachedTokens: 0, usageReports: 0, ttfbMs: 0, ttfbSamples: 0};
 }
@@ -298,6 +307,20 @@ class Recorder {
         }
         break;
       }
+      case 'request-body-limit-retry': {
+        this.touch(data.requestId, record => {
+          record.context.bodyLimit = count(data.limitBytes);
+          record.context.bodyLimitFloor = data.limitFloor===true;
+          record.context.bodyBefore = count(data.previousBytes);
+          record.context.bodyAfter = count(data.requestBytes);
+          record.retries++;
+          if (!record.kinds.includes('requestBody')) record.kinds.push('requestBody');
+          record.phase='waiting';
+        });
+        this.totals.retriesExecuted++;
+        this.row().retries++;
+        break;
+      }
       case 'image-limit-retry': {
         this.touch(data.requestId, record => {
           record.context.imageCount = count(data.changed);
@@ -310,6 +333,10 @@ class Recorder {
         this.row().retries++;
         break;
       }
+      case 'native-compaction-local-fallback': {
+        this.touch(data.requestId, ({context}) => { context.compactionLocalFallback = true; });
+        break;
+      }
       case 'capability-http400-retry': case 'compaction-http400-retry': {
         this.touch(data.requestId, ({context}) => {
           if (event === 'capability-http400-retry') context.capabilityRetry = count(data.attempt);
@@ -317,8 +344,13 @@ class Recorder {
         });
         break;
       }
+      case 'turn-window-quality': {
+        const quality=qualityEvidence(data);
+        if (quality) this.touch(data.requestId, ({context}) => { context.quality=quality; });
+        break;
+      }
       case 'history-privacy-applied': {
-        this.touch(data.requestId, ({context}) => { context.privacyChanges = count(data.results)+count(data.calls)+count(data.replies); });
+        this.touch(data.requestId, ({context}) => { context.privacyChanges = count(data.results)+count(data.calls)+count(data.replies)+count(data.delegated); });
         break;
       }
       case 'context-guard-compact-pause': {
@@ -390,6 +422,11 @@ class Recorder {
         const code = event === 'http-error' && data.status === 524 && fallbackCode === 'stream_incomplete'
           ? 'http_524' : fallbackCode === 'stream_incomplete' && SAFE_TRANSPORT_DIAGNOSTIC_CODES.has(diagnosticCode)
           ? diagnosticCode : fallbackCode === 'different_azure' && ['thinking_signature_invalid', 'invalid_encrypted_content'].includes(diagnosticCode) ? diagnosticCode : fallbackCode;
+        if (code==='request_body_limit' && data.limitBytes) this.touch(data.requestId,record=>{
+          record.context.bodyLimit=count(data.limitBytes);
+          record.context.bodyLimitFloor=data.limitFloor===true;
+          record.context.bodyBefore ??= count(data.requestBytes);
+        });
         this.errorsByCode[code] = (this.errorsByCode[code] || 0) + 1;
         const kind = data.kind || (event === 'context-guard-limit-rejected' ? 'context_limit'
           : event === 'response-incomplete' ? 'incomplete'
@@ -424,7 +461,11 @@ class Recorder {
         const record = this.active.get(data.requestId);
         if (record) {
           record.outcome = outcome;
-          record.recovered = outcome === 'success' && record.retryAccepted === true && !record.incomplete;
+          // A completed local summary keeps the client moving but says nothing about upstream recovery.
+          const delivered = outcome === 'success' && !record.incomplete;
+          const upstreamSuccess = delivered && !record.context?.compactionLocalFallback;
+          if (delivered && record.context?.compactionLocalFallback) this.totals.compactionLocalDelivered++;
+          record.recovered = upstreamSuccess && record.retryAccepted === true;
           if (record.transportSeen) {
             if (record.recovered) this.totals.transportRecovered++;
             if (record.exhaustedKinds?.size) this.totals.transportExhausted++;
@@ -439,12 +480,12 @@ class Recorder {
           }
           if (record.context?.capabilityRetry) {
             this.totals.capabilityRetryRequests++;
-            if (outcome === 'success') this.totals.capabilityRetryRecovered++;
+            if (upstreamSuccess) this.totals.capabilityRetryRecovered++;
             else if (outcome === 'failed') this.totals.capabilityRetryFailed++;
           }
           if (record.context?.compactionRetry) {
             this.totals.compactionRetryRequests++;
-            if (outcome === 'success') this.totals.compactionRetryRecovered++;
+            if (upstreamSuccess) this.totals.compactionRetryRecovered++;
             else if (outcome === 'failed') this.totals.compactionRetryFailed++;
           }
           record.endTs = Date.now();

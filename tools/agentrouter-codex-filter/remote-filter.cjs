@@ -22,6 +22,7 @@ const net = require('node:net');
 const {randomBytes} = require('node:crypto');
 const {SERVICE, ADMIN, FILTER_VERSION, requireOnlinePolicy, makeProxy} = require('./proxy.cjs');
 const {loadCompression, loadSummaryPromptDefaults} = require('./compression.cjs');
+const {build: runningBuild} = require('./online-policy.cjs');
 const {SessionAffinityStore, ContextWindowStore, normalizeContextGuardOptions} = require('./context-guard.cjs');
 const {mergeLearnedContextGuardConfig} = require('./filter.cjs');
 const {Recorder} = require('./metrics.cjs');
@@ -654,7 +655,7 @@ function safeCommit(value) {
   return typeof value === 'string' && /^[a-f0-9]{7,64}$/i.test(value.trim()) ? value.trim() : null;
 }
 
-function readBuildInfo(runtimeRoot = path.join(__dirname, '.runtime'), env = process.env) {
+function readBuildInfo(runtimeRoot = path.join(__dirname, '.runtime'), env = process.env, selection = null) {
   const info = {
     manifest: '.runtime/upstream-sync.json', manifestFound: false,
     injectorCommit: null, commit: null, commitSource: null,
@@ -662,7 +663,8 @@ function readBuildInfo(runtimeRoot = path.join(__dirname, '.runtime'), env = pro
     sources: [], references: []
   };
   try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, 'upstream-sync.json'), 'utf8'));
+    const manifest = selection?.manifest || JSON.parse(fs.readFileSync(path.join(runtimeRoot, 'upstream-sync.json'), 'utf8'));
+    if (selection?.file==='upstream-sync.previous.json') info.manifest='.runtime/'+selection.file;
     info.manifestFound = true;
     info.updatedAt = typeof manifest.updatedAt === 'string' ? manifest.updatedAt : null;
     info.lastSuccessfulAt = typeof manifest.lastSuccessfulAt === 'string' ? manifest.lastSuccessfulAt : null;
@@ -908,18 +910,20 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
   const activeUiStreams = new Set();
   const sessionStreams = new Map();
   let metricsTimer = null;
+  let metricsRetry = 0;
   const globalRecorder = new Recorder();
   try { globalRecorder.hydrate(JSON.parse(fs.readFileSync(files.metrics, 'utf8'))); } catch {}
 
   // Structured, redacted stdout logging only. No local log files, no bodies,
   // no Authorization/API keys, and no raw tenant identifiers.
   let flushMetrics = () => {};
+  const logInstance = randomBytes(12).toString('hex');
   const log = (event, data = {}) => {
     try {
       const safe = sanitizeLogValue(data);
       const fields = safe && typeof safe === 'object' && !Array.isArray(safe) ? safe : {value: safe};
       output.write(JSON.stringify({time: new Date().toISOString(), service: REMOTE_SERVICE,
-        event: String(event), ...fields}) + '\n');
+        event: String(event), ...fields, logInstance}) + '\n');
     } catch {}
     if (event === 'request-finished' && !state.stopping && !metricsTimer) {
       metricsTimer = setTimeout(() => { metricsTimer = null; flushMetrics(); }, 250);
@@ -945,7 +949,7 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
   const getContextGuardConfig = policyLoader;
   const sessionAffinity = new SessionAffinityStore(files.affinity, {maxEntries: config.maxSessionEntries});
   const contextWindowStore = new ContextWindowStore(files.windows, {maxEntries: config.maxWindowEntries});
-  const buildInfo = readBuildInfo(runtimeRoot, env);
+  const buildInfo = readBuildInfo(runtimeRoot, env, runningBuild.snapshotSelection);
   const directory = new Sub2apiDirectory({
     upstream: config.upstream,
     adminKey: config.sub2apiAdminKey,
@@ -990,12 +994,21 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     return true;
   };
   flushMetrics = () => {
+    // A reader can briefly hold the old file during an atomic rename. Retry
+    // the latest snapshot asynchronously, without duplicating a model request.
+    let retryWrite = false;
+    const transient = error => ['EACCES','EBUSY','EPERM','EAGAIN','EINTR'].includes(error?.code);
     try { atomicWrite(files.metrics, JSON.stringify(globalRecorder.toJSON())); }
-    catch (error) { log('metrics-flush-error', {code: error?.code || 'failed'}); }
+    catch (error) { retryWrite = transient(error); log('metrics-flush-error', {code: error?.code || 'failed'}); }
     try {
       syncTenantDirectory();
       atomicWrite(files.tenantMetrics, JSON.stringify(recorder.serialize()));
-    } catch (error) { log('tenant-metrics-flush-error', {code: error?.code || 'failed'}); }
+    } catch (error) { retryWrite ||= transient(error); log('tenant-metrics-flush-error', {code: error?.code || 'failed'}); }
+    if (!retryWrite) metricsRetry=0;
+    else if (!state.stopping && !metricsTimer && metricsRetry<3) {
+      metricsTimer = setTimeout(() => { metricsTimer=null; flushMetrics(); }, 100 * 2 ** metricsRetry++);
+      metricsTimer.unref?.();
+    } else if (!metricsTimer) metricsRetry=0;
   };
   // Make sure the promised state file set exists from the start. All writes are
   // atomic renames; stores persist synchronously on every reservation/learning.
@@ -1176,7 +1189,8 @@ async function startRemoteFilter(env = process.env, {output = process.stdout} = 
     models: guard.models, agents: guard.agents, protocols: guard.protocols,
     bufferModels: guard.bufferModels, bufferAlwaysModels: guard.bufferAlwaysModels,
     bufferMinTurns: guard.bufferMinTurns, compactionPausedModels: guard.compactionPausedModels,
-    compression: guard.compression, turnWindow: guard.turnWindow
+    compression: guard.compression, turnWindow: guard.turnWindow,
+    compressionCatalog: require('./compression.cjs').compressionCatalog(guard.compression,runningBuild.snapshotSelection)
   } : null;
   const publicViewer = principal => {
     if (!principal) return null;
@@ -1897,8 +1911,8 @@ async function runSelfCheck(env = process.env) {
   assertNode();
   const config = resolveConfig(env);
   requireOnlinePolicy();
-  await loadCompression();
-  await loadSummaryPromptDefaults();
+  await loadCompression(runningBuild.snapshotSelection);
+  await loadSummaryPromptDefaults(runningBuild.snapshotSelection);
   ensureStateDir(config.stateDir);
   const learnedPath = path.join(config.stateDir, 'context-guard-learned.json');
   const policyLoader = createRemotePolicyLoader({policyPath: config.policyPath, learnedPath, log: () => {}});
@@ -1927,7 +1941,7 @@ async function runSelfCheck(env = process.env) {
       maxWindowEntries: contextWindowStore.maxEntries
     },
     compressionLoaded: true,
-    build: readBuildInfo(path.join(__dirname, '.runtime'), env)
+    build: readBuildInfo(path.join(__dirname, '.runtime'), env, runningBuild.snapshotSelection)
   };
 }
 

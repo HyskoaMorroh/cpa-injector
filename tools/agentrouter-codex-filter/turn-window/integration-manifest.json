@@ -78,16 +78,16 @@
     {
       "path": "page/ui.js",
       "originalSha256": "997a8670966d9bbdac83e98e7a296fe458e66ae5f16f3851d3dcbd07348cc8d1",
-      "integratedSha256": "c46dc62d32d8ce85ddb4a17f2600b19ee25cc1670f2b1eeb40a2b1ec184fbb36",
+      "integratedSha256": "3ed7b64e9d463c9eefa18b9bdbe115854391d7470f7f2291759e18189b1a6991",
       "status": "integrated-adaptation",
-      "integrationNote": "Integrated panel defaults and controls with project-specific safety behavior."
+      "integrationNote": "Integrated panel defaults and controls with project-specific safety behavior. Preserve inherited and hidden channel settings, independent background consent, multiline prompts and ordered presets. Distinguish quality checks from compaction and folding."
     },
     {
       "path": "provider-config.mjs",
       "originalSha256": "aeb69090ce8c85cb927e4b4d8f83ab8b32b44368eccf70e61af9d99fa211f3aa",
-      "integratedSha256": "75b5f08095a0f737cf065e473723a6989efdff261b5e61e0ec7727311bdb5701",
+      "integratedSha256": "0a89fb042adf86dd6343cb37fa9c24dc7e1f27ee354756ae4247174400085706",
       "status": "integrated-adaptation",
-      "integrationNote": "Keeps background summarization off by default to avoid unrequested model calls. Explicit enablement remains available."
+      "integrationNote": "Keeps background summarization off by default to avoid unrequested model calls. Explicit enablement remains available. Quality, summary and compaction prompt switches require explicit boolean values or validated defaults. Keep the existing key for blank edits and honor explicit clearing without disclosing values."
     },
     {
       "path": "README.md",
@@ -99,9 +99,9 @@
     {
       "path": "turn-window-provider.mjs",
       "originalSha256": "0b93ad5f1609a9753272914c3865e9ac65e39f3a773affc564da87c0437438b6",
-      "integratedSha256": "8c892cbfbf6fd8ebc10429af597d7ccf13621b260d188d4d57ad80c04c48c999",
+      "integratedSha256": "4dcb4c4da242cd8617369352768d94979e793da44fcb5bed181cf8e5b989e782",
       "status": "integrated-adaptation",
-      "integrationNote": "Use validated turns and verbatim history, explicit compact routing, one deadline, terminal error protection and Retry-After preservation for both HTTP and SSE."
+      "integrationNote": "Use validated turns and verbatim history, explicit compact routing, one deadline, terminal error protection and Retry-After preservation for both HTTP and SSE. Count string inputs once and keep stateful, opaque and partial tool transactions unchanged during optional quality protection. Preserve real tool definitions, budgets and turns when synthetic command arguments cannot be verified against the existing schema."
     },
     {
       "path": "turn-window.core.js",

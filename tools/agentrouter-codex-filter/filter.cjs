@@ -355,8 +355,10 @@ async function serve(options) {
   let shutdownStartedAt = null, forcedCloseAt = null, drainWarningAt = null;
   let configWatcher = null, configDebounce = null;
   const writer = createLogWriter(locations.log);
+  // Independent of the control instance, request, route and authentication token.
+  const logInstance = randomBytes(12).toString('hex');
   const log = (event, data = {}) => {
-    const line = JSON.stringify({time: new Date().toISOString(), event, ...data});
+    const line = JSON.stringify({time: new Date().toISOString(), event, ...data, logInstance});
     writer(line);
     console.log(line);
   };
@@ -712,10 +714,12 @@ async function ui(options) {
 function formatLog(row) {
   const time = row.time ? new Date(row.time).toLocaleTimeString('zh-CN', {hour12: false}) : '--:--:--';
   const id = row.requestId === undefined ? 'service' : '#' + row.requestId;
+  const prefix = /^[a-f0-9]{24}$/.test(row.logInstance || '') ? '[' + row.logInstance.slice(0, 8) + '] ' : '';
   const code = row.errorCode || ({resource: 'different_azure', rateLimit: 'rate_limit', transport: 'stream_incomplete',
     availability: 'no_available_channel'})[row.kind] || row.code || 'other';
   const codeNote = ({different_azure: '历史记录属于另一个 Azure 资源', rate_limit: '上游临时限流',
     stream_incomplete: '上游断流或等待超时', alb_bad_request: '上游 ALB 网关返回 HTML 400',
+    request_body_limit: '整份请求体超过上游上限', official_cpa_runtime_update_in_progress: '运行时正在更新',
     request_deadline: '请求总时间已耗尽',
     insufficient_quota: '上游配额不足', response_too_large: '暂存响应超过大小限制',
     ccswitch_unavailable: 'CC Switch 不可用或请求超时',
@@ -751,6 +755,9 @@ function formatLog(row) {
       message = `FAIL ${code}${row.status ? ' HTTP=' + row.status : ''}${row.code ? ' cause=' + row.code : ''}`;
       if (row.connectionPhase) message += ' phase=' + row.connectionPhase + ' ms=' + row.attemptMs
         + ' reused=' + Boolean(row.reusedSocket) + ' resets=' + (row.resetStreak || 0);
+      if (code === 'request_body_limit') {
+        note = (row.limitFloor ? '整包限制下界 ' : '整包限制 ') + row.limitBytes + ' B，检查能否无损精简，保留原图'; break;
+      }
       note = `本次尝试失败：${codeNote}；${row.kind && row.kind !== 'other' ? '按分类进行有限重试，结果见后续记录' : '未命中可重试分类，本次直接返回客户端'}`; break;
     case 'context-guard-signal':
       message = 'COMPACT-SIGNAL turns=' + row.historyTurns + ' items=' + row.inputItems
@@ -819,6 +826,8 @@ function formatLog(row) {
       note = row.deadline ? '总期限不足或已到期' : row.maxKindRetries && row.kindRetries >= row.maxKindRetries
         ? `${codeNote}已用完 ${row.maxKindRetries} 次额外重试` : `已用完合计 ${row.maxRetries || 5} 次额外重试`;
       note += '，本条请求停止重试'; break;
+    case 'request-body-limit-retry': message = 'BODY RETRY bytes=' + row.previousBytes + '->' + row.requestBytes + (row.limitFloor ? ' limitFloorBytes=' : ' maxBytes=') + row.limitBytes;
+      note = '整包超限后仅精简 JSON 表示，保留原图、工具历史和输出预算，重发一次'; break;
     case 'image-limit-retry': message = 'IMAGE RETRY count=' + row.changed + ' maxBytes=' + row.limitBytes;
       note = '上游明确拒绝超限图片，只调整超过单图上限的内嵌图'; break;
     case 'transport-recovered': message = 'RECOVERED remainingMs=' + row.remainingMs;
@@ -848,7 +857,7 @@ function formatLog(row) {
     case 'state': case 'config-state': message = `STATE ${row.state}`; note = '配置接入状态变化'; break;
     default: return null;
   }
-  return `[${time}] [${id}] ${message} // ${note}`;
+  return `[${time}] ${prefix}[${id}] ${message} // ${note}`;
 }
 
 async function logs(options) {
@@ -863,7 +872,7 @@ async function logs(options) {
   const state = await status(options);
   console.log(`Filter v${state.filterVersion || '?'} running=${state.running} state=${state.state} active=${state.stats?.activeRequests ?? 0} // 版本、运行状态、接入状态、正在处理的请求数`);
   console.log(`实时日志：SUCCESS 成功 / FAIL 本次失败 / WAIT 等待 / RETRY 重试 / EXHAUSTED 重试次数或期限耗尽 / DEGRADE 报错后降级历史。`);
-  console.log('同一编号对应同一请求；PENDING 每 15 秒更新等待进度。网页观测台（图表与聚合）：node filter.cjs ui。');
+  console.log('同一实例内同一编号对应同一请求；PENDING 每 15 秒更新等待进度。网页观测台（图表与聚合）：node filter.cjs ui。');
   console.log('仅显示本窗口打开后的新日志；原始日志保留最近 24 小时，最多 4 MiB，繁忙时优先保留最新记录。');
   const print = line => {
     try { const value = formatLog(JSON.parse(line)); if (value) console.log(value); }

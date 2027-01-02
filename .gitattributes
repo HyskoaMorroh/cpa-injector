@@ -1,0 +1,2 @@
+# Keep the receipt-verified bytes stable on Git for Windows checkouts.
+/tools/agentrouter-codex-filter/turn-window/** text eol=lf

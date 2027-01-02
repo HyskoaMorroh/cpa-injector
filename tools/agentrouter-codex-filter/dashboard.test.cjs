@@ -639,3 +639,127 @@ test('524 wait budget survives hydration without reporting a retry count limit',
   const log = formatLog({...data,event:'retry-exhausted',time:new Date().toISOString()});
   assert.match(log,/reason=wait_budget/); assert.doesNotMatch(log,/已用完|retry_limit/);
 });
+
+
+test('turn panel ignores stale probes and clears a loaded frame until service recovery',async()=>{
+  const html=require('./dashboard.cjs');
+  const script=html.slice(html.indexOf('  var TURN_WINDOW_URL = '),html.indexOf('  function esc(value) {'));
+  const nodes=new Map(),pending=[],timeouts=[];
+  const el=id=>{
+    if(!nodes.has(id))nodes.set(id,{dataset:{},addEventListener(){},removeAttribute(key){delete this[key];}});
+    return nodes.get(id);
+  };
+  const sandbox={el,AbortController,setInterval(){},setTimeout(fn,ms){timeouts.push({fn,ms});return timeouts.length;},
+    clearTimeout(){},fetch:(url,options)=>new Promise((resolve,reject)=>pending.push({options,resolve,reject}))};
+  const healthy=revision=>({ok:true,json:async()=>({ok:true,provider:'turn-window',uiRev:revision})});
+  vm.runInNewContext(script,sandbox);
+  const frame=el('turnWindowFrame');el('turnWindowDetails').open=true;
+  const fresh=sandbox.updateTurnWindowPanel(true);
+  pending[1].resolve(healthy('one'));assert.equal(await fresh,true);
+  assert.equal(frame.dataset.loaded,'true');assert.ok(frame.src.endsWith('/'));
+  pending[0].reject(new Error('old request'));await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(el('turnWindowDetails').hidden,false);
+  const offline=sandbox.updateTurnWindowPanel(false);pending[2].resolve({ok:false});
+  assert.equal(await offline,false);assert.equal(el('turnWindowDetails').hidden,true);
+  assert.equal(frame.src,undefined);assert.notEqual(frame.dataset.loaded,'true');
+  const back=sandbox.updateTurnWindowPanel(false);pending[3].resolve(healthy('two'));
+  assert.equal(await back,true);assert.equal(frame.dataset.loaded,'true');assert.equal(frame.dataset.uiRev,'two');
+  const next=sandbox.updateTurnWindowPanel(false);pending[4].resolve(healthy('three'));
+  assert.equal(await next,true);assert.equal(frame.dataset.uiRev,'three');
+  const slow=sandbox.updateTurnWindowPanel(false);
+  assert.ok(timeouts.at(-1).ms>0 && timeouts.at(-1).ms<15000);timeouts.at(-1).fn();
+  assert.equal(pending[5].options.signal.aborted,true);
+  pending[5].reject(new Error('timeout'));assert.equal(await slow,false);
+  assert.equal(frame.src,undefined);
+});
+
+
+test('learning table shows local errors without attribution and warns for stale or partial snapshots',()=>{
+  const script=DASHBOARD_HTML.slice(DASHBOARD_HTML.indexOf('var OBS_KIND ='),DASHBOARD_HTML.indexOf('function svgOpen'));
+  const nodes={},el=id=>nodes[id]??={style:{}};
+  const scope={el,SHOW_CALLER:false,focusLearning:false,fmtInt:String,fmtClock:String,esc:s=>String(s).replaceAll('<','&lt;')};
+  vm.runInNewContext(script,scope);
+  const generatedAt='2026-01-01T01:23:45Z',snapshot={totals:{},generatedAt:'2026-01-02T01:23:45Z'};
+  const observer={status:'ready',generatedAt,codexErrors:[{at:generatedAt,kind:'max_output_tokens',model:'demo',message:'private-body',session:'secret-name'}],
+    sources:{codexSessions:{pendingFiles:1,pendingBytes:503}}};
+  scope.renderObserver(observer,snapshot);assert.match(el('observerStatus').textContent,/快照过期/);
+  assert.match(el('observerHint').textContent,/2026-01-01.*待续读.*503/);
+  assert.match(el('observerLocalErrors').innerHTML,/demo.*单次输出未完成/);
+  assert.doesNotMatch(el('observerLocalErrors').innerHTML,/private-body|secret-name/);
+  scope.renderObserver(observer,{...snapshot,generatedAt});assert.match(el('observerStatus').textContent,/待续读/);
+  scope.renderObserver(null,snapshot);assert.doesNotMatch(el('observerLocalErrors').innerHTML,/demo/);
+});
+
+
+test('local compaction delivery persists separately from upstream retry success',()=>{
+  const recorder=new Recorder();
+  const send=(event,fields={})=>recorder.observe(event,{requestId:3,...fields});
+  send('request-started',{nativeCompaction:true,model:'m'});
+  send('transport-error',{stage:'before-headers',code:'ECONNRESET'});
+  send('retry-scheduled',{kind:'transport',delayMs:100});send('retry-dispatched',{kind:'transport'});
+  send('compaction-http400-retry',{attempt:1});send('retry-accepted',{retries:1,status:200});
+  send('native-compaction-local-fallback');send('native-compaction-local-fallback');send('request-finished',{outcome:'success'});
+  const copy=new Recorder();assert.equal(copy.hydrate(JSON.parse(JSON.stringify(recorder))),true);
+  for(const current of [recorder,copy]){
+    const {totals,recent,retry}=current.snapshot();
+    assert.deepEqual([totals.success,totals.transportRecovered,totals.clientErrorsAvoided,totals.compactionRetryRecovered,totals.compactionRetryFailed,totals.compactionLocalDelivered],[1,0,0,0,0,1]);
+    assert.equal(recent[0].context.compactionLocalFallback,true);assert.equal(recent[0].recovered,false);
+    assert.equal(retry.transport.recoveredRequests,0);
+  }
+  send('request-started',{nativeCompaction:true});send('native-compaction-local-fallback');send('request-finished',{outcome:'canceled'});
+  assert.equal(recorder.snapshot().totals.compactionLocalDelivered,1);
+});
+
+
+test('privacy counter includes delegated text without retaining identity or history',()=>{
+  const recorder=new Recorder();
+  for (const delegated of [undefined,4]) {
+    const requestId=delegated||1;
+    recorder.observe('request-started',{requestId,model:'fixture',context:{turns:1}});
+    recorder.observe('history-privacy-applied',{requestId,results:1,calls:2,replies:3,delegated,extra:'discard-this'});
+    recorder.observe('request-finished',{requestId,outcome:'success'});
+    const saved=JSON.stringify(recorder);const next=new Recorder();next.hydrate(JSON.parse(saved));
+    assert.equal(next.snapshot().recent.at(-1).context.privacyChanges,6+(delegated||0));
+    assert.doesNotMatch(saved,/discard-this/);
+  }
+});
+
+
+test('quality evidence retains only whitelisted facts after restart',()=>{
+  const recorder=new Recorder();const requestId=88;
+  recorder.observe('request-started',{requestId,model:'fixture',context:{turns:7,inputItems:42}});
+  recorder.observe('turn-window-quality',{requestId,counts:{user:1,assistant:2,raw:'discard-this'},tools:0,
+    missing:['tools','tool_calls','tools','discard-this'],body:'discard-this'});
+  recorder.observe('request-finished',{requestId,outcome:'success'});
+  const saved=JSON.stringify(recorder);assert.doesNotMatch(saved,/discard-this/);
+  const next=new Recorder();next.hydrate(JSON.parse(saved));
+  assert.deepEqual(next.snapshot().recent[0].context.quality,{counts:{user:1,assistant:2},tools:0,missing:['tools','tool_calls']});
+  assert.match(DASHBOARD_HTML,/质量检查/);
+});
+
+
+test('whole request retry sizes survive refresh, stay separate from photos and count confirmed recovery only',()=>{
+  const recorder=new Recorder();
+  const emit=(event,data={})=>recorder.observe(event,{requestId:55,...data});
+  emit('request-started',{model:'body-test'});
+  emit('http-error',{status:413,errorCode:'request_body_limit',limitBytes:401,requestBytes:999});
+  emit('request-body-limit-retry',{limitBytes:401,previousBytes:999,requestBytes:384,raw:'never-public'});
+  emit('retry-accepted',{status:200,retries:1});
+  emit('request-finished',{outcome:'success'});
+  const reloaded=new Recorder();const saved=JSON.stringify(recorder);
+  assert.ok(!saved.includes('never-public'));assert.ok(reloaded.hydrate(JSON.parse(saved)));
+  for(const item of [recorder,reloaded]) {
+    const report=item.snapshot();const request=report.recent[0];
+    assert.equal(report.totals.retriesExecuted,1);assert.equal(request.recovered,true);
+    assert.deepEqual(request.kinds,['requestBody']);assert.equal(request.context.imageCount,null);
+    assert.equal(request.context.bodyBefore,999);assert.equal(request.context.bodyAfter,384);assert.equal(request.context.bodyLimit,401);
+  }
+});
+
+
+test('whole request diagnostics have distinct local log and dashboard labels',()=>{
+  const log=formatLog({event:'request-body-limit-retry',previousBytes:999,requestBytes:384,limitBytes:401,raw:'not-public'});
+  assert.match(log,/999->384/);assert.match(log,/保留原图/);assert.doesNotMatch(log,/not-public/);
+  assert.match(formatLog({event:'http-error',errorCode:'official_cpa_runtime_update_in_progress'}),/运行时正在更新/);
+  assert.match(DASHBOARD_HTML,/整份请求体上限/);assert.match(DASHBOARD_HTML,/无损精简/);
+});

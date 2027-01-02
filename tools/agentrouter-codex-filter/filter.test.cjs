@@ -622,6 +622,9 @@ test('background start/status/idempotent start/stop and offline recovery', {time
   assert.deepEqual(idleStopped, {running: false, state: 'stopped', restored: false});
   const idleLog = fs.readFileSync(path.join(options.runtime, 'filter.log'), 'utf8')
     .split('\n').map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+  const firstId = idleLog.find(row => row.event === 'request-finished').logInstance;
+  assert.match(firstId, /^[a-f0-9]{24}$/);
+  assert.ok(idleLog.filter(row => row.requestId != null).every(row => row.logInstance === firstId));
   assert.ok(idleLog.some(row => row.event === 'stopped'));
   assert.ok(idleLog.some(row => row.event === 'config-preserved'));
   assert.ok(idleLog.some(row => row.event === 'stopping' && row.keepConfig === true));
@@ -634,6 +637,10 @@ test('background start/status/idempotent start/stop and offline recovery', {time
   assert.equal(providerBase(fs.readFileSync(configPath, 'utf8')).url, filterOrigin + '/v1');
   const restoredStop = await stop({...options, ifIdle: true, restoreConfig: true});
   assert.deepEqual(restoredStop, {running: false, state: 'stopped', restored: true});
+  const restarts = fs.readFileSync(path.join(options.runtime, 'filter.log'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(row => row.event === 'stopped');
+  assert.match(restarts.at(-1).logInstance, /^[a-f0-9]{24}$/);
+  assert.notEqual(restarts.at(-1).logInstance, firstId);
   assert.equal(fs.readFileSync(configPath, 'utf8'), original);
   assert.equal((await status(options)).running, false);
   // Emulate an abrupt exit after config rewrite, with no server or live state file.

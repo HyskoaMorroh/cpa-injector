@@ -13,12 +13,16 @@ const contracts = {
   'magpie-pirten-turn-guard': {'privacy.middleware.mjs':['onProvider']},
   'magpie-compress-core': {
     'compress-core.middleware.js': ['onRequest'],
-    'pipeline.js': ['runPipeline'],
+    'pipeline.js': ['runPipeline', 'runPipelineAsync', 'strategyEnabled'],
+    'catalog.js': ['ORDER','PRESET_NAMES','ENGINES','detectPreset','engineById'],
+    'engines/index.js': ['engineModule'],
+    'engines/llm.js': ['hasLlmCompressorBackend'],
+    'adapter.js': ['conversationView'],
     'ccr-store-file.js': ['createPersistentCcrStore', 'isNonDurableCcrEntry', 'loadCcrStoreFile'],
     'engines/ccr/index.js': ['hashContent', 'retrieveBlock'],
     'harness.js': ['detectRetrieveCapability']
   },
-  'magpie-save-xingchi-100': {'src/policy.js': ['DEFAULTS', 'historyReplies', 'compacting', 'windowIdentity', 'compactionSignalTokens']}
+  'magpie-save-xingchi-100': {'src/policy.js': ['DEFAULTS', 'MARKER', 'historyReplies', 'compacting', 'windowIdentity', 'compactionSignalTokens']}
 };
 const allowedBuiltins = new Set(['node:fs/promises', 'node:path', 'node:os']);
 
@@ -61,7 +65,7 @@ async function checkModule(name, root) {
     const policy = [...graph.values()][0];
     if (graph.size !== 1 || policy.hasTopLevelAwait?.()) throw new Error('policy must remain synchronous and self-contained');
     const probe = new vm.SourceTextModule(imports.join('\n') + '\n' + [
-      'if (!DEFAULTS.compactionPrompt || !DEFAULTS.summaryPreamble ||',
+      'if (typeof MARKER!=="string" || !/^x-[a-z0-9_-]{3,100}$/.test(MARKER) || !DEFAULTS.compactionPrompt || !DEFAULTS.summaryPreamble ||',
       ' historyReplies({input: [{role:"assistant",content:"x"}]}) !== 1 ||',
       ' !compacting({}, {path:"/v1/responses/compact"}, {}) || compacting({}, {path:"/v1/responses"}, {}) ||',
       ' typeof windowIdentity({input:[]}, {}) !== "string" || !Number.isFinite(compactionSignalTokens({contextWindowTokens:100})))',
@@ -88,6 +92,20 @@ function validateCandidate(name, root) {
 
 // Bind both HTTP and stream-aware overload responses to the same GitHub
 // revision. Extract only bounded data, never executable source or expressions.
+// Read data from one verified Go formatter. The quotient drops the remainder,
+// so the displayed multiple is a lower bound, not an exact configured limit.
+function parseBodyLimit(texts) {
+  const invalid=()=>{throw new Error('incompatible Sub2API body limit formatter');};
+  const clean=texts.map(s=>s.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,''));
+  const files=clean.filter(s=>/\bfunc\s+BodyTooLargeMessage\s*\(/.test(s));
+  if (files.length!==1 || files[0].match(/\bfunc\s+BodyTooLargeMessage\s*\(/g).length!==1) invalid();
+  const hit=/^func\s+BodyTooLargeMessage\(limit\s+int64\)\s+string\s*\{\s*const\s+(\w+)\s*=\s*([1-9]\d{0,12}(?:\s*\*\s*[1-9]\d{0,12}){0,3})\s+if\s+limit\s*>=\s*\1\s*\{\s*return\s+fmt\.Sprintf\("(Request body (?:is )?too large[,;:.]? (?:limit|maximum)(?: is|:| of)? )%d([KMGT]i?B)",\s*limit\s*\/\s*\1\)\s*\}\s*return\s+fmt\.Sprintf\("\3%dB",\s*limit\)\s*\}/m.exec(files[0]);
+  if (!hit) invalid();
+  const factor=hit[2].split('*').reduce((n,s)=>n*Number(s),1);
+  if (!Number.isSafeInteger(factor) || factor<=1 || factor>2**40) invalid();
+  return {prefix:hit[3],unit:hit[4],factor};
+}
+
 function parseIngressCapacity(texts) {
   const select = name => {
     const files = texts.filter(t=>t.includes(name));
@@ -118,13 +136,49 @@ function parseIngressCapacity(texts) {
   return {messages, retryAfterSeconds:bodies[0].seconds};
 }
 
+// Parse as source without loading or executing a reference project. The parser
+// removes comments. Templates must not be mistaken for policy declarations.
+function referenceCode(source, label) {
+  try {
+    const {stripTypeScriptTypes}=require('node:module');
+    const code=stripTypeScriptTypes(source,{mode:'transform'});
+    return code.replace(/\x60(?:\\[\s\S]|[^\\\x60])*\x60/g,'""');
+  } catch { throw new Error('incompatible '+label+' source syntax'); }
+}
+function singlePolicyLiteral(source, prefix, name, label) {
+  const matches=[...source.matchAll(new RegExp('^'+prefix+name+'\\s*=\\s*([^;]+);[ \\t]*\\r?$','gm'))];
+  if (matches.length!==1) throw new Error('missing or ambiguous '+label+' '+name);
+  return matches[0][1].trim();
+}
+function assertRefillSemantics(source) {
+  const clauses=[
+    /const compactionLeftLittleRoom = postCompactPromptTokens === undefined \|\| postCompactPromptTokens >= autoCompactThreshold \* RAPID_REFILL_MIN_POST_COMPACT_SHARE;/g,
+    /const consecutiveRapidRefills = tracking\?\.compacted === true && tracking\.turnCounter < RAPID_REFILL_TURN_WINDOW && compactionLeftLittleRoom \? \(tracking\.consecutiveRapidRefills \?\? 0\) \+ 1 : 0;/g,
+    /trip: consecutiveRapidRefills >= MAX_CONSECUTIVE_RAPID_REFILLS,/g
+  ];
+  const functions=[...source.matchAll(/^export function getRapidRefillDecision\([^)]*\)\s*\{([^]*?)^\}/gm)];
+  const fn=functions.length===1 ? functions[0][1].replace(/\s+/g,' ') : '';
+  if (!clauses.every(pattern=>[...fn.matchAll(pattern)].length===1) ||
+      !source.includes('tracking.turnCounter < MIN_TURNS_BETWEEN_AUTO_COMPACT') ||
+      !source.includes('(tracking?.consecutiveFailures ?? 0) >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES'))
+    throw new Error('incompatible compaction decision semantics');
+}
+
 function parseReference(name, texts) {
   const reference = {};
   if (name === 'agentrouter') {
     const delays = {};
+    // The unit fixtures and some source excerpts end at the opening brace.
+    const program = texts[0].trimEnd();
+    const code = referenceCode(program + (/\}\)\s*\{$/.test(program) ? '}' : ''),'retry policy');
     for (const type of ['RESOURCE', 'RATE', 'TRANSPORT', 'AVAILABILITY']) {
-      const expression = new RegExp('^const ' + type + '_RETRY_DELAYS\\s*=\\s*(\\[[0-9, \\t]+\\])', 'm');
-      const values = JSON.parse(expression.exec(texts[0])?.[1] || 'null');
+      const field=type+'_RETRY_DELAYS';
+      const expression = new RegExp('^const ' + field + '\\s*=\\s*(\\[[0-9, \\t]+\\])\\s*;[ \\t]*\\r?$','gm');
+      const declarations=[...texts[0].matchAll(expression)];
+      const active=singlePolicyLiteral(code,'const ',field,'retry delays');
+      const values = declarations.length===1 ? JSON.parse(declarations[0][1]) : null;
+      if (!/^\[\s*\d+(?:\s*,\s*\d+)*\s*\]$/.test(active) || JSON.stringify(values)!==JSON.stringify(JSON.parse(active)))
+        throw new Error('retry delays missing or invalid for '+type);
       if (!Array.isArray(values) || !values.length || values.length > 64 || values.some((v, idx) =>
         !Number.isSafeInteger(v) || v < 1 || v > 300000 || (idx > 0 && v < values[idx - 1]))) {
         throw new Error('retry delays missing or invalid for ' + type);
@@ -132,26 +186,36 @@ function parseReference(name, texts) {
       delays[type] = values;
     }
     reference.retryDelays = delays;
-    reference.retryPolicy = require('./retry-contract.cjs').extractRetryPolicy(texts[0]);
+    const {extractRetryPolicy}=require('./retry-contract.cjs');
+    reference.retryPolicy = extractRetryPolicy(texts[0]);
+    if (JSON.stringify(reference.retryPolicy)!==JSON.stringify(extractRetryPolicy(code))) throw new Error('incompatible retry policy declarations');
   } else if (name === 'cc-haha') {
-    const number = id => Number(new RegExp('^export const ' + id + '\\s*=\\s*(\\d+(?:\\.\\d+)?)\\s*;?\\s*$', 'm').exec(texts[0])?.[1]);
+    const active=texts.map(source=>referenceCode(source,'compaction'));
+    const number = id => {
+      const literal=singlePolicyLiteral(active[0],'export const ',id,'compaction');
+      return /^\d+(?:\.\d+)?$/.test(literal) ? Number(literal) : NaN;
+    };
     const window = number('RAPID_REFILL_TURN_WINDOW');
     const consecutive = number('MAX_CONSECUTIVE_RAPID_REFILLS');
     const share = number('RAPID_REFILL_MIN_POST_COMPACT_SHARE');
     if (![window, consecutive].every(n => Number.isSafeInteger(n) && n > 0 && n <= 1000) || !(share > 0 && share <= 1)) {
       throw new Error('incompatible compaction tracking contract');
     }
-    const privateConstant = key => Number(new RegExp('^const ' + key + '\\s*=\\s*(\\d+)\\s*;?\\s*$','m').exec(texts[0])?.[1]);
+    const privateConstant = key => {
+      const literal=singlePolicyLiteral(active[0],'const ',key,'compaction');
+      return /^\d+$/.test(literal) ? Number(literal) : NaN;
+    };
     const minTurns = privateConstant('MIN_TURNS_BETWEEN_AUTO_COMPACT');
     const failureLimit = privateConstant('MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES');
     if (![minTurns,failureLimit].every(n=>Number.isSafeInteger(n) && n>0 && n<=1000)) throw new Error('incompatible compaction backoff');
+    assertRefillSemantics(active[0]);
     reference.rapidRefill = {window, consecutive, share, minTurns, failureLimit};
-    const budgets = texts.flatMap(source => [...source.matchAll(/^export function getStreamTransientRetryBudgetMs\(\): number\s*\{([^{}]+?)^\}/gm)]);
+    const budgets = active.flatMap(source => [...source.matchAll(/^export function getStreamTransientRetryBudgetMs\(\)\s*\{([^{}]+?)^\}/gm)]);
     const fn = budgets.length === 1 ? budgets[0][1] : '';
     const wait = /return\s+Number\.isFinite\(raw\)\s*&&\s*raw\s*>=\s*0\s*\?\s*raw\s*:\s*(\d+(?:_\d+)*)\s*;?\s*$/.exec(fn);
     const waitMs = Number(wait?.[1].replaceAll('_',''));
     if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 0x7fffffff ||
-        !texts.some(s=>s.includes('const overBudget = budgetMs > 0 && waitedMs >= budgetMs') && s.includes('waitedMs += delayMs')))
+        !active.some(s=>s.includes('const overBudget = budgetMs > 0 && waitedMs >= budgetMs') && s.includes('waitedMs += delayMs')))
       throw new Error('incompatible stream wait budget');
     reference.streamWaitBudgetMs = waitMs;
   } else if (name === 'headroom') {
@@ -175,8 +239,45 @@ function parseReference(name, texts) {
     // gateway can override them. Never infer a channel for an individual request.
     const clean = s => String(s || '').replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g,'');
     const invalid = () => { throw new Error('incompatible Sub2API response header contract'); };
+    if (texts.some(s=>/\bfunc\s+BodyTooLargeMessage\s*\(/.test(s))) reference.bodyLimit=parseBodyLimit(texts);
     if (texts.some(s=>s.includes('var ErrRequestBodyMemoryBudget'))) {
       reference.ingressCapacity = parseIngressCapacity(texts);
+    }
+    const ops = texts.filter(text=>text.includes('GetErrorLogs')).map(clean).flatMap(text=>
+      [...text.matchAll(/^\s*func\s+\(\s*[A-Za-z_]\w*\s+\*\s*OpsHandler\s*\)\s+GetErrorLogs\s*\(/gm)]
+        .map(match=>text.slice(match.index + match[0].length).split(/\n\s*func\s/)[0]));
+    if (ops.length) {
+      const list = ops[0];
+      const bounds = [...list.matchAll(/if\s+pageSize\s*>\s*(\d+)\s*\{\s*pageSize\s*=\s*(\d+)\s*\}/g)];
+      if (ops.length!==1 || bounds.length!==1 || bounds[0][1]!==bounds[0][2] || Number(bounds[0][1])<1 || Number(bounds[0][1])>10000) {
+        throw new Error('incompatible Sub2API ops page size');
+      }
+      reference.opsPageSize = Number(bounds[0][1]);
+    }
+    const loggers = texts.filter(text=>text.includes('isOpsClientAuthError') || text.includes('isOpsLocalBusinessLimitError'))
+      .map(clean).filter(text=>/^\s*func\s+isOps(?:ClientAuth|LocalBusinessLimit)Error\s*\(/m.test(text));
+    if (loggers.length) {
+      const reject = () => {throw new Error('incompatible Sub2API ops rejection contract');};
+      if (loggers.length!==1) reject();
+      const source = loggers[0];
+      const constants = new Map();
+      for (const match of source.matchAll(/^\s*(opsCode\w+)\s*=\s*"([a-z0-9_]{1,80})"\s*$/gim)) {
+        if (constants.has(match[1])) reject();
+        constants.set(match[1],match[2].toLowerCase());
+      }
+      const codesFor = name => {
+        const parts=source.split(new RegExp('(?:^|\\n)\\s*func\\s+'+name+'\\s*\\('));
+        if (parts.length!==2) reject();
+        const method=parts[1].split(/\n\s*func\s/)[0];
+        const match=/switch\s+strings\.TrimSpace\(code\)\s*\{\s*case\s+([\w,\s]+):\s*return\s+true\s*\}/.exec(method);
+        if (!match) reject();
+        const codes=match[1].split(',').map(id=>constants.get(id.trim()));
+        if (!codes.length || codes.length>256 || codes.some(v=>!v)) reject();
+        return codes;
+      };
+      const auth=codesFor('isOpsClientAuthError'), business=codesFor('isOpsLocalBusinessLimitError');
+      if (new Set([...auth,...business]).size!==auth.length+business.length) reject();
+      reference.opsRejections = {auth,business};
     }
     const readErrors = texts.find(text=>text.includes('OpenAIUpstreamStreamReadErrorCode'));
     if (readErrors) {
@@ -261,7 +362,13 @@ async function checkReference(source, repoUrl, git, fetchText = readGithubFile) 
     return body;
   }));
   const files = source.files.map(({path}, index) => ({path, sha256: createHash('sha256').update(texts[index]).digest('hex')}));
-  return {name: source.name, ok: true, commit, files, ...parseReference(source.name, texts)};
+  const parsed = parseReference(source.name, texts);
+  if (source.name==='sub2api') {
+    if (files.some(row=>row.path.endsWith('/body_read_error.go')) && !parsed.bodyLimit) throw new Error('incompatible Sub2API body limit contract');
+    if (files.some(row=>row.path.endsWith('/ops_handler.go')) && !parsed.opsPageSize) throw new Error('incompatible Sub2API ops page size');
+    if (files.some(row=>row.path.endsWith('/ops_error_logger.go')) && !parsed.opsRejections) throw new Error('incompatible Sub2API ops rejection contract');
+  }
+  return {name: source.name, ok: true, commit, files, ...parsed};
 }
 
 if (require.main === module && process.argv[2] === '--verify') {
@@ -269,4 +376,4 @@ if (require.main === module && process.argv[2] === '--verify') {
     console.error(String(error.message || 'invalid module').replace(/[\r\n]/g, ' ').slice(0, 260)); process.exitCode = 1;
   });
 }
-module.exports = {validateCandidate, parseIngressCapacity, parseReference, checkReference, readGithubFile};
+module.exports = {validateCandidate, parseBodyLimit, parseIngressCapacity, parseReference, checkReference, readGithubFile};

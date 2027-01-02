@@ -1,7 +1,8 @@
 """Private, single-request image codec for the local Responses filter.
 
-Only the rejection message and inline image data cross the local pipe. No
-prompt, route, file path, account or headers are passed to the worker.
+Only the rejection message, the parent-selected verified rejection-code policy
+and inline image data cross the local pipe. No prompt, route, file path,
+account, headers or runtime manifest path are passed to the worker.
 """
 import base64
 import io
@@ -29,7 +30,7 @@ _IMAGE_LIMIT_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
     rf"\b{_IMAGE_LIMIT_SCOPE}\b(?:\s+is)?\s+{_IMAGE_LIMIT_CUE}\b{_IMAGE_LIMIT_LINK}{_IMAGE_LIMIT_VALUE}",
     rf"\b{_IMAGE_LIMIT_CUE}\b{_IMAGE_LIMIT_LINK}{_IMAGE_LIMIT_SCOPE}\b{_IMAGE_LIMIT_LINK}{_IMAGE_LIMIT_VALUE}",
     rf"\b{_IMAGE_LIMIT_CUE}\b{_IMAGE_LIMIT_LINK}{_IMAGE_LIMIT_VALUE}\s+(?:for\s+)?(?:per[\s_/-]*image|each[\s_-]+image)\b",
-    rf"\b{_IMAGE_LIMIT_SCOPE}\b\s+must\s+be\s*(?:<=|≤)\s*{_IMAGE_LIMIT_VALUE}",
+    rf"\b{_IMAGE_LIMIT_SCOPE}\b\s+must\s+be\s*(?:<=|≤|<)\s*{_IMAGE_LIMIT_VALUE}",
     rf"(?:每张|单张|每个|单个)?(?:图片|图像)(?:文件)?(?:大小|尺寸大小)?(?:最大(?:允许)?(?:限制|大小)?|上限|不能超过|不得超过|不超过|不能大于|不得大于|超过|大于|限制为|必须小于)(?:为|是|不超过)?[：:\s]*{_IMAGE_LIMIT_VALUE}",
 ))
 _IMAGE_LIMIT_FACTORS = {
@@ -56,6 +57,15 @@ _COMPETING_REJECTION = re.compile(
     r'upstream_stream_duration_exceeded|upstream response exceeded the maximum stream duration|'
     r'upstream (?:http/2|http2) stream failed|upstream_(?:idle_timeout|aborted)|stream disconnected', re.I)
 _IMAGE_AMBIGUOUS = re.compile(
+    r'请求体|整包|请求总大小|'
+    r'payment[ _-]+required|payment[ _-]+failed|insufficient[ _-]+funds|(?:需要|要求|请先)(?:付款|付费|支付|充值)|(?:余额|费用)不足|'
+    r'(?:全部|所有|多个|多张|本批|本次)(?:的)?(?:附件|文件|图片|图像|上传内容)|(?:加起来|相加|合起来|累加|汇总|合算|总和|总量)|'
+    r'(?:现已|已经|已|现|本次)(?:放开|解除|不再执行|停用|撤销)(?:限制)?|仅(?:为|供)(?:举例|示意|演示)|(?:例子|举例|示例|范例|示意值)|'
+    r'(?:\b(?:per|for|each|every|within|over)[\s_-]+|/\s*)(?:(?:the|this|that|all|a|an|both|each|entire|whole|single|api|file|last|next|rolling)[\s_-]+){0,4}(?:[0-9][0-9,.]{0,16}[\s_-]*(?:api[\s_-]+)?|(?:two|three|four|five|six|seven|eight|nine|ten)[\s_-]+)?'
+    r'(?:users?|organi[sz]ations?|orgs?|projects?|keys?|tenants?|workspaces?|teams?|devices?|ips?|groups?|messages?|requests?|batches|batch|accounts?|sessions?|conversations?|clients?|calls?|uploads?|payloads?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|ms|s|secs?|mins?|hrs?|h)(?![a-z])|(?:\b(?:per|for|each|every|within|over)[\s_-]+|/\s*)(?:(?:the|this|that|a|an|each|entire|whole|single|api|file|last|next|rolling)[\s_-]+){0,4}(?:[0-9][0-9,.]{0,16}|two|three|four|five|six|seven|eight|nine|ten|multiple|several|all|both)[\s_-]*(?:images|files|pictures|attachments)(?![a-z])|'
+    r'\b(?:ignored|exempt(?:ed|ion)?|informational(?:[ _-]only)?|non[ _-]?binding|(?:enforcement|(?:this[ _-]+)?limit)[ _-]+(?:is[ _-]+)?off)\b|'
+    r'(?:/\s*|每(?:隔)?\s*)(?![1一]\s*张)[0-9一二三四五六七八九十百千万两,.]{1,16}\s*(?:毫秒|秒|分(?:钟)?|小时|天|日|周|月|年|张|个请求|条消息|次|个用户)|'
+    r'(?:没有|无|不设|不受)(?:单张)?(?:图片|图像)?(?:文件)?(?:大小|容量|字节数)?(?:上限|限制)|不设限|豁免|仅作说明|仅供告知|(?:限制|上限)(?:已被|被|已)?忽略|'
     r'(?:\b(?:per|for|each|every)[\s_-]+|/\s*)(?:(?:the|all|each|entire|whole|single|api|file)[\s_-]+){0,3}'
     r'(?:users?|organi[sz]ations?|orgs?|projects?|keys?|tenants?|workspaces?|teams?|devices?|ips?|groups?|'
     r'messages?|requests?|batches|batch|accounts?|sessions?|conversations?|clients?|calls?|uploads?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?![a-z])|'
@@ -77,7 +87,36 @@ def _ambiguous_image_scope(text):
     return _IMAGE_AMBIGUOUS.search(re.sub(r'\b(?:must\s+not\s+exceed|no\s+more\s+than)\b', '', text, flags=re.I))
 
 
-def _replay_conflict(value, *, image=False):
+def _ops_rejection_codes(policy):
+    # The parent passes the verified policy from the build it actually selected
+    # (active or previous). This worker never reads a second, potentially
+    # different manifest from disk. Missing or malformed policy fails closed.
+    if policy is None:
+        return frozenset()
+    if not isinstance(policy, dict) or not all(isinstance(policy.get(k), list) and 0 < len(policy[k]) <= 256 for k in ('auth', 'business')):
+        return None
+    codes = policy['auth'] + policy['business']
+    if any(not isinstance(code, str) or not re.fullmatch('[a-z0-9_]{1,80}', code) for code in codes) or len(set(codes)) != len(codes):
+        return None
+    return frozenset(codes)
+
+
+def _provider_rejection(item, rejection_codes):
+    if item.get('is_business_limited') is True:
+        return True
+    for key in ('upstream_status_code', 'upstream_error_code', 'code', 'type', 'status', 'http_status', 'status_code', 'reason'):
+        code = item.get(key)
+        if not isinstance(code, (int, str)):
+            continue
+        code = str(code).lower().strip()
+        if (code in rejection_codes or code in ('401', '402', '403', '429')
+                or re.fullmatch(r'payment[ _-](?:required|failed)|insufficient[ _-]funds|subscription_error|permission_error', code)
+                or (key == 'upstream_error_code' and _COMPETING_REJECTION.search(code))):
+            return True
+    return False
+
+
+def _replay_conflict(value, *, image=False, rejection_codes=frozenset()):
     """Check the entire error envelope before extracting just one message."""
     if not isinstance(value, dict):
         return True
@@ -99,7 +138,9 @@ def _replay_conflict(value, *, image=False):
             continue
         pending.extend(item[key] for key in ('response', 'error', 'errors', 'cause', 'detail', 'details', 'inner_error', 'incomplete_details')
                        if isinstance(item.get(key), (list, dict, str)))
-        if any(str(item.get(key)) in ('401', '403', '429') for key in ('status', 'status_code', 'http_status', 'code')):
+        if _provider_rejection(item, rejection_codes):
+            return True
+        if any(str(item.get(key)) in ('401', '402', '403', '429') for key in ('status', 'status_code', 'http_status', 'code')):
             return True
         event_type = item.get('type')
         if isinstance(event_type, str) and event_type.startswith('response.') and event_type not in (
@@ -107,7 +148,7 @@ def _replay_conflict(value, *, image=False):
             return True
         usage = item.get('usage')
         if (any(item.get(key) for key in ('output', 'output_text', 'choices', 'delta', 'tool_calls', 'item', 'refusal', 'text', 'tool_call', 'function_call', 'part', 'result', 'content'))
-                or item.get('status') in ('completed', 'incomplete', 'cancelled', 'canceled', 'done', 401, 403, 429)
+                or item.get('status') in ('completed', 'incomplete', 'cancelled', 'canceled', 'done', 401, 402, 403, 429)
                 or item.get('type') in ('response.completed', 'response.incomplete', 'response.done',
                                         'response.cancelled', 'response.canceled')
                 or (isinstance(usage, dict) and any(usage.get(key) not in (None, 0, '0')
@@ -120,9 +161,9 @@ def _replay_conflict(value, *, image=False):
     return False
 
 
-def _error_message_text(value, *, strict=False, image=True):
+def _error_message_text(value, *, strict=False, image=True, rejection_codes=frozenset()):
     """Only error envelopes can trigger a retry of an HTTP 200 response."""
-    if _replay_conflict(value, image=image):
+    if _replay_conflict(value, image=image, rejection_codes=rejection_codes):
         return ''
     nested = value.get('response')
     if isinstance(nested, dict) and (nested.get('error') or value.get('type') in ('response.failed', 'error')):
@@ -139,8 +180,19 @@ def _error_message_text(value, *, strict=False, image=True):
     return ''
 
 
-def _image_limit_from_error(body: bytes) -> int | None:
+def _scaled_image_bytes(number, unit):
+    # Decimal's default precision may round a tiny fractional byte to equality.
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec = len(number.as_tuple().digits) + 16
+        return number * _IMAGE_LIMIT_FACTORS[unit]
+
+
+def _image_limit_from_error(body: bytes, *, for_retry=False, ops_rejections=None) -> int | None:
     """Read only an explicitly rejected per-image byte cap, never an observed size."""
+    rejection_codes = frozenset() if ops_rejections is None else _ops_rejection_codes(ops_rejections)
+    if rejection_codes is None:
+        return None
     if not isinstance(body, bytes) or len(body) > _ERROR_PREFIX_BYTES:
         return None
     text = body.decode('utf-8-sig', 'replace').strip()
@@ -148,7 +200,7 @@ def _image_limit_from_error(body: bytes) -> int | None:
         return None
     if text.startswith(('{', '[')):
         try:
-            text = _error_message_text(json.loads(text))
+            text = _error_message_text(json.loads(text), rejection_codes=rejection_codes)
         except (ValueError, RecursionError):
             return None
     # A qualification in a following sentence still applies to this rejection.
@@ -169,7 +221,7 @@ def _image_limit_from_error(body: bytes) -> int | None:
     stripped = re.sub(
         rf"(?:\b(?:received|got|actual (?:file )?size(?: is)?)|当前图片(?:大小)?为|实际大小(?:为|是)?)\s*[:：]?\s*{_IMAGE_LIMIT_VALUE}",
         '', text, flags=re.I)
-    figures = {Decimal(match['number'].replace(',', '')) * _IMAGE_LIMIT_FACTORS[match['unit'].lower()]
+    figures = {_scaled_image_bytes(Decimal(match['number'].replace(',', '')), match['unit'].lower())
                for match in re.finditer(_IMAGE_LIMIT_VALUE, stripped, re.I)}
     if len(figures) != 1:
         return None
@@ -180,7 +232,14 @@ def _image_limit_from_error(body: bytes) -> int | None:
                 try:
                     number = Decimal(match.group('number').replace(',', ''))
                     unit = match.group('unit').lower()
-                    limit = int(number * _IMAGE_LIMIT_FACTORS[unit])
+                    size = _scaled_image_bytes(number, unit)
+                    limit = int(size)
+                    # Keep the advertised size for observation. The retry image
+                    # must also fit strict inequalities at an exact byte boundary.
+                    if for_retry and size == limit and re.search(
+                            r"\bmust\s+be\s*(?:under\b|below\b|(?:less|smaller)\s+than\b|<(?![=]))|必须小于",
+                            match.group(0), re.I):
+                        limit -= 1
                 except (InvalidOperation, KeyError, ValueError, OverflowError):
                     continue
                 if 0 < limit <= 2**63 - 1:
@@ -250,7 +309,11 @@ def _shrink_b64(value: str, max_bytes: int) -> tuple[str, str] | None:
 
 def main():
     data = json.load(sys.stdin)
-    limit = _image_limit_from_error(data['message'].encode('utf-8'))
+    policy = data.get('opsRejections')
+    if not isinstance(policy, dict) or _ops_rejection_codes(policy) is None:
+        raise ValueError('missing or invalid verified rejection policy')
+    limit = _image_limit_from_error(data['message'].encode('utf-8'), for_retry=True,
+                                    ops_rejections=policy)
     if not limit:
         return
     changed = []

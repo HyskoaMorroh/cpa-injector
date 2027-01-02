@@ -209,10 +209,10 @@ function makeDraft(raw = {}) {
     qualityMinToolCalls: raw.qualityMinToolCalls ?? INITIAL_CHANNEL.qualityMinToolCalls,
     qualityMinOutputTokens: raw.qualityMinOutputTokens ?? INITIAL_CHANNEL.qualityMinOutputTokens,
     compactionPrompt: raw.compactionPrompt || "",
-    compactionPresets: Array.isArray(raw.compactionPresets) ? raw.compactionPresets : [],
+    compactionPresets: Array.isArray(raw.compactionPresets) ? [...raw.compactionPresets] : [],
     compactionPromptEnabled: raw.compactionPromptEnabled === true,
     summaryOn: raw.summaryOn === true,
-    summaryBackground: raw.summaryBackground !== false,
+    summaryBackground: raw.summaryBackground === undefined ? INITIAL_CHANNEL.summaryBackground : raw.summaryBackground === true,
     summaryModels: list,
   };
 }
@@ -223,7 +223,7 @@ function hydrateAdded() {
   const enabledList = currentConfig?.enabledChannels || [];
   const ids = new Set([...Object.keys(saved), ...enabledList]);
   for (const id of [...ids].sort((a, b) => a.localeCompare(b))) {
-    addedChannels.set(id, makeDraft(saved[id] || {}));
+    addedChannels.set(id, makeDraft({ ...currentConfig.defaults, ...saved[id] }));
   }
 }
 
@@ -248,7 +248,7 @@ function renderAddCombo() {
     },
     onSelect: (item) => {
       if (!addedChannels.has(item.value)) {
-        addedChannels.set(item.value, makeDraft({}));
+        addedChannels.set(item.value, makeDraft({ ...currentConfig.defaults, ...currentConfig.channels?.[item.value] }));
         renderChannels();
         toast(`已添加 ${item.value}，调整参数后点击右上角「保存配置」生效`);
       }
@@ -351,10 +351,10 @@ function renderChannels() {
         </div>
         <div class="compaction-prompt-box" ${d.compactionPromptEnabled ? "" : "hidden"}>
           <div class="grid2">
-            <label>自定义压缩提示词（可选，留空不改）<input type="text" class="ch-compactionPrompt" value="${escapeHtml(d.compactionPrompt)}"></label>
+            <label>自定义压缩提示词（可选，留空不改）<textarea class="ch-compactionPrompt" rows="3" style="box-sizing:border-box;width:100%;max-width:100%;resize:vertical;font:inherit;color:inherit;background:inherit">${escapeHtml(d.compactionPrompt)}</textarea></label>
           </div>
           <div class="sm-box">
-            <div class="sm-head"><span class="sm-title">压缩提示词预设（可多选，按以下顺序自动降级；全不选且未填自定义=不改原提示词）</span></div>
+            <div class="sm-head"><span class="sm-title">压缩提示词预设（可多选，保留已选顺序，新增项依次追加；全不选且未填自定义=不改原提示词）</span></div>
             <div class="checks">${COMPACTION_PRESETS.map((p) => `<label class="check"><input type="checkbox" class="ch-compactionPreset" value="${p.id}" ${d.compactionPresets.includes(p.id) ? "checked" : ""}> ${p.label}</label>`).join("")}</div>
           </div>
         </div>
@@ -363,7 +363,8 @@ function renderChannels() {
           <label class="check"><input type="checkbox" class="ch-adaptiveLimits" ${d.adaptiveLimits ? "checked" : ""}> 自动记住实测上限</label>
           <label class="check"><input type="checkbox" class="ch-qualityGuard" ${d.qualityGuard ? "checked" : ""}> 质量检查（仅报告真实缺项，保留原始指令、工具、对话和输出预算）</label>
           <label class="check"><input type="checkbox" class="ch-qualitySeedEnabled" ${d.qualitySeedEnabled ? "checked" : ""}> 质量考核适配（会添加模拟对话和工具记录，并可能提高较小输出上限；仅对明确要求的渠道启用）</label>
-          <label class="check"><input type="checkbox" class="ch-summaryOn" ${d.summaryOn ? "checked" : ""}> 启用后台滚动摘要（会向所选模型发送历史，可能计费）</label>
+          <label class="check"><input type="checkbox" class="ch-summaryOn" ${d.summaryOn ? "checked" : ""}> 启用滚动摘要（允许使用已缓存摘要）</label>
+          <label class="check"><input type="checkbox" class="ch-summaryBackground" ${d.summaryBackground ? "checked" : ""}> 允许后台生成摘要（需同时启用滚动摘要，会向所选模型发送历史，可能计费）</label>
         </div>
         <div class="grid4 quality-thresholds" ${d.qualityGuard || d.qualitySeedEnabled ? "" : "hidden"}>
           <label>最少用户轮数<input type="number" class="ch-qualityMinUserTurns" min="0" max="50" value="${d.qualityMinUserTurns}"></label>
@@ -375,7 +376,7 @@ function renderChannels() {
       </div>
     `;
 
-    const syncFromDom = () => {
+    const syncFromDom = (changed) => {
       d.enabled = item.querySelector(".ch-enable").checked;
       d.limit = Number(item.querySelector(".ch-limit").value || INITIAL_CHANNEL.limit);
       d.foldTo = Number(item.querySelector(".ch-foldTo").value || 0);
@@ -390,10 +391,16 @@ function renderChannels() {
       d.qualityMaxAssistantTurns = Number(item.querySelector(".ch-qualityMaxAssistantTurns").value || 0);
       d.qualityMinToolCalls = Number(item.querySelector(".ch-qualityMinToolCalls").value || 0);
       d.qualityMinOutputTokens = Number(item.querySelector(".ch-qualityMinOutputTokens").value || 0);
-      d.compactionPrompt = item.querySelector(".ch-compactionPrompt").value;
+      // Reading another field must not normalize a custom prompt's line endings.
+      if (changed?.classList.contains("ch-compactionPrompt")) d.compactionPrompt = changed.value;
       d.compactionPromptEnabled = item.querySelector(".ch-compactionPromptEnabled").checked;
-      d.compactionPresets = [...item.querySelectorAll(".ch-compactionPreset:checked")].map((el) => el.value);
+      if (changed?.classList.contains("ch-compactionPreset")) {
+        const key = changed.value;
+        if (!changed.checked) d.compactionPresets = d.compactionPresets.filter((value) => value !== key);
+        else if (!d.compactionPresets.includes(key)) d.compactionPresets.push(key);
+      }
       d.summaryOn = item.querySelector(".ch-summaryOn").checked;
+      d.summaryBackground = item.querySelector(".ch-summaryBackground").checked;
     };
 
     mountSearchCombo(item.querySelector(".ch-sm-combo"), {
@@ -454,9 +461,10 @@ function renderChannels() {
         renderChannels();
       });
     });
-    item.querySelectorAll("input:not(.ch-enable):not(.combo-input), select").forEach((el) => {
+    item.querySelectorAll("input:not(.ch-enable):not(.combo-input), select, textarea").forEach((el) => {
+      if (el.classList.contains("ch-compactionPrompt")) el.addEventListener("input", () => syncFromDom(el));
       el.addEventListener("change", () => {
-        syncFromDom();
+        syncFromDom(el);
         updateHeaderStats();
         const thresholds = item.querySelector(".quality-thresholds");
         if (thresholds) thresholds.hidden = !(d.qualityGuard || d.qualitySeedEnabled);
@@ -469,11 +477,21 @@ function renderChannels() {
 }
 
 function collectPayload() {
-  const enabledChannels = [];
-  const channels = {};
+  const saved = currentConfig?.channels || {};
+  const inherited = currentConfig?.defaults || {};
+  const originalIds = new Set(currentConfig?.enabledChannels || []);
+  const enabledChannels = [...originalIds].filter((id) => addedChannels.has(id));
+  const channels = Object.create(null);
   for (const [id, d] of addedChannels.entries()) {
-    if (d.enabled) enabledChannels.push(id);
-    channels[id] = {
+    const existing = Object.hasOwn(saved, id);
+    const previous = existing ? saved[id] : {};
+    const baseline = makeDraft({ ...inherited, ...previous });
+    const isNew = !existing && !originalIds.has(id);
+    if (isNew || d.enabled !== baseline.enabled) {
+      if (d.enabled && !originalIds.has(id)) enabledChannels.push(id);
+      else if (!d.enabled && originalIds.has(id)) enabledChannels.splice(enabledChannels.indexOf(id), 1);
+    }
+    const visible = {
       enabled: d.enabled,
       limit: d.limit,
       foldTo: d.foldTo,
@@ -492,14 +510,23 @@ function collectPayload() {
       compactionPresets: d.compactionPresets,
       compactionPromptEnabled: d.compactionPromptEnabled,
       summaryOn: d.summaryOn,
-      summaryBackground: d.summaryOn,
+      summaryBackground: d.summaryBackground,
       summaryModel: d.summaryModels[0] || "",
       summaryFallbackModels: d.summaryModels.slice(1),
     };
+    // Leave the provider's full per-channel settings and fallback ordering intact.
+    const edits = {};
+    for (const [key, value] of Object.entries(visible)) {
+      const field = key === "summaryModel" || key === "summaryFallbackModels" ? "summaryModels" : key;
+      if (JSON.stringify(d[field]) !== JSON.stringify(baseline[field])) edits[key] = value;
+    }
+    if (existing || isNew || Object.keys(edits).length) {
+      channels[id] = { ...(existing ? previous : inherited), ...edits };
+    }
   }
   const payload = {
     gatewayURL: $("cfg-gw").value.trim(),
-    proxyAll: false,
+    proxyAll: currentConfig?.proxyAll === true,
     enabledChannels,
     channels,
   };
@@ -525,6 +552,22 @@ async function loadAll(refresh = false) {
   renderGatewayForm();
   hydrateAdded();
   renderChannels();
+}
+
+function describeTurnActivity(e) {
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : "?";
+  const fields = { system: "系统指令", tools: "工具定义", user_min: "用户轮数不足", assistant_min: "助手轮数不足", assistant_max: "助手轮数过多", tool_calls: "工具调用不足" };
+  const names = (list) => Object.keys(fields).filter((key) => Array.isArray(list) && list.includes(key)).map((key) => fields[key]).join("、") || "无";
+  switch (e.kind) {
+    case "quality_check": return `质量检查 · 用户 ${count(e.counts?.user)} · 助手 ${count(e.counts?.assistant)} · 工具调用 ${count(e.tools)} · 缺项 ${names(e.missing)}`;
+    case "quality_defaults_added": return `补入默认项 · ${names(e.added)}`;
+    case "quality_output_budget": return `调整输出预算 · 最低 ${count(e.min)} tokens`;
+    case "quality_seeded": return `模拟记录 · 变更前用户 ${count(e.before?.user)}、助手 ${count(e.before?.assistant)} · 变更后用户 ${count(e.after?.user)}、助手 ${count(e.after?.assistant)}`;
+    case "compaction": return `压缩请求${e.ok === true ? "成功" : "失败"} · 重试 ${count(e.retries ?? 0)} 次`;
+    case "folded":
+    case "retry_recovered": return `${e.kind === "retry_recovered" ? "超限重试恢复" : "预防性折叠"} · ${count(e.before)} → ${count(e.after)} 轮 · 重试 ${count(e.retries ?? 0)} 次 · ${e.mode || ""}`;
+    default: return "未知活动";
+  }
 }
 
 async function loadActivityAndLimits() {
@@ -563,7 +606,7 @@ async function loadActivityAndLimits() {
           detail = `后台摘要失败 · 覆盖 ${e.covered} 轮 · ${why}`;
         }
       } else {
-        detail = `${e.kind === "retry_recovered" ? "超限重试恢复" : "预防性折叠"} · ${e.before} → ${e.after} 轮 · 重试 ${e.retries || 0} 次 · ${e.mode || ""}`;
+        detail = describeTurnActivity(e);
       }
       row.innerHTML = `<div class="mono">${escapeHtml(e.at)} · [${escapeHtml(e.channel || "-")}] ${escapeHtml(e.model || "")}</div><div>${escapeHtml(detail)}</div>`;
       actBox.appendChild(row);

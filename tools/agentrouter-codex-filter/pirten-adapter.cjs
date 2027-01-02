@@ -19,15 +19,23 @@ function contextThresholds(text, name) {
   if (!text || !text.includes('上下文') || !text.includes('上限') || !/(?:已接近|已达到?|达到)/.test(text)) {
     throw new Error('incompatible Pirten message');
   }
-  const definition = /上下文\(\?:已接近\|已达到\?\|达到\)\\s\*\(\?:([^()]+)\)\\s\*上限$/.exec(text);
-  const literals = definition
-    ? definition[1].split('|').map(part => /^([1-9]\d{0,5})\\s\*([KM])$/.exec(part))
-    : [...String(text).split('\\s*').join(' ').matchAll(/(\d+)\s*([KM])/g)];
-  if (literals.length > 16 || literals.some(match => !match)) throw new Error('incompatible Pirten context boundary');
+  // Read threshold atoms only, including grouped alternatives such as
+  // (?:(?:250|400)\s*K|1\s*M). Never compile or run the downloaded regex.
+  const atom = /\(?([0-9]+(?:\|[0-9]+)*)\)?\\s\*([KM])/g;
+  const literals = [];
+  for (const match of String(text).matchAll(atom)) {
+    for (const amount of match[1].split('|')) {
+      literals.push([amount, match[2]]);
+    }
+  }
+  if (!literals.length || literals.length > 16 ||
+      /\d/.test(String(text).replace(atom, ''))) {
+    throw new Error('incompatible Pirten context boundary');
+  }
   const thresholds = [];
-  for (const match of literals) {
-    const amount = Number(match[1]);
-    const unit = match[2].toUpperCase();
+  for (const [amountText, rawUnit] of literals) {
+    const amount = Number(amountText);
+    const unit = rawUnit.toUpperCase();
     const nearK = unit === 'M' ? amount * 1024 : amount;
     if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1000000 ||
         !Number.isSafeInteger(nearK) || nearK > 1000000) {
@@ -61,7 +69,8 @@ function extractSignals(source, version = '') {
   // literal base regexes and a separate handoffAdvice regex. Accept that only
   // when the dynamic assignment references both literal sources; never run
   // the downloaded expressions here.
-  const dynamicContext = !context && /上下文\(\?:已接近\|已达到\?\|达到\)\\s\*\(\?:[^()]+\)\\s\*上限$/.test(contextBase || '') && handoffAdvice &&
+  const baseThresholds = contextBase ? contextThresholds(contextBase, 'contextLimitError') : null;
+  const dynamicContext = !context && !!baseThresholds && handoffAdvice &&
     [...source.matchAll(/^const contextLimitError\s*=\s*new RegExp\(contextLimit\.source\s*\+\s*\/\[，,。\.\]\\s\*\/\.source\s*\+\s*handoffAdvice\.source,\s*['"]i['"]\)\s*$/gm)].length === 1 &&
     /^const callLimitError\s*=\s*new RegExp\(sessionLimit\.source\s*\+/m.test(source);
   if (dynamicContext && (!handoffAdvice.includes('新开') || !handoffAdvice.includes('会话') || !handoffAdvice.includes('继续'))) {
@@ -86,7 +95,7 @@ function extractSignals(source, version = '') {
       throw new Error('incompatible Pirten session limit');
     }
     if (!context && !dynamicContext) throw new Error('missing Pirten signal contextLimitError');
-    const near = contextThresholds(context || contextBase, 'contextLimitError');
+    const near = context ? contextThresholds(context, 'contextLimitError') : baseThresholds;
     const parsed = [...limits].sort((left, right) => left - right);
     const signal = {calls: Math.max(...parsed), limits: parsed, nearK: Math.min(...near.map(entry => entry.nearK)),
       fallback: false, syntax: 'session-limit-v2'};
@@ -136,6 +145,12 @@ function recognizeSignal(message, signals) {
   }
   return null;
 }
+// Keep the UUIDv7 time component only. The downloaded middleware determines
+// its own release boundaries. Never pass a real thread or cache key to it.
+function privacyTime(value) {
+  const match=typeof value==='string' && /^([a-f0-9]{8}-[a-f0-9]{4})-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.exec(value.trim());
+  return match ? match[1] : undefined;
+}
 function compilePrivacy(root) {
   const source = fs.readFileSync(path.join(root,'privacy.middleware.mjs'),'utf8');
   const signature = 'export function onProvider(';
@@ -144,9 +159,10 @@ function compilePrivacy(root) {
   // No host objects, native helpers, filesystem, network or session identifiers.
   // Keep the existing opt-in history protection when upstream defaults change.
   const program = new vm.Script('"use strict";\n' + source.replace(signature,'function onProvider(') +
-    '\n;{const data=JSON.parse(projected);onProvider(data,{protocol:"responses",agent:"codex",provider:{id:"selected"},options:{providers:["selected"],protectTools:true,rewriteToolCalls:true,rewriteReplies:true}});JSON.stringify(data.input)}',
+    '\n;{const {input,parent,time}=JSON.parse(projected);const anonymous=value=>value?value+"-7000-8000-000000000000":undefined;' +
+    'const data={input,prompt_cache_key:anonymous(parent)};onProvider(data,{protocol:"responses",agent:"codex",session:anonymous(time),provider:{id:"selected"},options:{providers:["selected"],protectTools:true,rewriteToolCalls:true,rewriteReplies:true,protectSubagents:true}});JSON.stringify(data.input)}',
     {filename:'privacy.middleware.mjs'});
-  return input => JSON.parse(program.runInNewContext({projected:JSON.stringify({input})},
+  return (input, {parent,time} = {}) => JSON.parse(program.runInNewContext({projected:JSON.stringify({input,parent,time})},
     {timeout:1000,contextCodeGeneration:{strings:false,wasm:false},microtaskMode:'afterEvaluate'}));
 }
 function validatePirten(root) {
@@ -180,17 +196,23 @@ function validatePirten(root) {
     throw new Error('Pirten privacy conformance failed');
   return signals;
 }
-function loadPirten(runtime) {
-  const snapshot = require('./compression.cjs').verifiedSnapshot(runtime,NAME);
+function loadPirten(runtime, selection = null) {
+  const snapshot = require('./compression.cjs').verifiedSnapshot(runtime,NAME,selection);
   if (!snapshot) return null;
   const signals = validatePirten(snapshot.root);
   return {signals,privacy:compilePrivacy(snapshot.root),commit:snapshot.commit,source:snapshot.source};
 }
-function protectHistory(body, provider, options, adapter) {
+function protectHistory(body, provider, options, adapter, session) {
   // An explicit logical next-hop host is required. A model or an untrusted
   // response header cannot opt the user in to redaction of tool history.
   if (!provider || !Array.isArray(options?.providers) || !options.providers.includes(provider) ||
-      options.protectTools === false || !Array.isArray(body?.input)) return null;
+      !Array.isArray(body?.input)) return null;
+  // Project only enabled categories. Explicit exclusions also apply to older
+  // threads for which the middleware derives category defaults from tools.
+  const tools=options.protectTools!==false;
+  const enabled=key=>options[key]===true || (tools && options[key]!==false);
+  const calls=enabled('rewriteToolCalls'), replies=enabled('rewriteReplies'), delegated=enabled('protectSubagents');
+  if (!tools && !calls && !replies && !delegated) return null;
   if (!adapter?.privacy) throw new Error('privacy_module_unavailable');
   const fields = [], projected = [];
   const collect = (item, holder, field, kind) => {
@@ -198,23 +220,56 @@ function protectHistory(body, provider, options, adapter) {
     const key = kind==='results'?'output':kind==='calls'?field:'content';
     projected.push({type:item.type,role:item.role,[key]:text});fields.push({holder,field,kind,key,text});
   };
+  // Only unwrap completed, historical host notices. Never hand a user message,
+  // a session ID or the notification envelope to the upstream privacy adapter.
+  const lastUser = delegated ? body.input.findLastIndex(item=>item?.role==='user') : -1;
+  const notices = [];
+  const collectNotice = (holder,field) => {
+    const text = holder?.[field];
+    if (typeof text!=='string' || !text.trimStart().startsWith('<subagent_notification>')) return;
+    const match = /^\s*<subagent_notification>\s*(\{[\s\S]*\})\s*<\/subagent_notification>\s*$/.exec(text);
+    if (!match) return;
+    let value;
+    try { value=JSON.parse(match[1]); } catch { return; }
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value?.agent_id) || !value.status ||
+        Object.keys(value.status).length!==1 || !['completed','errored'].includes(Object.keys(value.status)[0])) return;
+    const status=Object.keys(value.status)[0], content=value.status[status];
+    if (typeof content!=='string' || !content.trim()) return;
+    const encoded=JSON.stringify(content), start=text.indexOf(encoded);
+    if (start<0 || start!==text.lastIndexOf(encoded) || !new RegExp('"'+status+'"\\s*:\\s*$').test(text.slice(0,start))) return;
+    const projectedNotice={type:'agent_message',content};
+    collect(projectedNotice,projectedNotice,'content','delegated');
+    notices.push({holder,field,text,start,encoded,projectedNotice,content});
+  };
+  if (lastUser>0) for (const item of body.input.slice(0,lastUser)) {
+    if (item?.role!=='user' || (item.type && item.type!=='message') || item.encrypted_content) continue;
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) if (part?.type==='input_text' || part?.type==='text') collectNotice(part,'text');
+    } else collectNotice(item,'content');
+  }
   for (const item of body.input) {
     if (!item || ['user','developer','system'].includes(item.role)) continue;
     if (item.type==='function_call' || item.type==='custom_tool_call') {
-      collect(item,item,item.type==='function_call'?'arguments':'input','calls');continue;
+      if (calls) collect(item,item,item.type==='function_call'?'arguments':'input','calls');continue;
     }
     const result=['function_call_output','custom_tool_call_output'].includes(item.type);
-    if (!result && item.role!=='assistant') continue;
-    const field=result?'output':'content', kind=result?'results':'replies';
+    const agent=item.type==='agent_message';
+    if (result ? !tools : agent ? !delegated : !replies || item.role!=='assistant') continue;
+    const field=result?'output':'content', kind=result?'results':agent?'delegated':'replies';
     if (Array.isArray(item[field])) {
       for (const part of item[field]) if (['text','input_text','output_text'].includes(part?.type)) collect(item,part,'text',kind);
     } else collect(item,item,field,kind);
   }
   if (!fields.length) return null;
-  const out=adapter.privacy(projected);
+  const out=adapter.privacy(projected,{parent:privacyTime(body.prompt_cache_key),time:privacyTime(session)});
   if (!Array.isArray(out) || out.length!==fields.length || fields.some(({key},i)=>typeof out[i]?.[key]!=='string')) throw new Error('invalid_privacy_result');
   const counts={results:0,calls:0,replies:0};
+  if (fields.some(({kind})=>kind==='delegated')) counts.delegated=0;
   fields.forEach(({holder,field,kind,key,text},i)=>{ if (text!==out[i][key]) {holder[field]=out[i][key];counts[kind]++;} });
-  return counts.results+counts.calls+counts.replies ? counts : null;
+  for (const {holder,field,text,start,encoded,projectedNotice,content} of notices) {
+    if (projectedNotice.content!==content) holder[field]=text.slice(0,start)+JSON.stringify(projectedNotice.content)+text.slice(start+encoded.length);
+  }
+  if (!counts.delegated) delete counts.delegated;
+  return counts.results+counts.calls+counts.replies+(counts.delegated||0) ? counts : null;
 }
 module.exports={NAME,extractSignals,recognizeSignal,compilePrivacy,validatePirten,loadPirten,protectHistory};

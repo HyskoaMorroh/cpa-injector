@@ -320,3 +320,123 @@ test('lossless emergency transcript preserves visible messages and tool records 
  assert.doesNotMatch(all,/excerpts only, details may be missing/);
  assert.equal(JSON.stringify(input),before,'the folding helper must not mutate the source request');
 });
+
+
+test('quality controls accept explicit booleans and only inherit validated defaults',async()=>{
+ const {normalizeChannelConfig}=await import('./turn-window/provider-config.mjs');
+ const enabled=normalizeChannelConfig({qualityGuard:true,qualitySeedEnabled:true,summaryOn:true,summaryBackground:true,compactionPromptEnabled:true});
+ for(const key of ['qualityGuard','qualitySeedEnabled','summaryOn','summaryBackground','compactionPromptEnabled']) {
+  assert.equal(normalizeChannelConfig({},enabled)[key],true);
+  for(const value of ['false','true','0',0,1,[],{},null,false]) {
+   assert.equal(normalizeChannelConfig({[key]:value},enabled)[key],false,key+' '+String(value));
+   assert.equal(normalizeChannelConfig({},{...enabled,[key]:value})[key],false,key+' inherited '+String(value));
+  }
+ }
+});
+
+test('quality diagnostics count a string input once without collecting the text or changing budgets',async()=>{
+ const {qualityDiagnostics}=require('./turn-window.cjs');
+ const {applyQualityProtection}=await import('./turn-window/turn-window-provider.mjs');
+ const body=Object.freeze({model:'test/m',input:'  real string input  ',max_output_tokens:7});
+ const diagnostics=qualityDiagnostics(body,{qualityGuard:true,qualityMinUserTurns:1});
+ assert.deepEqual(diagnostics.counts,{user:1,assistant:0});assert.ok(!diagnostics.missing.includes('user_min'));
+ assert.doesNotMatch(JSON.stringify(diagnostics),/real string input/);
+ assert.equal(qualityDiagnostics({...body,input:'  '},{qualityGuard:true}).counts.user,0);
+ assert.equal(qualityDiagnostics({...body,previous_response_id:'x'},{qualityGuard:true}),null);
+ const result=applyQualityProtection('responses',body,{minUserTurns:1,minAssistantTurns:0,minToolCalls:0,minOutputTokens:0});
+ assert.equal(result.before.user,1);assert.equal(result.seeded,false);assert.equal(result.body.input,body.input);
+ assert.equal(body.max_output_tokens,7);
+});
+
+test('standalone quality protection preserves bound, opaque and incomplete tool requests',async t=>{
+ const {applyQualityProtection}=await import('./turn-window/turn-window-provider.mjs');
+ const safe=[{role:'user',content:'actual'}];
+ const opts={qualitySeedEnabled:true,qualityGuard:true,qualityMinOutputTokens:512};
+ for(const patch of [{store:true},{background:true},{previous_response_id:'p'},{conversation:'c'},
+    {input:[{type:'item_reference',id:'ref'}]},{input:[{type:'reasoning',encrypted_content:'fixture'}]},
+    {input:[{type:'function_call',call_id:'c',name:'f',arguments:'{}'}]},
+    {input:[{type:'message',role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,QQ=='}]}]}]) {
+  const body={input:safe,max_output_tokens:7,...patch};
+  const result=applyQualityProtection('responses',body,{minOutputTokens:512});
+  assert.equal(result.body,body);assert.equal(result.budgetChanged,false);assert.equal(result.seeded,false);
+  assert.deepEqual(result.added,[]);
+  const {send,posts}=await isolatedProvider(t,()=>Response.json({ok:true}),opts);
+  await (await send(body)).text();assert.equal(posts.length,1);assert.equal(posts[0].body.max_output_tokens,7);
+  assert.equal(posts[0].body.tools,undefined);assert.deepEqual(posts[0].body.input,body.input);
+ }
+ for(const [protocol,body] of [['chat',{messages:[{role:'assistant',tool_calls:[{id:'pending'}]}]}],
+    ['anthropic',{messages:[{role:'assistant',content:[{type:'tool_use',id:'pending'}]}]}]]) {
+  assert.equal(applyQualityProtection(protocol,body,{minOutputTokens:512}).body,body);
+ }
+});
+
+
+test('turn panel roundtrips hidden and inherited settings and retains custom presets',async()=>{
+ const vm=require('node:vm');const fs=require('node:fs');
+ const source=fs.readFileSync(require.resolve('./turn-window/page/ui.js'),'utf8');
+ const config=await import('./turn-window/provider-config.mjs');
+ const saved=config.normalizeConfig({proxyAll:true,enabledChannels:['inherited','one'],defaults:{limit:42,summaryBackground:false,contextTokens:22222},
+  channels:{one:{enabled:true,contextTokens:9000,summaryBackground:false,summaryOn:true,summaryTimeoutMs:8888,summaryMinTurns:9,
+   pinFirst:false,mergeOriginal:true,digestChars:222,digestBudget:3456,toolHead:66,summaryFallbackModels:['fallback'],compactionPresets:['custom','concise']},
+   off:{enabled:false}}});
+ const box=vm.createContext({window:{},document:{getElementById:()=>({value:''}),addEventListener(){}},cfg:config.publicConfigOf(saved)});
+ vm.runInContext(source.slice(0,source.indexOf('\nbindTabs();'))+'\ncurrentConfig=cfg;hydrateAdded();',box);
+ const collect=()=>JSON.parse(vm.runInContext('JSON.stringify(collectPayload())',box));
+ const before=collect();assert.equal(before.proxyAll,true);assert.deepEqual(before.enabledChannels,saved.enabledChannels);
+ assert.deepEqual(before.channels,saved.channels);assert.equal(vm.runInContext("addedChannels.get('inherited').limit",box),42);
+ vm.runInContext("addedChannels.get('one').maxRetries=6",box);
+ const edited=collect();assert.deepEqual(edited.channels.one,{...saved.channels.one,maxRetries:6});
+ assert.ok(!('inherited' in edited.channels));assert.ok(!('gatewayKey' in edited));
+ vm.runInContext("addedChannels.get('inherited').limit=28;addedChannels.delete('off');addedChannels.get('one').enabled=false",box);
+ const changed=collect();assert.deepEqual(changed.enabledChannels,['inherited']);assert.ok(!('off' in changed.channels));
+ assert.equal(changed.channels.inherited.contextTokens,22222);assert.equal(changed.channels.inherited.limit,28);
+ assert.equal(changed.channels.one.summaryBackground,false);assert.deepEqual(changed.channels.one.compactionPresets,['custom','concise']);
+});
+
+
+test('turn panel only clears saved authentication on an explicit request and never exposes its value',async t=>{
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'turn-config-synthetic-'));
+ t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+ const {createConfigStore,publicConfigOf}=await import('./turn-window/provider-config.mjs');
+ const store=createConfigStore(home);store.save({gatewayKey:'fixture-one'});
+ assert.equal(publicConfigOf(store.load()).gatewayKey,'');
+ assert.equal(store.save({clearGatewayKey:'false'}).gatewayKey,'fixture-one');
+ assert.equal(store.save({clearGatewayKey:true}).gatewayKey,'');
+ assert.equal(store.save({clearGatewayKey:true,gatewayKey:'fixture-two'}).gatewayKey,'fixture-two');
+ assert.equal(store.save({gatewayKey:''}).gatewayKey,'fixture-two');
+});
+
+test('turn panel describes real quality and compaction events with a fixed vocabulary',()=>{
+ const vm=require('node:vm');const fs=require('node:fs');
+ const source=fs.readFileSync(require.resolve('./turn-window/page/ui.js'),'utf8');
+ const box=vm.createContext({window:{},document:{addEventListener(){}}});
+ vm.runInContext(source.slice(0,source.indexOf('\nbindTabs();')),box);
+ for(const [kind,pattern] of [['quality_check',/质量检查.*用户 1.*工具/],['quality_defaults_added',/默认项/],
+     ['quality_output_budget',/输出.*77/],['quality_seeded',/模拟.*用户 1.*助手 2/],['compaction',/压缩.*失败/],['unknown',/未知/]]) {
+  const detail=box.describeTurnActivity({kind,ok:false,min:77,tools:1,missing:['tools','fixture-private'],added:['system','fixture-private'],
+   counts:{user:1,assistant:0},before:{user:1,assistant:1},after:{user:2,assistant:2}});
+  assert.match(detail,pattern);assert.doesNotMatch(detail,/fixture-private|object Object|undefined|预防性折叠/);
+ }
+});
+
+
+test('quality protection never assigns command arguments to an incompatible existing tool',async()=>{
+ const {applyQualityProtection}=await import('./turn-window/turn-window-provider.mjs');
+ const limits={minUserTurns:2,minAssistantTurns:2,maxAssistantTurns:4,minToolCalls:1,minOutputTokens:512};
+ const schema={type:'object',properties:{a:{type:'number'}},required:['a'],additionalProperties:false};
+ const user={role:'user',content:'actual'};
+ for(const [protocol,body] of [
+   ['responses',{input:[user],tools:[{type:'function',name:'sum',parameters:schema}],max_output_tokens:12}],
+   ['responses',{input:'actual',tools:[{type:'web_search'}]}],
+   ['chat',{messages:[user],tools:[{type:'function',function:{name:'sum',parameters:schema}}]}],
+   ['anthropic',{messages:[user],tools:[{name:'sum',input_schema:schema}]}],
+   ['responses',{input:'actual',tools:[{type:'function',name:'shell',parameters:{...schema,properties:{command:{type:'string'},a:{type:'number'}}}}]}],
+   ['responses',{input:'actual',tools:[{type:'function',name:'shell',parameters:{type:'object',properties:{command:{type:'string',enum:['allow']}}}}]}]
+ ]) {
+   const before=JSON.stringify(body);
+   const result=applyQualityProtection(protocol,body,limits);
+   assert.equal(result.seeded,false);assert.equal(result.body,body);assert.equal(JSON.stringify(result.body),before);
+   assert.equal(result.budgetChanged,false);assert.deepEqual(result.added,[]);
+ }
+});

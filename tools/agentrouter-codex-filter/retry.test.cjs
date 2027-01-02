@@ -2993,6 +2993,17 @@ test('inline image retries only after a concrete upstream single-image refusal, 
     [413,'http','单张图片限制为 16 KiB，实际不限',false],
     [413,'http','Image size limit 16 KiB (unenforced)',false],
     [413,'http','Image size limit 16 KiB per API client',false],
+    [413,'http','Maximum image size is 16 KiB. Payment required.',false],
+    [413,'http','图片最大为16 KiB，所有附件加起来',false],
+    [413,'http','图片限制为16 KiB，现已放开',false],
+    [413,'http','图片最大为16 KiB，这只是个例子',false],
+    [413,'http','Maximum image size is 16 KiB (payment_required)',false],
+    [413,'http','Image size limit is 16 KiB per 60 seconds',false],
+    [413,'http','Maximum image size is 16 KiB for 4 images',false],
+    [413,'http','单张图片限制为 16 KiB，当前渠道无大小限制',false],
+    [413,'http','Maximum image size is 16 KiB (ignored)',false],
+    [413,'http','Maximum request size 30 MB',false],
+    [413,'http','Maximum image size is 16 KiB per image',true],
     [400,'http','Image exceeds max size of 16 KiB',true],[413,'http','图片最大允许大小为 16KiB',true],
     [413,'http','此图片超过 20 KiB，实际限制为 16 KiB',true],
     ...['cancelled','done','auth','quota','usage','limit','advice'].map(key=>[400,'conflict-'+key,limit,false])];
@@ -4671,4 +4682,248 @@ test('mixed capacity and terminal evidence never replays or learns a context lim
     const {calls,data}=await capacityFixture(t,{status:503,recover:true,...extra});
     assert.equal(calls,1);assert.equal(data.error.code,extra.code);
   }
+});
+
+
+test('nonterminal status and ambiguous SSE cannot cut off a later valid response', async t => {
+  for (const mode of ['buffer','stream']) {
+    for (const prefix of [sse('response.output_text.delta',{delta:'first',status:'completed'}),
+        sse('response.in_progress',{response:{status:'completed'}}),
+        sse('response.output_item.done',{status:'incomplete',item:{type:'message',status:'incomplete'}}),
+        sse('response.output_text.delta',{status:'canceled',delta:'first'}),
+        sse('response.in_progress',{response:{status:'cancelled'}}),
+        ...[null,false,'not a response',[]].flatMap(response=>[
+          sse('response.completed',{response}),sse('response.done',{response,status:'completed'})]),
+        'data: {"type":"response.failed","type":"response.completed"}\n\n',
+        'event: response.completed\ndata: {"type":"response.output_text.delta","delta":"start"}\n\n',
+        'event: response.created\nevent: response.completed\ndata: {"type":"response.completed"}\n\n']) {
+      let attempts=0;
+      const rows=[];
+      const suffix=sse('response.output_text.delta',{delta:'last-part'}) +
+        sse('response.completed',{response:{status:'completed',usage:{total_tokens:42}}});
+      const {origin}=await fixture(t,(req,res)=>{
+        attempts++;req.resume();res.writeHead(200,{'content-type':'text/event-stream'});
+        res.write(prefix);setTimeout(()=>res.end(suffix),15);
+      },(event,data)=>rows.push({event,...data}),{bufferMode:mode,heartbeatMs:1000});
+      const response=await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'});
+      assert.equal(await response.text(),prefix+suffix,mode+': '+prefix);
+      assert.equal(attempts,1);
+      assert.equal(rows.find(r=>r.event==='request-finished')?.outcome,'success');
+    }
+  }
+});
+
+test('non-null incomplete details prevent a false completion and preserve budget evidence',async t=>{
+  for (const mode of ['buffer','stream','json']) {
+    let attempts=0;const rows=[];
+    const payload={status:'completed',incomplete_details:{reason:'max_output_tokens'},usage:{input_tokens:91,output_tokens:5,total_tokens:96}};
+    const raw=mode==='json'?JSON.stringify(payload):sse('response.done',{response:payload});
+    const {origin}=await fixture(t,(req,res)=>{
+      attempts++;req.resume();res.writeHead(200,{'content-type':mode==='json'?'application/json':'text/event-stream'});
+      if(mode==='stream')res.write(sse('response.output_text.delta',{delta:'first'}));
+      res.end(raw);
+    },(event,data)=>rows.push({event,...data}),{bufferMode:mode==='stream'?'stream':'buffer'});
+    const response=await fetch(origin+'/responses',{method:'POST',body:JSON.stringify({stream:mode!=='json',max_output_tokens:7})});
+    const result=await response.text();
+    if(mode==='json') assert.equal(result,raw);
+    else {assert.match(result,/response\.incomplete/);assert.doesNotMatch(result,/response\.completed/);}
+    assert.equal(attempts,1);
+    assert.equal(rows.find(r=>r.event==='request-finished')?.outcome,'failed');
+    assert.equal(rows.find(r=>r.event==='response-incomplete')?.reason,'max_output_tokens');
+  }
+});
+
+test('duplicate JSON status cannot cause successful completion or a repeated request',async t=>{
+  const rows=[];let attempts=0;
+  const wire='{"status":"failed","st\\u0061tus":"completed","output":[]}';
+  const {origin}=await fixture(t,(req,res)=>{
+    attempts++;req.resume();res.writeHead(200,{'content-type':'application/json'});res.end(wire);
+  },(event,data)=>rows.push({event,...data}));
+  const response=await fetch(origin+'/responses',{method:'POST',body:'{"stream":false}'});
+  assert.equal(await response.text(),wire);
+  assert.equal(attempts,1);
+  assert.notEqual(rows.find(r=>r.event==='request-finished')?.outcome,'success');
+});
+
+
+test('heartbeat bridge cannot turn a nonterminal JSON envelope into a successful SSE',async t=>{
+  for(const value of [
+    {type:'response.output_text.delta',status:'completed',delta:'partial'},
+    ...[null,false,'invalid',[]].map(response=>({type:'response.completed',response})),
+    {type:'response.in_progress',response:{status:'completed'}},
+  ]) {
+    let calls=0;const events=[];
+    const {origin}=await fixture(t,(req,res)=>{
+      req.resume();calls++;
+      setTimeout(()=>{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(value));},80);
+    },(event,data)=>events.push({event,...data}),{heartbeatMs:5});
+    const result=await fetch(origin+'/responses',{method:'POST',body:'{"stream":true}'});
+    assert.match(result.headers.get('content-type'),/text\/event-stream/);
+    const body=await result.text();assert.doesNotMatch(body,/response\.completed/);
+    assert.match(body,/invalid_upstream_response/);assert.equal(calls,1);
+    assert.equal(events.find(row=>row.event==='request-finished')?.outcome,'failed');
+  }
+});
+
+
+test('folded retries respect the hard reply cap including the pending reply, and tiny token windows', async t => {
+  for(const maximum of [1,2,3,4,20,128]) await t.test('cap '+maximum, async t => {
+    const input=[];
+    for(let i=0;i<20;i++)input.push({type:'message',role:'user',content:'question '+i},
+      {type:'message',role:'assistant',content:'answer '+i});
+    input.push({type:'message',role:'user',content:maximum===128?'retain '.repeat(300):'continue'});
+    const seen=[], rows=[];
+    const message=maximum===128?'Maximum context length is 128 tokens':'session reached '+maximum+' model turns';
+    const {origin}=await fixture(t,async (req,res)=>{
+      const parts=[];for await(const chunk of req)parts.push(chunk);
+      seen.push(JSON.parse(Buffer.concat(parts)));
+      res.writeHead(seen.length===1?400:200,{'content-type':'application/json'});
+      res.end(JSON.stringify(seen.length===1?{error:{message}}:{status:'completed',output:[],usage:{total_tokens:2}}));
+    },(event,data)=>rows.push({event,...data}),{getContextGuardConfig:()=>({enabled:false})});
+    const out=await fetch(origin+'/responses',{method:'POST',body:JSON.stringify({model:'m',input})});
+    const reply=await out.json();
+    assert.deepEqual(seen[0].input,input);
+    assert.ok(seen.length<=2);
+    if (maximum===128) assert.equal(seen.length,1);
+    if (maximum===20) assert.equal(seen.length,2);
+    if (seen.length===2) {
+      assert.ok(require('./context-guard.cjs').historyReplies(seen[1])+1<=maximum);
+      assert.deepEqual(seen[1].input.at(-1),input.at(-1));
+      assert.equal(reply.status,'completed');
+    } else {
+      assert.equal(out.status,400);
+      assert.equal(reply.error.message,message);
+      assert.equal(rows.some(x=>x.event==='context-guard-local-fold'),false);
+    }
+  });
+});
+
+
+test('a post-compact pause preserves the selected model and output request',async t=>{
+  const models=[],logs=[];
+  const {origin}=await fixture(t,async(req,res)=>{
+    const chunks=[];for await(const chunk of req)chunks.push(chunk);
+    models.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({status:'completed',output:[],usage:{input_tokens:5,output_tokens:4,total_tokens:9}}));
+  },(event,data)=>logs.push({event,...data}),{getAgentrouterModels:()=>new Set(),getContextGuardConfig:()=>({enabled:true,
+    contextWindowTokens:3000,autoCompactTokenLimit:2800,turnLimit:2,overflowAt:2,overflowModel:'configured-backup'})});
+  const body={model:'primary',input:[{role:'assistant',content:'x'}],reasoning:{effort:'high'},max_output_tokens:1234};
+  for(const route of ['/v1/responses/compact','/v1/responses']) {
+    const result=await fetch(origin+route,{method:'POST',headers:{'session-id':'pause'},body:JSON.stringify(body)});
+    assert.equal(result.status,200);await result.text();
+  }
+  assert.ok(logs.some(x=>x.event==='native-compaction-completed'));
+  assert.deepEqual(models,[body,body]);assert.ok(!logs.some(x=>x.event==='context-guard-overflow-model'));
+});
+
+
+test('quality event is linked to the original request and never seeds tools, alters the budget or issues a second request',async t=>{
+  const rows=[],seen=[];
+  const guard=normalizeContextGuardOptions({enabled:true,contextWindowTokens:1000000,autoCompactTokenLimit:900000,
+    turnWindow:{qualityGuard:true,qualitySeedEnabled:true,qualityMinOutputTokens:512,qualityMinToolCalls:1}});
+  const {origin}=await fixture(t,async(req,res)=>{
+    const chunks=[];for await (const chunk of req) chunks.push(chunk);
+    seen.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({status:'completed',output:[],usage:{total_tokens:1}}));
+  },(event,data)=>rows.push({event,...data}),{getContextGuardConfig:()=>guard});
+  const body={model:'fixture-only',input:[{role:'user',content:'private-fixture'}],max_output_tokens:7};
+  const res=await fetch(origin+'/responses',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  await res.text();assert.equal(res.status,200);assert.equal(seen.length,1);
+  assert.deepEqual(seen[0].input,body.input);assert.equal(seen[0].max_output_tokens,7);assert.equal(seen[0].tools,undefined);
+  const quality=rows.filter(r=>r.event==='turn-window-quality');assert.equal(quality.length,1);
+  assert.ok(rows.findIndex(r=>r.event==='request-started')<rows.indexOf(quality[0]));
+  assert.equal(quality[0].requestId,rows.find(r=>r.event==='request-started').requestId);
+  assert.equal(quality[0].counts.user,1);assert.ok(quality[0].missing.includes('tools'));
+  assert.doesNotMatch(JSON.stringify(quality),/private-fixture/);
+});
+
+
+test('runtime cutover 503 waits for availability only on an authenticated pre-dispatch shape', async t => {
+  const busy = 'official_cpa_runtime_update_in_progress';
+  for (const mode of ['resume','structured','blocked','bound','wrong-status','quota','usage','mixed','duplicate','unknown','expired','non-json']) {
+    const sent=[],logs=[];
+    const {origin}=await fixture(t,async(req,res)=>{
+      const parts=[];for await(const part of req) parts.push(part);
+      sent.push({body:Buffer.concat(parts).toString(),session:req.headers['session-id']});
+      if(sent.length>1) {res.writeHead(200,{'content-type':'application/json'});return res.end('{"status":"completed","output":[]}');}
+      res.writeHead(mode==='wrong-status'?400:503,{'content-type':'application/json','retry-after':mode==='expired'?'86400':'1',
+        ...(mode==='blocked'?{'x-should-retry':'false'}:{})});
+      if(mode==='duplicate') return res.end('{"error":"invalid_api_key","error":"'+busy+'"}');
+      if(mode==='non-json') return res.end(busy);
+      const error=mode==='structured'?{code:busy,message:busy}:mode==='unknown'?'official_cpa_runtime_source_or_request_invalid':busy;
+      res.end(JSON.stringify({error,...(mode==='quota'?{code:'insufficient_quota'}:mode==='usage'?{usage:{output_tokens:1}}:
+        mode==='mixed'?{response:{error:{code:'invalid_api_key'}}}:{})}));
+    },(event,data)=>logs.push({event,...data}),{getAgentrouterModels:()=>new Set(),retryDelay:(kind,index,headers)=>{
+      if (mode==='expired') return retryDelayMs(kind,index,headers);
+      assert.equal(headers['retry-after'],'1');return 5;
+    }});
+    const payload={model:'fixture',input:'preserve this string',max_output_tokens:771,...(mode==='bound'?{previous_response_id:'prior'}:{})};
+    const reply=await fetch(origin+'/responses',{method:'POST',headers:{'session-id':'fixture-same'},body:JSON.stringify(payload)});
+    await reply.text();
+    const retry=mode==='resume'||mode==='structured';
+    assert.equal(reply.status,retry?200:mode==='wrong-status'?400:503,mode);
+    assert.equal(sent.length,retry?2:1,mode);
+    if(retry){assert.deepEqual(sent[0],sent[1]);assert.ok(logs.some(row=>row.event==='retry-scheduled'&&row.kind==='availability'&&row.errorCode===busy));}
+    assert.ok(!JSON.stringify(logs).includes('preserve this string'));
+  }
+});
+
+test('whole request 413 only minifies JSON losslessly after a precise rejection and never resizes media',async t=>{
+  const raw=' {  "model" : "fixture", "input" : [{"role":"user","content":[{"type":"input_text","text":"keep   spaces and \\u4e2d"},{"type":"input_image","image_url":"data:image/png;base64,QQ=="}]}], "max_output_tokens" : 717, "metadata":{"id":9007199254740993123,"decimal":1.00000000000000001} }';
+  for(const mode of ['resume','retry-fails','veto','duplicate-request','duplicate-error','below','too-small','no-limit','auth','uncertain','bound','action','sealed','signed','wrong-status','compact','other-limit','upstream-handled']) {
+    const logs=[],sent=[];
+    const payload=(mode==='duplicate-request'?raw.replace('{','{"model":"old",'):mode==='bound'?raw.replace('{','{"store":true,'):
+      mode==='sealed'?raw.replace('"role":"user"','"encrypted_content":"sealed","role":"user"'):raw)+' '.repeat(900);
+    const {origin}=await fixture(t,async(req,res)=>{
+      const parts=[];for await(const part of req) parts.push(part);
+      sent.push({raw:Buffer.concat(parts).toString(),length:req.headers['content-length']});
+      if(sent.length===2&&mode!=='retry-fails'){res.writeHead(200,{'content-type':'application/json'});return res.end('{"status":"completed","output":[]}');}
+      res.writeHead(mode==='wrong-status'?400:413,{'content-type':'application/json',...(mode==='veto'?{'x-should-retry':'false'}:{}),
+        ...(mode==='upstream-handled'?{'x-cpa-body-retried':'1'}:{})});
+      const size=mode==='too-small'?'50 bytes':mode==='below'?'30MB':'0.5 KiB';
+      const message=mode==='no-limit'?'Request body too large':'Request body too large, limit is '+size+(mode==='other-limit'?'. Image file limit is 30 bytes':'');
+      const rejection={error:{type:'content_too_large',message},...(mode==='auth'?{code:'invalid_api_key'}:mode==='action'?{tool_calls:[{}]}:mode==='uncertain'?{status:'completed'}:{})};
+      const wire=JSON.stringify(rejection);
+      res.end(mode==='duplicate-error'?wire.replace('{','{"error":"auth",'):wire);
+    },(event,data)=>logs.push({event,...data}),{getAgentrouterModels:()=>new Set()});
+    const url=origin+'/responses'+(mode==='compact'?'/compact':'');
+    const reply=await fetch(url,{method:'POST',headers:mode==='signed'?{'content-digest':'fixture'}:{},body:payload});
+    await reply.text();
+    const retry=mode==='resume'||mode==='retry-fails';
+    assert.equal(sent.length,retry?2:1,mode);assert.equal(reply.status,mode==='resume'?200:mode==='wrong-status'?400:413,mode);
+    if(retry){
+      assert.equal(sent[0].raw,payload);assert.deepEqual(JSON.parse(sent[1].raw),JSON.parse(sent[0].raw));
+      assert.match(sent[1].raw,/9007199254740993123/);assert.match(sent[1].raw,/1\.00000000000000001/);
+      assert.equal(Number(sent[1].length),Buffer.byteLength(sent[1].raw));assert.ok(Number(sent[1].length)<=512);
+      assert.equal(logs.filter(row=>row.event==='request-body-limit-retry'&&row.limitBytes===512).length,1);
+    }
+    assert.ok(!logs.some(row=>row.event==='image-limit-retry'));
+    assert.doesNotMatch(JSON.stringify(logs),/keep   spaces|image\/png|9007199254740993123/);
+  }
+});
+
+
+test('Xingchi private counters are removed only from eligible requests and never move a local decision',async t=>{
+ const {MARKER}=require('./online-policy.cjs').build.policy;
+ assert.ok(MARKER);
+ for (const mode of ['lazy','strip','direct','disabled','other','compact','state','bound','signed']) {
+  const sent=[],logs=[];
+  const policy=normalizeContextGuardOptions({enabled:mode!=='disabled',models:[mode==='other'?'different':'fixture'],
+    contextWindowTokens:3000,autoCompactTokenLimit:2800,turnLimit:3,overflowAt:3,overflowModel:'unexpected'});
+  const {origin}=await fixture(t,async(req,res)=>{
+   const chunks=[];for await(const part of req)chunks.push(part);sent.push(JSON.parse(Buffer.concat(chunks)));
+   res.writeHead(200,{'content-type':'application/json'});res.end('{"status":"completed","output":[]}');
+  },(event,data)=>logs.push({event,...data}),{getContextGuardConfig:()=>policy,historyMode:mode==='strip'?'strip':'lazy',
+   ...(mode==='direct'?{getAgentrouterModels:()=>new Set()}:{})});
+  const payload={model:'fixture',input:[{role:'user',content:'keep me'}],max_output_tokens:37,
+   client_metadata:{[MARKER]:JSON.stringify({requests:98766}),visible:'keep'},
+   ...(mode==='bound'?{previous_response_id:'bound'}:mode==='state'?{store:true}:{})};
+  const reply=await fetch(origin+(mode==='compact'?'/responses/compact':'/responses'),{method:'POST',
+   headers:{'session-id':'marker-fixture',...(mode==='signed'?{'content-digest':'synthetic'}:{})},body:JSON.stringify(payload)});
+  await reply.text();assert.equal(reply.status,200,mode);assert.equal(sent.length,1);
+  assert.deepEqual(sent[0].client_metadata,['lazy','strip','direct'].includes(mode)?{visible:'keep'}:payload.client_metadata,mode);
+  assert.equal(sent[0].model,'fixture');assert.equal(sent[0].max_output_tokens,37);assert.doesNotMatch(JSON.stringify(logs),/98766/);
+ }
 });

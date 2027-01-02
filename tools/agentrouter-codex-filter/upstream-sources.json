@@ -160,6 +160,10 @@
           "contains": ["inboundIsResponses(c)", "writeResponsesFailedSSE(c,", "handleForwardRequestBodyMemoryOverload("]
         },
         {
+          "path": "backend/internal/pkg/httputil/body_read_error.go",
+          "contains": ["func BodyTooLargeMessage(", "return BodyTooLargeMessage(f.MaxBytesLimit)"]
+        },
+        {
           "path": "backend/internal/pkg/httputil/body_budget.go",
           "contains": ["var ErrRequestBodyMemoryBudget"]
         },
@@ -238,6 +242,18 @@
           "contains": [
             "openAIAPIKeySupplementImageModels"
           ]
+        },
+        {
+          "path": "backend/internal/service/ops_models.go",
+          "contains": ["upstream_status_code", "upstream_error_message", "upstream_error_detail", "is_business_limited"]
+        },
+        {
+          "path": "backend/internal/handler/admin/ops_handler.go",
+          "contains": ["GetErrorLogByID", "GetErrorLogs", "/api/v1/admin/ops/errors"]
+        },
+        {
+          "path": "backend/internal/handler/ops_error_logger.go",
+          "contains": ["permission_error", "billing_error", "subscription_error", "rate_limit_error"]
         }
       ]
     }
